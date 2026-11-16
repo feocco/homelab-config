@@ -234,12 +234,14 @@ def preflight_gate_errors(deploy_text: str) -> list[str]:
         errors.append("deploy.yml must keep its self-hosted deploy jobs")
     for name, job in sorted(deploy_jobs.items()):
         needs = job.get("needs") or []
-        if "preflight" not in ([needs] if isinstance(needs, str) else list(needs)):
-            errors.append(f"deploy.yml {name} must need the preflight job")
+        needed = [needs] if isinstance(needs, str) else list(needs)
+        for required in ("preflight", "require-main"):
+            if required not in needed:
+                errors.append(f"deploy.yml {name} must need the {required} job")
         if STATUS_OVERRIDE.search(str(job.get("if", ""))):
             errors.append(
                 f"deploy.yml {name} must not use always(), failure(), or cancelled(); "
-                "it would deploy after a failed preflight"
+                "it would deploy after a failed preflight or require-main"
             )
     return errors
 
@@ -270,8 +272,14 @@ PREFLIGHT_BYPASSES = (
     (
         "deploy-nasfeo no longer needs preflight",
         "deploy-nasfeo",
-        "    needs: preflight\n",
-        "",
+        "    needs: [preflight, require-main]\n",
+        "    needs: [require-main]\n",
+    ),
+    (
+        "deploy-macmini no longer needs require-main",
+        "deploy-macmini",
+        "    needs: [preflight, require-main]\n",
+        "    needs: [preflight]\n",
     ),
     (
         "the preflight job sets continue-on-error",
