@@ -4,6 +4,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=verify-venv.sh
+source "${ROOT}/scripts/verify-venv.sh"
 
 LIST_JOBS=(
   pr-evidence
@@ -122,7 +124,7 @@ ensure_pyyaml() {
     return 0
   fi
   local venv="${CACHE_ROOT}/pyyaml-venv-$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
-  python3 -m venv "${venv}" || return 1
+  verify_create_venv "${venv}" python3 || return 1
   "${venv}/bin/python" -m pip install --require-hashes \
     -r "${ROOT}/scripts/requirements-workflow-policy.txt" || return 1
   export PATH="${venv}/bin:${PATH}"
