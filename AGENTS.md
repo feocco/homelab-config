@@ -125,6 +125,11 @@
   `scripts/render-service-env` prefers that private overlay over tracked
   `.env.config`. Do not add those values as new GitHub Actions secrets unless
   necessary; this repo is near the Actions secret count limit.
+- This repo is public. The `Public Content` workflow fails a change that adds a
+  secret (gitleaks), a public IP, a non-placeholder email, a listed personal
+  name or place, or a new internet-facing `*.feocco.com` hostname. Run
+  `scripts/check-public-content` before pushing. `*.home.feocco.com` names and
+  private/tailnet IPs are fine.
 - Prefer host-aware commands, for example
   `./scripts/homelab-deploy --host macmini <service> --dry-run`.
 - Do not treat a dirty or unpushed deploy as durable production state.
