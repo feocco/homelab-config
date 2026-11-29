@@ -51,23 +51,32 @@
 
 ## Local CI
 
-- Before `git push`, `gh pr create`, or `gh pr ready`, the checks that CI
-  can already run locally have to pass. `scripts/ci-local` runs them. With
-  no arguments it runs every local job: pr-evidence fixtures, auth-guard,
+- `scripts/ci-local` runs the checks CI can already run locally. With no
+  arguments it runs every local job: pr-evidence fixtures, auth-guard,
   workflow-policy, deploy-tooling (`scripts/test-deploy-tooling --offline`),
   public-content, and the drift guard. `scripts/ci-local --list` prints the
   jobs. `scripts/ci-local <job>` runs one. It refuses a dirty tree.
-- Cursor project hooks in `.cursor/hooks.json` match `git push` and
-  `gh pr create` / `gh pr ready` on `beforeShellExecution`, and every
-  `Shell` call on `preToolUse`. The hook script allows commands that do not
-  match, and otherwise runs `scripts/ci-local`. Failure denies the command
-  (exit 2, `permission: deny`, `failClosed: true`, timeout 900 seconds).
-  `gh pr create` also has to pass `scripts/check-pr-evidence --body-file`.
-  Pass `--body-file`, or `--body` (the hook writes it to a temp file). A
-  create with no body is denied.
-- Enable the git hook once per clone:
-  `git config core.hooksPath .githooks`
-  `.githooks/pre-push` runs `scripts/ci-local`. A delete-only push skips it.
+- `.cursor/hooks.json` is a fast local check for a Cursor runtime that
+  loads project hooks and runs them on shell commands. It is not
+  enforcement. The hook script (`.cursor/hooks/ci-local-gate`) runs
+  `scripts/ci-local` and, for `gh pr create`, `scripts/check-pr-evidence
+  --body-file`. Failure exits 2 with `permission: deny` (`failClosed: true`,
+  timeout 900 seconds). A probe with a failing tree
+  (`98afdd758617122a1fc6c3ce8cf3602925280c57`, an extra `echo extra` run
+  step) showed this cloud agent's Shell tool never ran that script. `git
+  push` to a closed local port exited 128 from git itself. `gh pr create`
+  exited 1 because the integration cannot call `createPullRequest`. Running
+  the script directly on those same commands exited 2 and denied.
+  `ManagePullRequest` did not consult the hook; it refused only because the
+  branch was not on the remote. Required GitHub checks stay the real gate.
+- `scripts/ci-local --install` wires `.githooks/pre-push` into the hook
+  path git will actually run, without changing `core.hooksPath`. When that
+  path is Cursor's dispatcher directory, the command links `pre-push` to
+  the dispatcher and points the dispatcher's original hooks directory at
+  `.githooks/pre-push`. A clone with no `core.hooksPath` gets the link in
+  `.git/hooks`. `git config core.hooksPath .githooks` is the direct setup.
+  The hook runs `scripts/ci-local`. A delete-only push skips it. `gh pr
+  create` and `ManagePullRequest` do not run it.
 - `scripts/ci-local` may skip work when this clean tree hash already passed.
   The cache is under `${XDG_CACHE_HOME:-$HOME/.cache}/homelab-ci-local`, not
   in the repo. Hooks always execute `scripts/ci-local`; they do not trust a
@@ -235,11 +244,11 @@
   long-running app to start and no language dependency manifests. Standard
   commands live in `docs/operator-runbook.md` (owner deploy) and the
   `## Agent Workflows` section above (validate/secrets).
-- `git push` and `gh pr create` / `gh pr ready` from the agent shell run
-  `.cursor/hooks/ci-local-gate`, which executes `scripts/ci-local` on a clean
-  tree and can take several minutes. A failing check denies the command.
-  `git config core.hooksPath .githooks` makes a plain git push run the same
-  check. See `## Local CI`.
+- `.cursor/hooks.json` does not run for this cloud agent's Shell tool or
+  for `ManagePullRequest`. Those paths skip the local hook script.
+  `scripts/ci-local --install` chains `.githooks/pre-push` through the
+  platform git dispatcher without replacing `core.hooksPath`. Required
+  GitHub checks are the gate for a push or a pull request. See `## Local CI`.
 - Secret-sort scripts export `LC_ALL=C` themselves via `lib-service-secrets`.
   The generated secret block in `.github/workflows/deploy.yml` is sorted under
   C collation (underscore sorts after letters). Under `en_US.UTF-8`, bare

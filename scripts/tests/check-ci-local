@@ -50,6 +50,115 @@ MUST_NOT_MATCH = (
 )
 
 
+def git_hooks_path() -> str | None:
+    proc = subprocess.run(
+        ["git", "config", "--get", "core.hooksPath"],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip()
+
+
+def restore_hooks_path(previous: str | None) -> None:
+    if previous is None:
+        subprocess.run(
+            ["git", "config", "--unset", "core.hooksPath"],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        return
+    subprocess.run(
+        ["git", "config", "core.hooksPath", previous],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def check_install() -> None:
+    previous = git_hooks_path()
+    try:
+        direct = run([str(CI_LOCAL), "--install"])
+        if direct.returncode != 0:
+            raise AssertionError(direct.stdout + direct.stderr)
+        if "core.hooksPath .githooks" not in direct.stdout and "installed pre-push" not in direct.stdout:
+            raise AssertionError(direct.stdout + direct.stderr)
+        again = run([str(CI_LOCAL), "--install"])
+        if again.returncode != 0:
+            raise AssertionError(again.stdout + again.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dispatcher = base / "cursor-hooks"
+            original = base / "original-hooks"
+            dispatcher.mkdir()
+            original.mkdir()
+            script = dispatcher / ".dispatcher"
+            script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            script.chmod(0o755)
+            (dispatcher / ".cursor-original-hooks-path").write_text(str(original), encoding="utf-8")
+            subprocess.run(
+                ["git", "config", "core.hooksPath", str(dispatcher)],
+                cwd=ROOT,
+                check=True,
+            )
+            installed = run([str(CI_LOCAL), "--install"])
+            if installed.returncode != 0:
+                raise AssertionError(installed.stdout + installed.stderr)
+            if "cursor hooks dispatcher" not in installed.stdout:
+                raise AssertionError(installed.stdout + installed.stderr)
+            if git_hooks_path() != str(dispatcher):
+                raise AssertionError("core.hooksPath changed during --install")
+            link = dispatcher / "pre-push"
+            if not link.is_symlink() or os.readlink(link) != ".dispatcher":
+                raise AssertionError(f"dispatcher pre-push link is {link!s} -> {os.readlink(link) if link.is_symlink() else 'not a symlink'}")
+            repo_hook = original / "pre-push"
+            if not repo_hook.is_symlink() or Path(os.readlink(repo_hook)) != ROOT / ".githooks" / "pre-push":
+                raise AssertionError(f"original pre-push does not point at the repo hook: {os.readlink(repo_hook) if repo_hook.is_symlink() else repo_hook}")
+            repeat = run([str(CI_LOCAL), "--install"])
+            if repeat.returncode != 0:
+                raise AssertionError(repeat.stdout + repeat.stderr)
+
+            blocked = base / "blocked-hooks"
+            blocked.mkdir()
+            (blocked / ".dispatcher").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (blocked / ".dispatcher").chmod(0o755)
+            (blocked / ".cursor-original-hooks-path").write_text(str(original), encoding="utf-8")
+            (blocked / "pre-push").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "config", "core.hooksPath", str(blocked)],
+                cwd=ROOT,
+                check=True,
+            )
+            refused = run([str(CI_LOCAL), "--install"])
+            if refused.returncode == 0:
+                raise AssertionError("a foreign pre-push hook was replaced")
+            if "not replacing" not in refused.stderr:
+                raise AssertionError(refused.stdout + refused.stderr)
+            if (blocked / "pre-push").is_symlink():
+                raise AssertionError("foreign pre-push was replaced with a symlink")
+
+        subprocess.run(
+            ["git", "config", "core.hooksPath", ".githooks"],
+            cwd=ROOT,
+            check=True,
+        )
+        direct_path = run([str(CI_LOCAL), "--install"])
+        if direct_path.returncode != 0 or "core.hooksPath .githooks" not in direct_path.stdout:
+            raise AssertionError(direct_path.stdout + direct_path.stderr)
+        if git_hooks_path() != ".githooks":
+            raise AssertionError("--install changed core.hooksPath .githooks")
+    finally:
+        restore_hooks_path(previous)
+
+
 def run(args: list[str], *, timeout: int = 60) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         args,
@@ -231,6 +340,7 @@ def main() -> int:
         if key in scrubbed:
             raise AssertionError(f"hook environment still contains {key}")
 
+    check_install()
     self_test = run([str(CI_LOCAL), "--self-test"], timeout=120)
     if self_test.returncode != 0:
         raise AssertionError(self_test.stdout + self_test.stderr)
