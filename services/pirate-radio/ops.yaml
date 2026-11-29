@@ -45,3 +45,5 @@ secrets:
 # or postgres:<container>:<database>:<user>. See docs/storage-guide.md.
 storage:
   - postgres:pirate-radio-postgres:pirate_radio:pirate_radio
+  - files:data/library:nas-only
+  - files:data/state.json

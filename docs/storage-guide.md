@@ -65,10 +65,15 @@ days unless the topic sets `retention.ms`, S3 `deploy-gate/` and `db-backups/`
 365 days. Shortening a retention is major tier.
 
 **Backups.** Every store with data you cannot regenerate is declared in its
-service's `ops.yaml` (`storage:` with `sqlite:<path>` or
-`postgres:<container>:<database>:<user>`). `homelab-backup` backs each one up
-nightly, uploads it to S3 `db-backups/`, and runs a restore drill every month.
-See `services/homelab-backup/README.md`.
+service's `ops.yaml` (`storage:` with `sqlite:<path>`,
+`postgres:<container>:<database>:<user>` or `files:<path>[:nas-only]`).
+`homelab-backup` on the Mac mini dumps databases nightly and files weekly and
+keeps 3 copies. `homelab-backup-nas` pulls them to the NAS every night, which
+is the primary copy (GFS: 14 daily, 8 weekly, 12 monthly), and backs up the
+NAS's own `files:` stores. Once a week it uploads one zstd-compressed,
+age-encrypted archive of everything not marked `nas-only` to S3 `db-backups/`.
+Restore drills run monthly from the NAS and quarterly from S3. See
+`services/homelab-backup/README.md`.
 
 **Secrets.** Database passwords and connection strings go through
 `set-service-secrets` and the host private overlay. Bind database ports to
@@ -78,18 +83,22 @@ the Docker network only; never publish them on the tailnet.
 
 | Store | Host | Kind | Backup | Restore tested |
 | --- | --- | --- | --- | --- |
-| homelab-functions `notifications.sqlite3` (notifications, actions, workflow reports) | Mac mini | SQLite | Manual pre-migration copy only | No |
-| homelab-functions `pebble-events.sqlite3` | Mac mini | SQLite | None | No |
-| homelab-sre-agent `sre-agent.sqlite3` | Mac mini | SQLite | None | No |
-| fleet-catchup, waiting, mealie-planner, instacart-history-service, homebox, streaming-sessions collector | Mac mini | SQLite | None | No |
-| authentik-postgres (16) | Mac mini | Postgres | One manual dump (July 2026); README describes a manual procedure | No |
-| mealie-postgres (17) | Mac mini | Postgres | None (README marks it TODO) | No |
-| pirate-radio-postgres (17) | Mac mini | Postgres | One manual dump (July 2026) | No |
-| streaming-sessions-postgres (18) | Mac mini | Postgres | None | No |
+| homelab-functions `notifications.sqlite3` (notifications, actions, workflow reports) | Mac mini | SQLite | Nightly (homelab-backup) | Monthly drill |
+| homelab-functions `pebble-events.sqlite3` | Mac mini | SQLite | Nightly | Monthly drill |
+| homelab-sre-agent `sre-agent.sqlite3` | Mac mini | SQLite | Nightly | Monthly drill |
+| fleet-catchup, waiting, mealie-planner, instacart-history-service, homebox, streaming-sessions collector | Mac mini | SQLite | Nightly | Monthly drill |
+| authentik-postgres (16) | Mac mini | Postgres | Nightly | Monthly drill |
+| mealie-postgres (17) | Mac mini | Postgres | Nightly | Monthly drill |
+| pirate-radio-postgres (17) | Mac mini | Postgres | Nightly | Monthly drill |
+| streaming-sessions-postgres (18) | Mac mini | Postgres | Nightly | Monthly drill |
+| Mealie recipe images and users, Authentik media, Pirate Radio `state.json` | Mac mini | Files | Weekly | Monthly drill (file count and bytes) |
+| Pirate Radio audio library | Mac mini | Files | Weekly, NAS only (regenerable, mp3 does not compress) | Monthly drill |
+| Pirate Radio `playwright-profile` | Mac mini | Browser cache | Not backed up (re-login with `pirate-radio-reauth-browser`) | n/a |
 | streaming-sessions-kafka (KRaft, auto-create off) | Mac mini | Kafka | Not needed (rebuildable stream) | n/a |
 | Prometheus (30d) and Grafana | Mac mini | TSDB and Grafana DB | Dashboards are provisioned from this repo | n/a |
-| Service `data/` dirs on the NAS (netalertx, portainer, smoke signal, probe) | NAS | Files | Not checked | No |
-| S3 `deploy-gate/`, `db-backups/` | AWS | Object store, 365-day lifecycle | Is itself the off-host copy; no scheduled writer yet | n/a |
+| Smoke signal and tailnet probe `data/` | NAS | Files | Nightly on the NAS (homelab-backup-nas) | Monthly drill |
+| Portainer volume | NAS | Docker volume | Not backed up (Portainer config is not the source of truth; deploys come from this repo) | n/a |
+| S3 `deploy-gate/`, `db-backups/` | AWS | Object store, 365-day lifecycle | Is itself the off-host copy: one weekly encrypted archive from homelab-backup-nas | Quarterly drill |
 
 There is no Loki and no Redis. Logs stay in Docker; caches stay in process.
 

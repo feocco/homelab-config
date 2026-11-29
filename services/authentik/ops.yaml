@@ -39,3 +39,4 @@ secrets:
 # or postgres:<container>:<database>:<user>. See docs/storage-guide.md.
 storage:
   - postgres:authentik-postgres:authentik:authentik
+  - files:data/media
