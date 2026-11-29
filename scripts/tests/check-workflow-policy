@@ -328,6 +328,39 @@ if "workflow_dispatch" not in live_on or "branches: [main]" not in live_on:
     raise AssertionError(
         "deploy-tooling-live.yml must run on push to main and workflow_dispatch"
     )
+paths_match = re.search(r"(?ms)^[ \t]*push:\n(?:.*\n)*?[ \t]*paths:\n((?:[ \t]*-[ \t]+.+(?:\n|$))+)", live_on)
+if not paths_match:
+    raise AssertionError(
+        "deploy-tooling-live.yml must limit push to relevant paths so docs-only commits skip the runner"
+    )
+live_paths = [
+    line.strip().lstrip('-').strip().strip(chr(39) + chr(34))
+    for line in paths_match.group(1).splitlines()
+    if line.strip()
+]
+for required in (
+    "scripts/**",
+    "services/**",
+    "hosts/**",
+    ".github/workflows/deploy-tooling-live.yml",
+):
+    if required not in live_paths:
+        raise AssertionError(f"live workflow path filter must include {required}")
+# A docs-only push like #72 (AGENTS.md, docs/adr, .agents/skills) must not match.
+docs_only = (
+    ".agents/skills/homelab-docker-deploy/SKILL.md",
+    "AGENTS.md",
+    "docs/adr/0001-unified-homelab-identity.md",
+)
+
+def path_filter_matches(path: str, pattern: str) -> bool:
+    if pattern.endswith("/**"):
+        prefix = pattern[:-3]
+        return path == prefix or path.startswith(prefix + "/")
+    return path == pattern
+
+if any(path_filter_matches(path, pattern) for path in docs_only for pattern in live_paths):
+    raise AssertionError("docs-only paths like #72 must not trigger the live workflow")
 if "runs-on: [self-hosted, macmini]" not in live_text:
     raise AssertionError("live tailnet checks must run on the macmini self-hosted runner")
 if "github.repository == 'feocco/homelab-config'" not in live_text:
