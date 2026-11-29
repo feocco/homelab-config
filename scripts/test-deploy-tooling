@@ -139,6 +139,7 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-tailnet-split-dns offline
   run_check check-route-auth offline
   run_check check-pr-evidence offline
+  run_check check-auth-not-weakened offline
   run_check check-idp-isolation offline
   run_check check-redeploy-image offline
   run_check check-deploy-guards offline

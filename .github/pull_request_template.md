@@ -5,7 +5,7 @@ with no http(s) link, or on a blank Changelog line. HTML comments like this
 one do not count. Rules: AGENTS.md "Engineering charter".
 -->
 
-Tier: <!-- normal or major. Major waits for Joe's yes. Paths in .github/risk-paths.yml are major. -->
+Tier: <!-- normal, audited or major (see .github/risk-paths.yml). Audited needs a second bot's plan review and an audit log link. Major waits for Joe's yes. -->
 
 Changelog: <!-- One line: what changed, why, and what Joe gets. -->
 

@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Fixture suite for scripts/check-auth-not-weakened, using a throwaway git repo.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+CHECK="${ROOT}/scripts/check-auth-not-weakened"
+tmp="$(mktemp -d)"
+trap 'rm -rf "${tmp}"' EXIT
+fail=0
+
+repo="${tmp}/repo"
+mkdir -p "${repo}/services/app/" "${repo}/services/open/" "${repo}/services/authentik/blueprints"
+cat >"${repo}/services/app/ops.yaml" <<'YML'
+service: app
+route_hostname: app.home.example.com
+route_auth: authentik_forward_auth
+route_auth_bypass_paths:
+  - /health
+YML
+cat >"${repo}/services/open/ops.yaml" <<'YML'
+service: open
+route_hostname: open.home.example.com
+route_auth: tailnet_open
+YML
+cat >"${repo}/services/authentik/blueprints/40-forward.yaml" <<'YML'
+version: 1
+entries:
+  - id: app-provider
+    model: authentik_providers_proxy.proxyprovider
+    identifiers:
+      name: app-forward-auth
+    attrs:
+      mode: forward_single
+  - id: app-app
+    model: authentik_core.application
+    identifiers:
+      slug: app
+    attrs:
+      provider: !KeyOf app-provider
+  - model: authentik_policies.policybinding
+    identifiers:
+      target: !KeyOf app-app
+      group: !KeyOf owners
+      order: 0
+  - model: authentik_outposts.outpost
+    identifiers:
+      managed: goauthentik.io/outposts/embedded
+    attrs:
+      providers:
+        - !KeyOf app-provider
+YML
+git -C "${repo}" init -q -b main
+git -C "${repo}" -c user.name=t -c user.email=t@example.com add -A
+git -C "${repo}" -c user.name=t -c user.email=t@example.com commit -qm base
+
+reset() { git -C "${repo}" checkout -q -- . ; git -C "${repo}" clean -qfd; }
+expect() {
+  local want="$1" name="$2"; shift 2
+  local rc=0
+  "${CHECK}" --repo "${repo}" --base main "$@" >"${tmp}/out" 2>&1 || rc=$?
+  if [[ "${want}" == pass && "${rc}" -ne 0 ]] || [[ "${want}" == fail && "${rc}" -eq 0 ]]; then
+    echo "FAIL ${name}: expected ${want}, exit ${rc}"; cat "${tmp}/out"; fail=1
+  else
+    echo "ok ${name}"
+  fi
+  reset
+}
+
+expect pass "no change"
+
+sed -i 's/route_auth: tailnet_open/route_auth: authentik_forward_auth/' "${repo}/services/open/ops.yaml"
+expect pass "adding auth is allowed"
+
+sed -i 's/route_auth: authentik_forward_auth/route_auth: authentik_oidc/' "${repo}/services/app/ops.yaml"
+sed -i '/route_auth_bypass_paths/,$d' "${repo}/services/app/ops.yaml"
+expect pass "forward auth to OIDC stays Authentik"
+
+sed -i 's/route_auth: authentik_forward_auth/route_auth: tailnet_open/' "${repo}/services/app/ops.yaml"
+expect fail "switch route to open"
+
+sed -i 's/route_auth: authentik_forward_auth/route_auth: api_token/' "${repo}/services/app/ops.yaml"
+expect fail "Authentik to api_token"
+
+sed -i '/^route_auth: /d' "${repo}/services/app/ops.yaml"
+expect fail "route_auth removed"
+
+printf '  - /v1/*\n' >>"${repo}/services/app/ops.yaml"
+expect fail "new bypass path"
+
+rm -rf "${repo}/services/app"
+expect pass "whole service removed is not an auth change"
+
+sed -i '/^route_hostname/d' "${repo}/services/app/ops.yaml"
+expect pass "route removed is not an auth change"
+
+python3 - "${repo}/services/authentik/blueprints/40-forward.yaml" <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+s = s.replace("""  - model: authentik_policies.policybinding
+    identifiers:
+      target: !KeyOf app-app
+      group: !KeyOf owners
+      order: 0
+""", "")
+open(p, "w").write(s)
+PY
+expect fail "policy binding removed"
+
+sed -i '/^        - !KeyOf app-provider/d' "${repo}/services/authentik/blueprints/40-forward.yaml"
+expect fail "provider removed from outpost"
+
+rm "${repo}/services/authentik/blueprints/40-forward.yaml"
+expect fail "blueprint file deleted"
+
+sed -i 's/route_auth: authentik_forward_auth/route_auth: tailnet_open/' "${repo}/services/app/ops.yaml"
+expect pass "Joe-approved label lets a weakening through" --approved
+
+sed -i 's/route_auth: authentik_forward_auth/route_auth: tailnet_open/' "${repo}/services/app/ops.yaml"
+git -C "${repo}" -c user.name=t -c user.email=t@example.com commit -qam weaken
+expect fail "ref to ref comparison" --base HEAD~1 --head HEAD
+git -C "${repo}" reset -q --hard HEAD~1
+
+exit "${fail}"
