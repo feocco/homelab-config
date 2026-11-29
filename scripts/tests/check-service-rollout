@@ -840,14 +840,13 @@ PYTHONPATH="${REPO_DIR}/scripts/lib" python3 - "${REPO_DIR}" "${validator_tmp}" 
 import errno
 import importlib.machinery
 import importlib.util
-import os
 import pathlib
 import socket
 import sys
-import urllib.error
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 repo = pathlib.Path(sys.argv[1])
-tmp = pathlib.Path(sys.argv[2])
 loader = importlib.machinery.SourceFileLoader(
     "validate_service_rollout", str(repo / "scripts/validate-service-rollout")
 )
@@ -864,12 +863,84 @@ assert module.expected_route_dns_addr(repo, "macmini", "auth.home.feocco.com") !
     repo / "hosts/macmini/services.yaml"
 )
 
-# Unreachable peer -> skip; connection refused is reachable-but-broken.
 reason = module.unreachable_error_reason(OSError(errno.EHOSTUNREACH, "No route to host"))
 assert reason, f"EHOSTUNREACH should be unreachable, got {reason!r}"
 refused = module.tcp_unreachable_reason("http://127.0.0.1:1/health", timeout=1)
-# Port 1 is almost always connection-refused on a loopback interface, not a skip.
 assert refused is None, f"connection refused should not skip, got {refused!r}"
+
+now = datetime(2026, 11, 29, 16, 0, tzinfo=ZoneInfo("America/New_York"))
+assert module.skip_until_state("2026-11-30", now)[0] == "ok"
+assert module.skip_until_state("2026-11-28", now)[0] == "expired"
+assert module.skip_until_state("2026-12-15", now)[0] == "invalid"
+assert module.decide_skip({"skip_until": "2026-11-30"}, "cannot reach x", now)[0] == "skip"
+assert module.decide_skip({"skip_until": "2026-11-28"}, "cannot reach x", now)[0] == "fail"
+assert module.decide_skip({}, "cannot reach x", now)[0] == "fail"
+
+sample = """service=homelab-smoke-signal host=nasfeo check=live mode=smoketest
+live proof  skip    Health endpoint skipped: cannot reach 192.168.1.191:8095 (skip_until 2026-11-30)
+"""
+skips = module.parse_live_skips(sample)
+assert skips and skips[0]["service"] == "homelab-smoke-signal" and skips[0]["host"] == "nasfeo"
+summary = module.format_live_skip_summary(skips)
+assert "homelab-smoke-signal" in summary and "cannot reach 192.168.1.191:8095" in summary
+assert "No live checks were skipped" in module.format_live_skip_summary([])
+
+tmp = pathlib.Path(sys.argv[2])
+
+
+def write_demo(root: pathlib.Path, extra: str) -> None:
+    service = root / "services/validator-demo"
+    service.mkdir(parents=True, exist_ok=True)
+    (service / "ops.yaml").write_text(
+        "service: validator-demo\n"
+        "kind: app\n"
+        "host: macmini\n"
+        "source_repo: feocco/validator-demo\n"
+        "image: ghcr.io/feocco/validator-demo:latest\n"
+        "public_image: false\n"
+        "container: validator-demo\n"
+        "http_port: 19080\n"
+        "health_path: /health\n"
+        "live_base_url: https://validator-demo-does-not-exist.home.feocco.com\n"
+        "route_hostname: validator-demo-does-not-exist.home.feocco.com\n"
+        "route_https: true\n"
+        "monitoring: false\n"
+        "sre: false\n"
+        "secrets:\n"
+        + extra
+    )
+
+
+missing_root = tmp / "missing-dns-unit"
+write_demo(missing_root, "")
+real_getaddrinfo = socket.getaddrinfo
+
+def fake_getaddrinfo(host, port, *args, **kwargs):
+    if "validator-demo-does-not-exist.home.feocco.com" in str(host):
+        raise socket.gaierror(8, "nodename nor servname provided, or not known")
+    return real_getaddrinfo(host, port, *args, **kwargs)
+
+socket.getaddrinfo = fake_getaddrinfo
+try:
+    missing_reason = module.missing_home_dns_reason("validator-demo-does-not-exist.home.feocco.com")
+    assert missing_reason and "DNS is missing" in missing_reason
+    missing = module.Validator(
+        base_dir=missing_root, service="validator-demo", host="macmini", check="live", mode="smoketest"
+    )
+    missing.check_live()
+    assert missing.failed, missing.rows
+    assert any("DNS is missing for validator-demo-does-not-exist.home.feocco.com" in row[2] for row in missing.rows), missing.rows
+finally:
+    socket.getaddrinfo = real_getaddrinfo
+
+pending_root = tmp / "pending-dns-unit"
+write_demo(pending_root, "rollout: pending\n")
+pending = module.Validator(
+    base_dir=pending_root, service="validator-demo", host="macmini", check="live", mode="smoketest"
+)
+pending.check_live()
+assert not pending.failed, pending.rows
+assert any("Rollout is pending" in row[2] for row in pending.rows), pending.rows
 PY
 
 # Reachable-but-broken health must fail, even in smoketest mode.
@@ -896,27 +967,60 @@ fi
 kill "${broken_pid}" 2>/dev/null || true
 wait "${broken_pid}" 2>/dev/null || true
 
-# Unroutable destination (TEST-NET-1) must skip instead of fail.
+# Unroutable destination with a current skip_until must skip instead of fail.
 cp -R "${validator_fixture}" "${validator_tmp}/unreachable-health"
 python3 - "${validator_tmp}/unreachable-health/services/validator-demo/ops.yaml" <<'PY'
 import pathlib
 import sys
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 path = pathlib.Path(sys.argv[1])
 text = path.read_text()
 lines = [line for line in text.splitlines(keepends=True) if not line.startswith(("docs_path:", "openapi_path:", "api_framework:"))]
-path.write_text("".join(lines).replace("monitoring: true", "monitoring: false").replace("sre: true", "sre: false") + "live_base_url: http://192.0.2.1:8095\n")
+tomorrow = (datetime.now(ZoneInfo("America/New_York")).date() + timedelta(days=1)).isoformat()
+path.write_text(
+    "".join(lines).replace("monitoring: true", "monitoring: false").replace("sre: true", "sre: false")
+    + f"live_base_url: http://192.0.2.1:8095\nskip_until: {tomorrow}\n"
+)
 PY
 unreachable_out="${validator_tmp}/unreachable-health.out"
 if ! "${validator_tmp}/unreachable-health/scripts/validate-service-rollout" --base-dir "${validator_tmp}/unreachable-health" --service validator-demo --host macmini --check live --mode smoketest >"${unreachable_out}" 2>&1; then
   cat "${unreachable_out}" >&2
-  echo "unreachable health should skip and exit 0" >&2
+  echo "unreachable health with skip_until should skip and exit 0" >&2
   exit 1
 fi
 assert_contains "${unreachable_out}" "Health endpoint skipped"
 if grep -q "  fail  " "${unreachable_out}"; then
-  echo "unreachable health must not fail the check" >&2
+  echo "unreachable health with skip_until must not fail the check" >&2
   cat "${unreachable_out}" >&2
+  exit 1
+fi
+
+# A stale skip_until must fail.
+cp -R "${validator_fixture}" "${validator_tmp}/stale-skip"
+python3 - "${validator_tmp}/stale-skip/services/validator-demo/ops.yaml" <<'PY'
+import pathlib
+import sys
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+path = pathlib.Path(sys.argv[1])
+text = path.read_text()
+lines = [line for line in text.splitlines(keepends=True) if not line.startswith(("docs_path:", "openapi_path:", "api_framework:"))]
+yesterday = (datetime.now(ZoneInfo("America/New_York")).date() - timedelta(days=1)).isoformat()
+path.write_text(
+    "".join(lines).replace("monitoring: true", "monitoring: false").replace("sre: true", "sre: false")
+    + f"live_base_url: http://192.0.2.1:8095\nskip_until: {yesterday}\n"
+)
+PY
+stale_out="${validator_tmp}/stale-skip.out"
+assert_fails "${stale_out}" "${validator_tmp}/stale-skip/scripts/validate-service-rollout" --base-dir "${validator_tmp}/stale-skip" --service validator-demo --host macmini --check live --mode smoketest
+assert_contains "${stale_out}" "skip_until"
+assert_contains "${stale_out}" "has passed"
+if grep -q "  skip  " "${stale_out}"; then
+  echo "stale skip_until must fail, not skip" >&2
+  cat "${stale_out}" >&2
   exit 1
 fi
 

@@ -9,6 +9,7 @@ http_port: 8787
 port_env: SERVICE_PORT
 health_path: /health
 live_base_url: https://catchup.home.feocco.com
+rollout: pending
 tailnet: false
 monitoring: true
 sre: true
