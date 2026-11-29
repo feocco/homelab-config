@@ -8,6 +8,8 @@ services:
       - .env
     ports:
       - "${HOST_BIND_ADDR:-127.0.0.1}:${SERVICE_PORT:-8095}:${SERVICE_PORT:-8095}"
+      # Second listener on the NAS tailnet address. Unset falls back to loopback, never 0.0.0.0.
+      - "${TAILNET_BIND_ADDR:-127.0.0.1}:${SERVICE_PORT:-8095}:${SERVICE_PORT:-8095}"
     volumes:
       - ./data:/app/data
     logging:
