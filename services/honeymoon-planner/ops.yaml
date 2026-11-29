@@ -14,8 +14,6 @@ monitoring: true
 sre: false
 route_hostname: honeymoon-planner.home.feocco.com
 route_auth: authentik_forward_auth
-route_auth_bypass_paths:
-  - /health
 route_target_port: 43127
 route_https: true
 route_dns: unifi
