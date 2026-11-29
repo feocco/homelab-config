@@ -41,7 +41,7 @@ if "secrets." in text or "vars." in text:
 for forbidden in ("homelab-deploy", "docker compose", "docker-compose", "set -x", "printenv AWS_SECRET"):
     if forbidden in text:
         fail(f"workflow must not contain {forbidden!r}")
-for marker in ("::add-mask::${bucket}", "::add-mask::${key_id}", "::add-mask::${account}"):
+for marker in ("printf '::%s::%s\\n' add-mask", 'mask "${bucket}"', 'mask "${key_id}"', 'mask "${account}"'):
     if marker not in text:
         fail(f"missing mask {marker}")
 

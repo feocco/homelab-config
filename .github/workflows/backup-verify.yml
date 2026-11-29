@@ -50,17 +50,19 @@ jobs:
       - name: Mask identifiers
         run: |
           set -euo pipefail
+          # GitHub's add-mask workflow command, built with printf.
+          mask() { printf '::%s::%s\n' add-mask "$1"; }
           bucket="$(docker exec "${CONTAINER}" printenv BACKUP_S3_BUCKET || true)"
           key_id="$(docker exec "${CONTAINER}" printenv AWS_ACCESS_KEY_ID || true)"
           if [ -z "${bucket}" ] || [ -z "${key_id}" ]; then
             echo "::error::S3 settings are not in the ${CONTAINER} container env"
             exit 1
           fi
-          echo "::add-mask::${bucket}"
-          echo "::add-mask::${key_id}"
+          mask "${bucket}"
+          mask "${key_id}"
           account="$(printf '%s' "${bucket}" | grep -oE '[0-9]{12}' | head -n1 || true)"
           if [ -n "${account}" ]; then
-            echo "::add-mask::${account}"
+            mask "${account}"
           fi
           {
             echo "VERIFY_BUCKET=${bucket}"
