@@ -128,6 +128,7 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-service-inventory offline
   run_check check-secret-rendering offline
   run_check check-service-rollout offline --offline
+  run_check check-validator-runner-python offline
   run_check check-tailscale-services offline
   run_check check-authentik-config offline
   run_check check-docs-site offline --offline
@@ -137,12 +138,17 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-caddy-routes offline
   run_check check-route-convention offline
   run_check check-tailnet-split-dns offline
+  run_check check-route-auth offline
+  run_check check-pr-evidence offline
+  run_check check-auth-not-weakened offline
+  run_check check-idp-isolation offline
   run_check check-redeploy-image offline
   run_check check-deploy-guards offline
   run_check check-workflow-policy offline
   run_check check-deploy-service-choices offline
   run_check check-tailnet-client-probe offline
   run_check check-blackbox-targets offline
+  run_check check-homelab-backup offline
 fi
 
 if [[ "${SCOPE}" != "offline" ]]; then
@@ -151,17 +157,40 @@ if [[ "${SCOPE}" != "offline" ]]; then
   run_check check-service-docs-migration live --live
 fi
 
-python3 - "${results_dir}" "${SCOPE}" "${failed}" "${JSON}" <<'PY'
+python3 - "${results_dir}" "${SCOPE}" "${failed}" "${JSON}" "${REPO_DIR}" <<'PY'
+import importlib.machinery
+import importlib.util
 import json
+import os
 import pathlib
 import sys
 
-results_dir, scope, failed, as_json = sys.argv[1:]
+results_dir, scope, failed, as_json, repo_dir = sys.argv[1:]
 checks = [
     json.loads(path.read_text(encoding="utf-8"))
     for path in sorted(pathlib.Path(results_dir).glob("*.json"))
 ]
 payload = {"suite": scope, "success": failed == "0", "checks": checks}
+
+if scope in {"live", "all"}:
+    loader = importlib.machinery.SourceFileLoader(
+        "validate_service_rollout", str(pathlib.Path(repo_dir) / "scripts/validate-service-rollout")
+    )
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    log_text = "\n".join(
+        path.read_text(encoding="utf-8", errors="replace")
+        for path in sorted(pathlib.Path(results_dir).glob("*.log"))
+    )
+    summary = module.format_live_skip_summary(module.parse_live_skips(log_text))
+    print(summary, end="")
+    dest = os.environ.get("GITHUB_STEP_SUMMARY", "")
+    if dest:
+        with pathlib.Path(dest).open("a", encoding="utf-8") as handle:
+            handle.write(summary if summary.endswith("\n") else summary + "\n")
+
 if as_json == "true":
     json.dump(payload, sys.stdout, indent=2)
     sys.stdout.write("\n")

@@ -109,6 +109,11 @@ scrape_configs:
           service: waiting
           host: macmini
       - targets:
+          - http://host.docker.internal:8787/health
+        labels:
+          service: fleet-catchup
+          host: macmini
+      - targets:
           - http://host.docker.internal:8100/health
         labels:
           service: instacart-history-service

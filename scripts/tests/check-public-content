@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Prove the public-content guard flags what it should and passes what it should."""
+import importlib.machinery
+import importlib.util
+import pathlib
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+loader = importlib.machinery.SourceFileLoader("guard", str(ROOT / "scripts/check-public-content"))
+spec = importlib.util.spec_from_loader("guard", loader)
+guard = importlib.util.module_from_spec(spec)
+loader.exec_module(guard)
+
+# Names are matched by hash; zzcanaryname is a synthetic entry so this test
+# does not have to spell out a real one.
+MUST_FAIL = {
+    "public IPv4": "upstream 45.33.12.9",
+    "public IPv6": "upstream 2606:4700::6810:1",
+    "personal email": "owner: someone@mail-provider.net",
+    "listed name": "notify Zzcanaryname when done",
+    "public feocco host": "url: https://secret.feocco.com",
+    "quick tunnel": "https://abc-def.trycloudflare.com",
+}
+MUST_PASS = {
+    "private and tailnet IPs": "10.0.0.1 100.81.237.11 192.168.1.43 fd7a:115c:a1e0::1",
+    "doc ranges": "203.0.113.5 198.51.100.7 2001:db8::1",
+    "public resolver": "dns 1.1.1.1",
+    "placeholder email": "AUTHENTIK_BOOTSTRAP_EMAIL=owner@example.com",
+    "ssh user at private IP": "ssh://maclab@192.168.1.43",
+    "internal host": "https://grafana.home.feocco.com",
+    "reviewed public host": "https://mealie.feocco.com",
+    "version strings": "runner 2.338.2 python 3.14",
+    "times and C++": "12:30:00 std::vector",
+    "allow marker": "upstream 45.33.12.9  # public-content: allow",
+}
+
+failures = []
+for label, line in MUST_FAIL.items():
+    if not guard.check_line(line):
+        failures.append(f"should fail but passed: {label}")
+for label, line in MUST_PASS.items():
+    if found := guard.check_line(line):
+        failures.append(f"should pass but failed: {label} -> {found}")
+
+if failures:
+    print("\n".join(failures))
+    sys.exit(1)
+print(f"public-content guard: {len(MUST_FAIL)} rejects and {len(MUST_PASS)} passes behave as expected")

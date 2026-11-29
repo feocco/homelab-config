@@ -6,9 +6,16 @@ Caddy. For every service listed in ADR 0002 (which must equal the set of
 services with route_auth: authentik_forward_auth) the Compose file must:
   - publish ports only on 127.0.0.1 (literal, no variable bind address),
   - not use network_mode (host or otherwise),
-  - define exactly one service and no `networks:`, so the container sits alone
-    on its own project default network.
+  - define exactly one service,
+  - not join an external or shared network.
+
+The implicit Compose project network is the default. A service may customize
+only `networks.default` with a project-local explicit IPAM subnet in
+10.87.0.0/16 (one /24 per service) so Docker does not auto-allocate from
+exhausted default address pools. `external: true`, a custom network name, or
+any non-default network remains forbidden.
 """
+import ipaddress
 import pathlib
 import re
 import sys
@@ -17,6 +24,7 @@ import yaml
 
 REPO = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parents[2])
 ADR = REPO / "docs/adr/0002-never-implement-custom-auth.md"
+IPAM_POOL = ipaddress.ip_network("10.87.0.0/16")
 errors: list[str] = []
 
 section = re.search(r"^## Services using forward auth\n(.*?)(?=^## |\Z)", ADR.read_text(), re.M | re.S)
@@ -33,6 +41,39 @@ for name in sorted(declared - listed):
 for name in sorted(listed - declared):
     errors.append(f"{name}: listed in ADR 0002 but its route is not authentik_forward_auth")
 
+
+def check_default_network(name: str, networks: dict) -> None:
+    extra = sorted(set(networks) - {"default"})
+    if extra:
+        errors.append(f"{name}: compose may only customize the default network (also found {extra})")
+        return
+    default = networks.get("default") or {}
+    if not isinstance(default, dict):
+        errors.append(f"{name}: default network must be a mapping with explicit IPAM")
+        return
+    if default.get("external"):
+        errors.append(f"{name}: default network must not be external")
+        return
+    if default.get("name"):
+        errors.append(f"{name}: default network must not be renamed or join a named network")
+        return
+    configs = (default.get("ipam") or {}).get("config") or []
+    subnets = [item.get("subnet") for item in configs if isinstance(item, dict) and item.get("subnet")]
+    if len(subnets) != 1:
+        errors.append(f"{name}: default network must declare exactly one explicit IPAM subnet")
+        return
+    try:
+        network = ipaddress.ip_network(subnets[0], strict=True)
+    except ValueError:
+        errors.append(f"{name}: invalid IPAM subnet {subnets[0]!r}")
+        return
+    if network.prefixlen != 24 or not network.subnet_of(IPAM_POOL) or network == IPAM_POOL:
+        errors.append(
+            f"{name}: IPAM subnet {network} must be a /24 inside {IPAM_POOL} "
+            "(one /24 per service; see ADR 0002)"
+        )
+
+
 for name in sorted(listed | declared):
     compose_path = REPO / "services" / name / "docker-compose.yml"
     if not compose_path.exists():
@@ -43,7 +84,7 @@ for name in sorted(listed | declared):
     if len(services) != 1:
         errors.append(f"{name}: compose must define exactly one service (found {len(services)})")
     if compose.get("networks"):
-        errors.append(f"{name}: compose must not define or join networks")
+        check_default_network(name, compose.get("networks") or {})
     for svc_name, svc in services.items():
         if "network_mode" in svc:
             errors.append(f"{name}/{svc_name}: network_mode is not allowed")

@@ -62,8 +62,7 @@ while service startup no longer depends on LAN DNS cache state inside Docker.
 - Authentik, Google, and Tailscale are reusable platform components.
 - The OIDC contract is reusable in concept, but Pirate Radio keeps its
   implementation repo-local until a second application proves the abstraction.
-- No Authentik proxy outpost, forward-auth middleware, shared database,
-  OpenFGA, Casbin, or tenant framework is introduced.
+- No shared database, OpenFGA, Casbin, or tenant framework is introduced.
 - `akadmin` is independent break-glass access and is not Joe's daily account.
 - Optional TOTP/passkey enrollment is user-managed; MFA is not mandatory in v1.
 

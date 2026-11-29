@@ -226,6 +226,26 @@ services:
       autofix: false
       repo_daily_limit: 1
 
+  fleet-catchup:
+    containers:
+      - fleet-catchup
+    images:
+      - ghcr.io/feocco/fleet-catchup:*
+    source:
+      repo: feocco/fleet-catchup
+      path_hint: /Users/feocco/code/fleet-catchup
+    issue_repo: feocco/fleet-catchup
+    deploy:
+      path: services/fleet-catchup
+    runbook_url: https://github.com/feocco/homelab-config/tree/main/services/fleet-catchup
+    labels:
+      - homelab-sre
+      - fleet-catchup
+    sre:
+      enabled: true
+      autofix: false
+      repo_daily_limit: 1
+
   waiting:
     containers:
       - waiting
@@ -328,25 +348,6 @@ services:
       autofix: false
       repo_daily_limit: 1
 
-  dog-bowl-monitor:
-    containers:
-      - dog-bowl-monitor
-    images:
-      - ghcr.io/feocco/dog-bowl-monitor:*
-    source:
-      repo: feocco/dog-bowl-monitor
-      path_hint: /Users/feocco/code/dog-bowl-monitor
-    issue_repo: feocco/dog-bowl-monitor
-    deploy:
-      path: services/dog-bowl-monitor
-    runbook_url: https://github.com/feocco/homelab-config/tree/main/services/dog-bowl-monitor
-    labels:
-      - homelab-sre
-      - dog-bowl-monitor
-    sre:
-      enabled: false
-      autofix: false
-      repo_daily_limit: 1
 
   laundry-monitor:
     containers:

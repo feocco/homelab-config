@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Prove deploy validators can start on the NAS runner Python (3.8),
+# not just on the GitHub-hosted Python used by Preflight.
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+TEST_FILE="${REPO_DIR}/scripts/tests/validator_runner_python.py"
+
+if command -v python3.8 >/dev/null 2>&1; then
+  python3.8 "${TEST_FILE}"
+  exit 0
+fi
+
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  # python:3.8 is enough to catch stdlib gaps; the pinned NAS runner image
+  # (ghcr.io/myoung34/docker-github-actions-runner:2.338.2) also ships 3.8.10.
+  docker run --rm \
+    -v "${REPO_DIR}:${REPO_DIR}:ro" \
+    -w "${REPO_DIR}" \
+    python:3.8-slim-bullseye \
+    python "${TEST_FILE}"
+  exit 0
+fi
+
+if [[ -n "${GITHUB_ACTIONS:-}" || -n "${CI:-}" ]]; then
+  echo "Python 3.8 or Docker is required in CI to test the NAS runner runtime." >&2
+  exit 1
+fi
+
+echo "Skipping NAS-runner Python 3.8 check; no python3.8 or Docker on this machine."
+exit 0

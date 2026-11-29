@@ -69,6 +69,11 @@ links:
     href: https://github.com/feocco/homelab-config/blob/main/services/caddy/README.md
     description: Caddy, DNS, and route declaration model
     icon: caddy.png
+  - name: Changelog
+    group: Sources of Truth
+    href: https://github.com/feocco/homelab-changelog/blob/main/CHANGELOG.md
+    description: What changed in the homelab and personal software, by day
+    icon: github.png
   - name: Secrets Workflow
     group: Sources of Truth
     href: https://github.com/feocco/homelab-config/blob/main/service-secrets.yaml
