@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import yaml
+
 
 REPO_DIR = Path(__file__).resolve().parents[2]
 VALIDATOR = REPO_DIR / "scripts" / "check-workflow-policy"
@@ -145,11 +147,25 @@ for passing_fixture in (
     "call-only-workflow-run.yml",
     "guard-with-always.yml",
     "job-elevation.yml",
+    "preflight-main.yml",
 ):
     if f"{passing_fixture}:" in fixture_output:
         raise AssertionError(
             f"{passing_fixture} should not produce a finding:\n{fixture_output}"
         )
+
+preflight_as_deploy = run_validator(
+    FIXTURE_DIR / ".github" / "workflows",
+    EXPECTED_REPOSITORY,
+    ".github/workflows/preflight-main.yml",
+)
+preflight_output = preflight_as_deploy.stdout + preflight_as_deploy.stderr
+if "preflight-main.yml:" in preflight_output:
+    raise AssertionError(
+        "a preflight job on push to main and workflow_dispatch must stay allowed "
+        "when the self-hosted deploy job needs it:\n"
+        f"{preflight_output}"
+    )
 
 repo_result = run_validator(
     REPO_DIR / ".github" / "workflows",
@@ -161,6 +177,196 @@ if repo_result.returncode != 0:
         f"current repository workflows should pass:\n"
         f"{repo_result.stdout}{repo_result.stderr}"
     )
+
+PREFLIGHT_COMMAND = "LC_ALL=C ./scripts/test-deploy-tooling --offline"
+STATUS_OVERRIDE = re.compile(r"\b(?:always|failure|cancelled)\s*\(")
+
+
+def runner_labels(job: dict) -> set[str]:
+    runs_on = job.get("runs-on")
+    if isinstance(runs_on, str):
+        return {runs_on}
+    if isinstance(runs_on, list):
+        return {str(label) for label in runs_on}
+    return set()
+
+
+def preflight_gate_errors(deploy_text: str) -> list[str]:
+    workflow = yaml.safe_load(deploy_text) or {}
+    errors: list[str] = []
+    triggers = workflow.get("on", workflow.get(True)) or {}
+    if isinstance(triggers, str):
+        triggers = {triggers: None}
+    elif isinstance(triggers, list):
+        triggers = {event: None for event in triggers}
+    if {"pull_request", "pull_request_target"} & set(triggers):
+        errors.append(
+            "deploy.yml must stay on push to main and workflow_dispatch so preflight "
+            "cannot reach a self-hosted runner from pull_request"
+        )
+    jobs = workflow.get("jobs") or {}
+    preflight = jobs.get("preflight")
+    if not isinstance(preflight, dict):
+        return errors + [
+            "deploy.yml must keep a preflight job for push to main and workflow_dispatch"
+        ]
+    if preflight.get("runs-on") != "ubuntu-latest":
+        errors.append("deploy.yml preflight must run on ubuntu-latest")
+    if "github.repository == 'feocco/homelab-config'" not in str(preflight.get("if", "")):
+        errors.append(
+            "deploy.yml preflight is inside the deploy workflow and must keep the repository guard"
+        )
+    steps = [step for step in preflight.get("steps") or [] if isinstance(step, dict)]
+    if not any(str(step.get("run", "")).strip() == PREFLIGHT_COMMAND for step in steps):
+        errors.append(
+            f"deploy.yml preflight must run exactly `{PREFLIGHT_COMMAND}` so a failed check fails the job"
+        )
+    if preflight.get("continue-on-error") or any(step.get("continue-on-error") for step in steps):
+        errors.append(
+            "deploy.yml preflight must not set continue-on-error; a failed check has to fail the job"
+        )
+    deploy_jobs = {
+        name: job
+        for name, job in jobs.items()
+        if isinstance(job, dict) and "self-hosted" in runner_labels(job)
+    }
+    if not deploy_jobs:
+        errors.append("deploy.yml must keep its self-hosted deploy jobs")
+    for name, job in sorted(deploy_jobs.items()):
+        needs = job.get("needs") or []
+        if "preflight" not in ([needs] if isinstance(needs, str) else list(needs)):
+            errors.append(f"deploy.yml {name} must need the preflight job")
+        if STATUS_OVERRIDE.search(str(job.get("if", ""))):
+            errors.append(
+                f"deploy.yml {name} must not use always(), failure(), or cancelled(); "
+                "it would deploy after a failed preflight"
+            )
+    return errors
+
+
+def replace_in_job(text: str, job: str, old: str, new: str) -> str:
+    start = text.index(f"\n  {job}:\n")
+    following = re.search(r"\n  [A-Za-z0-9_-]+:\n", text[start + 1 :])
+    end = start + 1 + following.start() if following else len(text)
+    block = text[start:end]
+    if old not in block:
+        raise AssertionError(f"mutation fixture expects {old!r} in deploy.yml job {job}")
+    return text[:start] + block.replace(old, new, 1) + text[end:]
+
+
+PREFLIGHT_BYPASSES = (
+    (
+        "deploy-macmini runs after a failed preflight with always()",
+        "deploy-macmini",
+        "&& success() &&",
+        "&& always() &&",
+    ),
+    (
+        "deploy-nasfeo runs after a failed preflight with !cancelled()",
+        "deploy-nasfeo",
+        "&& success() &&",
+        "&& !cancelled() &&",
+    ),
+    (
+        "deploy-nasfeo no longer needs preflight",
+        "deploy-nasfeo",
+        "    needs: preflight\n",
+        "",
+    ),
+    (
+        "the preflight job sets continue-on-error",
+        "preflight",
+        "    runs-on: ubuntu-latest\n",
+        "    runs-on: ubuntu-latest\n    continue-on-error: true\n",
+    ),
+    (
+        "the preflight suite step sets continue-on-error",
+        "preflight",
+        "        run: LC_ALL=C ./scripts/test-deploy-tooling --offline\n",
+        "        continue-on-error: true\n"
+        "        run: LC_ALL=C ./scripts/test-deploy-tooling --offline\n",
+    ),
+    (
+        "the preflight suite step ignores its exit status",
+        "preflight",
+        "        run: LC_ALL=C ./scripts/test-deploy-tooling --offline\n",
+        "        run: LC_ALL=C ./scripts/test-deploy-tooling --offline || true\n",
+    ),
+)
+
+deploy_text = (REPO_DIR / ".github" / "workflows" / "deploy.yml").read_text()
+gate_errors = preflight_gate_errors(deploy_text)
+if gate_errors:
+    raise AssertionError("\n".join(gate_errors))
+accepted_bypasses = [
+    label
+    for label, job, old, new in PREFLIGHT_BYPASSES
+    if not preflight_gate_errors(replace_in_job(deploy_text, job, old, new))
+]
+if accepted_bypasses:
+    raise AssertionError(
+        "the preflight gate check accepted a deploy.yml where:\n  "
+        + "\n  ".join(accepted_bypasses)
+    )
+
+offline_workflow = (REPO_DIR / ".github" / "workflows" / "deploy-tooling.yml").read_text()
+if "test-deploy-tooling --offline" not in offline_workflow:
+    raise AssertionError(
+        "GitHub-hosted Deploy Tooling must run scripts/test-deploy-tooling --offline"
+    )
+if "self-hosted" in offline_workflow:
+    raise AssertionError("offline Deploy Tooling must stay on GitHub-hosted runners")
+
+live_path = REPO_DIR / ".github" / "workflows" / "deploy-tooling-live.yml"
+if not live_path.is_file():
+    raise AssertionError("live tailnet checks must keep a self-hosted workflow")
+live_text = live_path.read_text()
+live_on, _, _ = live_text.partition("\njobs:\n")
+if re.search(r"(?m)^[ \t]*pull_request\s*:", live_on):
+    raise AssertionError("deploy-tooling-live.yml must not run from pull_request")
+if "workflow_dispatch" not in live_on or "branches: [main]" not in live_on:
+    raise AssertionError(
+        "deploy-tooling-live.yml must run on push to main and workflow_dispatch"
+    )
+paths_match = re.search(r"(?ms)^[ \t]*push:\n(?:.*\n)*?[ \t]*paths:\n((?:[ \t]*-[ \t]+.+(?:\n|$))+)", live_on)
+if not paths_match:
+    raise AssertionError(
+        "deploy-tooling-live.yml must limit push to relevant paths so docs-only commits skip the runner"
+    )
+live_paths = [
+    line.strip().lstrip('-').strip().strip(chr(39) + chr(34))
+    for line in paths_match.group(1).splitlines()
+    if line.strip()
+]
+for required in (
+    "scripts/**",
+    "services/**",
+    "hosts/**",
+    ".github/workflows/deploy-tooling-live.yml",
+):
+    if required not in live_paths:
+        raise AssertionError(f"live workflow path filter must include {required}")
+# A docs-only push like #72 (AGENTS.md, docs/adr, .agents/skills) must not match.
+docs_only = (
+    ".agents/skills/homelab-docker-deploy/SKILL.md",
+    "AGENTS.md",
+    "docs/adr/0001-unified-homelab-identity.md",
+)
+
+def path_filter_matches(path: str, pattern: str) -> bool:
+    if pattern.endswith("/**"):
+        prefix = pattern[:-3]
+        return path == prefix or path.startswith(prefix + "/")
+    return path == pattern
+
+if any(path_filter_matches(path, pattern) for path in docs_only for pattern in live_paths):
+    raise AssertionError("docs-only paths like #72 must not trigger the live workflow")
+if "runs-on: [self-hosted, macmini]" not in live_text:
+    raise AssertionError("live tailnet checks must run on the macmini self-hosted runner")
+if "github.repository == 'feocco/homelab-config'" not in live_text:
+    raise AssertionError("the live tailnet job must keep the repository guard")
+if "test-deploy-tooling --live" not in live_text:
+    raise AssertionError("the live workflow must run scripts/test-deploy-tooling --live")
 
 gate_text = (REPO_DIR / ".github" / "workflows" / "workflow-policy.yml").read_text()
 action_refs = re.findall(r"\buses:\s*\S+@([^\s#]+)", gate_text)

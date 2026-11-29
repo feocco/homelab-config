@@ -12,8 +12,8 @@ Tailscale decides who can connect, Authentik proves who signed in, Authentik
 groups grant coarse access, and the application owns sessions and row-level
 authorization.
 
-Use native OIDC when an application supports it. Do not add an Authentik proxy
-outpost, forward-auth middleware, or trusted identity headers as a shortcut.
+Use Caddy `route_auth: authentik_forward_auth` for owner-only tools, or the
+OIDC contract below for multi-user apps. Follow `AGENTS.md` and ADR 0002.
 
 ## Read First
 

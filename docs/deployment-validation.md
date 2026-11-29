@@ -88,6 +88,13 @@ Optional fields enable additional units:
 - `status_path: /v1/status` checks the status endpoint identifies the service.
 - `live_base_url: http://maclabs-mac-mini.taildf3445.ts.net:8102` enables live
   HTTP validation.
+- `rollout: pending` marks a service that is not deployed yet. Live DNS and
+  HTTP route checks are waived until the marker is removed. A `*.home.feocco.com`
+  hostname with no DNS record fails the live check unless this field is set.
+- `skip_until: 2026-11-30` (a date in America/New_York, today or tomorrow) is
+  required to skip an unreachable health target. The skip is listed in the
+  GitHub job summary. Once the date passes, the same unreachability fails the
+  live check. This is a reviewed, rerunnable expiry, not a hidden Actions cache.
 - `tailnet: true` checks Tailscale Serve config and dry-run apply.
 - `route_hostname: home.feocco.com` declares the LAN HTTPS hostname.
 - `route_target_port: 7576` declares the backend port Caddy should proxy to.
@@ -343,6 +350,12 @@ External dependencies used by validation:
 
 `scripts/test-deploy-tooling` is the blessed command for deploy tooling
 regression checks. Keep it as a thin orchestrator over focused subchecks.
+`--offline` is the deterministic suite for GitHub-hosted runners. `--live`
+keeps the tailnet proofs, including the validator-demo strict live check of
+`https://grafana.home.feocco.com/api/health` and the docs index fetch of
+`https://hello-nas.home.feocco.com/docs`, for the self-hosted macmini workflow.
+The default `--all` runs both. `--json` prints one object with each check's
+status.
 
 `scripts/generate-service-catalog` and `scripts/generate-homepage-config` build
 dashboard/catalog artifacts from `ops.yaml`, host manifests, Compose,

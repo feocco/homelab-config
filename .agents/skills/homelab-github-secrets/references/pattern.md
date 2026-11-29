@@ -7,8 +7,8 @@ ignored local <service>/.env
   -> scripts/set-service-secrets
   -> GitHub Actions secrets on feocco/homelab-config
   -> generated workflow env block
-  -> scripts/render-service-env on the NAS runner
-  -> /volume1/docker/homelab-config/<service>/.env
+  -> scripts/render-service-env on whichever host deploys
+  -> services/<service>/.env
   -> docker-compose env_file
   -> container environment
 ```
@@ -25,7 +25,7 @@ ignored local <service>/.env
 GitHub Actions does not let shell scripts read arbitrary repository secrets by name during a workflow run. Secrets must be explicitly referenced in workflow YAML, for example:
 
 ```yaml
-HELLO_NAS__HOST_PORT: ${{ secrets.HELLO_NAS__HOST_PORT }}
+CADDY__CLOUDFLARE_API_TOKEN: ${{ secrets.CADDY__CLOUDFLARE_API_TOKEN }}
 ```
 
 The manifest still helps because `scripts/generate-service-secret-workflow-env` writes those explicit references deterministically.

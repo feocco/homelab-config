@@ -116,18 +116,26 @@ LAN address in both cases.
 For `route_public_dns: cloudflare-tunnel`, do not let repo tooling overwrite
 the existing Cloudflare Tunnel/Access record.
 
-5. Validate before deploy:
+5. Tailscale split DNS is a separate provider (needs the `TAILSCALE_API_KEY`
+   repository secret):
+
+```bash
+./scripts/dispatch-route-dns --provider tailscale --mode check --watch
+./scripts/dispatch-route-dns --provider tailscale --mode apply --watch
+```
+
+6. Validate before deploy:
 
 ```bash
 LC_ALL=C ./scripts/validate-service-rollout --service <service> --host macmini --check config --mode strict
 LC_ALL=C ./scripts/tests/check-caddy-routes
 ```
 
-6. Deploy Caddy first, then the service. Branch deploys must be canaries on the
+7. Deploy Caddy first, then the service. Branch deploys must be canaries on the
 production host. Merge to `main` and redeploy from `main` for durable
 production truth.
 
-7. Validate live:
+8. Validate live:
 
 ```bash
 LC_ALL=C ./scripts/validate-service-rollout --service <service> --host macmini --check live --mode strict

@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Fixture suite for check-pr-evidence. Usage: test-check-pr-evidence <path-to-check-pr-evidence>
+set -euo pipefail
+CHECK="${1:?path to check-pr-evidence}"
+tmp="$(mktemp -d)"
+trap 'rm -rf "${tmp}"' EXIT
+fail=0
+
+expect() {
+  local want="$1" name="$2" file="$3" rc=0
+  "${CHECK}" --body-file "${file}" >"${tmp}/out" 2>&1 || rc=$?
+  if [[ "${want}" == pass && "${rc}" -ne 0 ]] || [[ "${want}" == fail && "${rc}" -eq 0 ]]; then
+    echo "FAIL ${name}: expected ${want}, exit ${rc}"; cat "${tmp}/out"; fail=1
+  else
+    echo "ok ${name}"
+  fi
+}
+
+good='Tier: normal
+
+## Security
+Route keeps `route_auth: authentik_forward_auth`.
+
+## Blast radius
+One service on macmini.
+
+## Rollback
+Revert this PR and redeploy.
+
+## Verification
+- CI: https://github.com/feocco/homelab-config/actions/runs/1
+
+Changelog: Fixed the thing so it stops paging.'
+printf '%s\n' "${good}" >"${tmp}/good.md"
+expect pass "filled template" "${tmp}/good.md"
+
+printf '%s\n' "${good}" | sed '/^## Rollback/,/^$/d' >"${tmp}/missing.md"
+expect fail "missing section" "${tmp}/missing.md"
+
+printf '%s\n' "${good}" | sed 's#^Revert this PR and redeploy.#<!-- How to undo -->#' >"${tmp}/comment-only.md"
+expect fail "section with only a template comment" "${tmp}/comment-only.md"
+
+printf '%s\n' "${good}" | sed 's#^Revert this PR and redeploy.#TODO#' >"${tmp}/todo.md"
+expect fail "section with TODO" "${tmp}/todo.md"
+
+printf '%s\n' "${good}" | sed 's#https://github.com/feocco/homelab-config/actions/runs/1#ran it locally#' >"${tmp}/nolink.md"
+expect fail "verification without link" "${tmp}/nolink.md"
+
+printf '%s\n' "${good}" | sed 's#^Changelog:.*#Changelog:#' >"${tmp}/nochangelog.md"
+expect fail "blank changelog" "${tmp}/nochangelog.md"
+
+printf '%s\n' "${good}" | sed '/^Changelog:/d' >"${tmp}/nochangeline.md"
+expect fail "missing changelog line" "${tmp}/nochangeline.md"
+
+printf '%s\n' "${good}" | sed 's#^Tier: normal#Tier: <!-- normal or major -->#' >"${tmp}/notier.md"
+expect pass "tier unset is not enforced" "${tmp}/notier.md"
+
+printf '%s\n' "${good}" | sed 's#^\#\# Blast radius#\#\#\# blast radius#' >"${tmp}/case.md"
+expect pass "heading level and case" "${tmp}/case.md"
+
+printf '{"pull_request":{"body":"","user":{"login":"dependabot[bot]"}}}' >"${tmp}/dependabot.json"
+rc=0; "${CHECK}" --event "${tmp}/dependabot.json" >/dev/null 2>&1 || rc=$?
+if [[ "${rc}" -ne 0 ]]; then echo "FAIL dependabot exemption"; fail=1; else echo "ok dependabot exemption"; fi
+
+printf '{"pull_request":{"body":null,"user":{"login":"feocco"}}}' >"${tmp}/nullbody.json"
+rc=0; "${CHECK}" --event "${tmp}/nullbody.json" >/dev/null 2>&1 || rc=$?
+if [[ "${rc}" -ne 1 ]]; then echo "FAIL null body should fail with 1, got ${rc}"; fail=1; else echo "ok null body"; fi
+
+exit "${fail}"

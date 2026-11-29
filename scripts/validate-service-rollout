@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pathlib
@@ -13,7 +16,14 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
+from datetime import datetime, time, timedelta, tzinfo
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # Python < 3.9; NAS runner image is Python 3.8
+    ZoneInfo = None  # type: ignore[misc, assignment]
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR / "lib"))
@@ -54,7 +64,7 @@ def parse_env(path: pathlib.Path) -> dict[str, str]:
             continue
         key, value = line.split("=", 1)
         if key.startswith("export "):
-            key = key.removeprefix("export ")
+            key = key[len("export "):]
         values[key] = value
     return values
 
@@ -302,6 +312,254 @@ def host_tailnet_addr(path: pathlib.Path) -> str:
             return str(clean_scalar(match.group(1)))
     return ""
 
+_CLOUDFLARE_DNS_MOD = None
+
+def _sync_cloudflare_dns():
+    global _CLOUDFLARE_DNS_MOD
+    if _CLOUDFLARE_DNS_MOD is None:
+        loader = importlib.machinery.SourceFileLoader(
+            "sync_cloudflare_dns", str(SCRIPT_DIR / "sync-cloudflare-dns")
+        )
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("unable to load scripts/sync-cloudflare-dns")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _CLOUDFLARE_DNS_MOD = module
+    return _CLOUDFLARE_DNS_MOD
+
+
+def expected_route_dns_addr(base_dir: pathlib.Path, host: str, hostname: str) -> str:
+    """Expected A record for a route hostname from the split-DNS/Cloudflare plan."""
+    for record in _sync_cloudflare_dns().desired_records(base_dir, host):
+        if record["name"] == hostname:
+            return record["value"]
+    return host_tailnet_addr(base_dir / "hosts" / host / "services.yaml")
+
+
+_UNREACHABLE_ERRNOS = {
+    errno.EHOSTUNREACH,
+    errno.ENETUNREACH,
+}
+if hasattr(errno, "EHOSTDOWN"):
+    _UNREACHABLE_ERRNOS.add(errno.EHOSTDOWN)
+if hasattr(errno, "ENETDOWN"):
+    _UNREACHABLE_ERRNOS.add(errno.ENETDOWN)
+
+_UNREACHABLE_TEXT = (
+    "no route to host",
+    "network is unreachable",
+    "host is down",
+    "network is down",
+)
+
+
+def unreachable_error_reason(exc: BaseException) -> str:
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, urllib.error.URLError) and current.reason is not None:
+            current = current.reason if isinstance(current.reason, BaseException) else current
+        if isinstance(current, OSError) and current.errno in _UNREACHABLE_ERRNOS:
+            return str(current)
+        message = str(current).lower()
+        if any(token in message for token in _UNREACHABLE_TEXT):
+            return str(current)
+        current = current.__cause__ or current.__context__
+    return ""
+
+
+def tcp_unreachable_reason(url: str, timeout: float = 3) -> str | None:
+    """Return a skip reason if the runner cannot complete a TCP connect."""
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname
+    if not host:
+        return None
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        return f"cannot reach {host}:{port} (name resolution failed: {exc})"
+    last_error: OSError | socket.timeout | None = None
+    for family, socktype, proto, _canon, sockaddr in infos:
+        sock = socket.socket(family, socktype, proto)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(sockaddr)
+            return None
+        except socket.timeout as exc:
+            last_error = exc
+        except OSError as exc:
+            if exc.errno == errno.ECONNREFUSED:
+                return None
+            last_error = exc
+        finally:
+            sock.close()
+    if last_error is None:
+        return f"cannot reach {host}:{port}"
+    if isinstance(last_error, socket.timeout) or isinstance(last_error, TimeoutError):
+        return f"cannot reach {host}:{port} (connection timed out)"
+    reason = unreachable_error_reason(last_error)
+    if reason:
+        return f"cannot reach {host}:{port} ({reason})"
+    if last_error.errno in _UNREACHABLE_ERRNOS:
+        return f"cannot reach {host}:{port} ({last_error})"
+    # Timed-out or otherwise unrouted connect: skip, do not fail.
+    if getattr(last_error, "errno", None) in {errno.ETIMEDOUT, errno.EAGAIN, errno.EWOULDBLOCK}:
+        return f"cannot reach {host}:{port} ({last_error})"
+    return f"cannot reach {host}:{port} ({last_error})"
+
+
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> datetime:
+    """Return the n-th weekday (Mon=0 .. Sun=6) of month as a naive midnight datetime."""
+    first = datetime(year, month, 1)
+    day = 1 + (weekday - first.weekday()) % 7 + (n - 1) * 7
+    return datetime(year, month, day)
+
+
+class _AmericaNewYork(tzinfo):
+    """US Eastern Time with post-2006 DST rules, used when zoneinfo is unavailable."""
+
+    def tzname(self, dt: datetime | None) -> str:
+        return "EDT" if self.dst(dt) else "EST"
+
+    def utcoffset(self, dt: datetime | None) -> timedelta:
+        return timedelta(hours=-5) + self.dst(dt)
+
+    def dst(self, dt: datetime | None) -> timedelta:
+        if dt is None:
+            return timedelta(0)
+        naive = dt.replace(tzinfo=None)
+        start = _nth_weekday(naive.year, 3, 6, 2).replace(hour=2)
+        # 02:00 EDT on the first Sunday in November is 01:00 EST.
+        end = _nth_weekday(naive.year, 11, 6, 1).replace(hour=1)
+        if start <= naive < end:
+            return timedelta(hours=1)
+        return timedelta(0)
+
+
+if ZoneInfo is not None:
+    HOMELAB_TZ = ZoneInfo("America/New_York")
+else:
+    HOMELAB_TZ = _AmericaNewYork()
+VALID_ROLLOUT_STATES = {"pending"}
+
+
+def is_home_feocco_hostname(host: str) -> bool:
+    name = (host or "").rstrip(".").lower()
+    return name == "home.feocco.com" or name.endswith(".home.feocco.com")
+
+
+def parse_skip_until(value: object) -> datetime | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        if "T" in raw or " " in raw:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=HOMELAB_TZ)
+            return parsed.astimezone(HOMELAB_TZ)
+        day = datetime.strptime(raw, "%Y-%m-%d").date()
+        return datetime.combine(day, time(23, 59, 59), tzinfo=HOMELAB_TZ)
+    except ValueError:
+        return None
+
+
+def skip_until_state(value: object, now: datetime | None = None) -> tuple[str, str]:
+    """Return (ok|expired|invalid, detail) for a skip_until value."""
+    now = now or datetime.now(HOMELAB_TZ)
+    expiry = parse_skip_until(value)
+    if expiry is None:
+        return "invalid", f"skip_until must be YYYY-MM-DD, got {value!r}"
+    today = now.astimezone(HOMELAB_TZ).date()
+    latest = today + timedelta(days=1)
+    if expiry.date() > latest:
+        return "invalid", (
+            f"skip_until {value} is more than about 24 hours out "
+            f"(latest allowed is {latest.isoformat()})"
+        )
+    if expiry < now:
+        return "expired", f"skip_until {value} has passed"
+    return "ok", f"skip_until {value}"
+
+
+def decide_skip(manifest: dict[str, object], reason: str, now: datetime | None = None) -> tuple[str, str]:
+    """Allow a live skip only when skip_until is present and still in force."""
+    raw = manifest.get("skip_until")
+    if raw in (None, ""):
+        return (
+            "fail",
+            f"{reason}; add skip_until (today or tomorrow, America/New_York) to skip for up to 24 hours",
+        )
+    status, detail = skip_until_state(raw, now)
+    if status == "ok":
+        return "skip", f"{reason} ({detail})"
+    if status == "expired":
+        return "fail", f"{reason}; {detail}"
+    return "fail", f"{reason}; {detail}"
+
+
+def missing_home_dns_reason(hostname: str, port: int = 443) -> str | None:
+    if not is_home_feocco_hostname(hostname):
+        return None
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        return f"DNS is missing for {hostname}: {exc}"
+    if not infos:
+        return f"DNS is missing for {hostname}: no addresses"
+    return None
+
+
+def parse_live_skips(text: str) -> list[dict[str, str]]:
+    skips: list[dict[str, str]] = []
+    service = host = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("service="):
+            fields = dict(
+                part.split("=", 1) for part in line.split() if "=" in part
+            )
+            service = fields.get("service", "")
+            host = fields.get("host", "")
+            continue
+        match = re.match(r"^(.+?)\s{2,}skip\s{2,}(.*)$", line)
+        if match:
+            skips.append(
+                {
+                    "service": service,
+                    "host": host,
+                    "unit": match.group(1).strip(),
+                    "reason": match.group(2).strip(),
+                }
+            )
+    return skips
+
+
+def format_live_skip_summary(skips: list[dict[str, str]]) -> str:
+    lines = ["## Live check skips", ""]
+    if not skips:
+        lines.append("No live checks were skipped.")
+        lines.append("")
+        return "\n".join(lines)
+    for item in skips:
+        where = f"**{item['service']}** on {item['host']}" if item.get("host") else f"**{item['service']}**"
+        lines.append(f"- {where}: {item['reason']}")
+    lines.append("")
+    lines.append(
+        f"{len(skips)} skip recorded. A skip is only allowed through its manifest "
+        "`skip_until` date and fails once that date passes."
+        if len(skips) == 1
+        else f"{len(skips)} skips recorded. A skip is only allowed through its manifest "
+        "`skip_until` date and fails once that date passes."
+    )
+    lines.append("")
+    return "\n".join(lines)
+
 
 def host_service_enabled(path: pathlib.Path, service: str) -> bool:
     return host_services(path).get(service, {}).get("enabled") is not False and service in host_services(path)
@@ -363,6 +621,19 @@ class Validator:
     def fail(self, unit: str, message: str) -> None:
         self.rows.append((unit, "fail", message))
 
+    def skip(self, unit: str, message: str) -> None:
+        self.rows.append((unit, "skip", message))
+
+    def apply_skip(self, manifest: dict[str, object], unit: str, reason: str) -> None:
+        status, message = decide_skip(manifest, reason)
+        if status == "skip":
+            self.skip(unit, message)
+        else:
+            self.fail(unit, message)
+
+    def rollout_pending(self, manifest: dict[str, object]) -> bool:
+        return str(manifest.get("rollout") or "") == "pending"
+
     @property
     def strict(self) -> bool:
         return self.mode == "strict"
@@ -413,6 +684,20 @@ class Validator:
             self.fail("manifest", f"host {self.host!r} is not declared in manifest hosts {hosts!r}")
         if manifest.get("kind") not in VALID_KINDS:
             self.fail("manifest", f"kind must be one of {', '.join(sorted(VALID_KINDS))}, got {manifest.get('kind')!r}")
+
+        rollout = manifest.get("rollout")
+        if rollout not in (None, ""):
+            if rollout not in VALID_ROLLOUT_STATES:
+                self.fail("manifest", f"rollout must be pending when set, got {rollout!r}")
+            else:
+                self.pass_("manifest", "Rollout is marked pending")
+        skip_until = manifest.get("skip_until")
+        if skip_until not in (None, ""):
+            status, detail = skip_until_state(skip_until)
+            if status == "ok":
+                self.pass_("manifest", detail)
+            else:
+                self.fail("manifest", detail)
 
         images = manifest_images(manifest)
         containers = manifest_containers(manifest)
@@ -784,6 +1069,10 @@ class Validator:
         manifest = self.load_manifest()
         if not manifest:
             return
+        if self.rollout_pending(manifest):
+            self.pass_("live proof", "Rollout is pending; live DNS and HTTP route checks are waived")
+            return
+
         base_url = host_scoped_value(manifest, "live_base_url", self.host).rstrip("/")
         if not base_url:
             self.pass_("live proof", "No live_base_url declared; skipping HTTP live checks")
@@ -791,27 +1080,42 @@ class Validator:
             health_path = str(manifest.get("health_path") or "")
             if health_path:
                 health_url = f"{base_url}{health_path}"
-                try:
-                    with urllib.request.urlopen(health_url, timeout=10) as response:
-                        body = response.read(4096).decode("utf-8", "replace")
-                    if response.status < 400:
-                        self.pass_("live proof", f"Health endpoint responds: {health_url}")
-                        try:
-                            payload = json.loads(body)
-                        except json.JSONDecodeError:
-                            payload = None
-                        if isinstance(payload, dict) and "status" in payload:
-                            if payload.get("status") == "ok":
-                                self.pass_("live proof", "Health payload reports status ok")
-                            else:
-                                (self.fail if self.strict else self.warn)(
-                                    "live proof",
-                                    f"Health payload status is {payload.get('status')!r}",
-                                )
+                parsed = urllib.parse.urlparse(health_url)
+                health_host = parsed.hostname or ""
+                health_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                missing_dns = missing_home_dns_reason(health_host, health_port)
+                if missing_dns:
+                    self.fail("live proof", missing_dns)
+                else:
+                    skip_reason = tcp_unreachable_reason(health_url)
+                    if skip_reason:
+                        self.apply_skip(manifest, "live proof", f"Health endpoint skipped: {skip_reason}")
                     else:
-                        raise urllib.error.URLError(f"HTTP {response.status}")
-                except Exception as exc:
-                    (self.fail if self.strict else self.warn)("live proof", f"Health endpoint failed: {exc}")
+                        try:
+                            with urllib.request.urlopen(health_url, timeout=10) as response:
+                                body = response.read(4096).decode("utf-8", "replace")
+                            if response.status < 400:
+                                self.pass_("live proof", f"Health endpoint responds: {health_url}")
+                                try:
+                                    payload = json.loads(body)
+                                except json.JSONDecodeError:
+                                    payload = None
+                                if isinstance(payload, dict) and "status" in payload:
+                                    if payload.get("status") == "ok":
+                                        self.pass_("live proof", "Health payload reports status ok")
+                                    else:
+                                        self.fail(
+                                            "live proof",
+                                            f"Health payload status is {payload.get('status')!r}",
+                                        )
+                            else:
+                                raise urllib.error.URLError(f"HTTP {response.status}")
+                        except Exception as exc:
+                            skip_reason = unreachable_error_reason(exc)
+                            if skip_reason:
+                                self.apply_skip(manifest, "live proof", f"Health endpoint skipped: {skip_reason}")
+                            else:
+                                self.fail("live proof", f"Health endpoint failed: {exc}")
             else:
                 self.pass_("live proof", "No health_path declared; skipping health endpoint check")
 
@@ -880,30 +1184,37 @@ class Validator:
         route_hosts = manifest.get("route_hosts")
         route_applies = not isinstance(route_hosts, list) or self.host in [str(value) for value in route_hosts]
         if route_hostname and manifest.get("route_https") is True and route_applies:
-            bind_addr = host_bind_addr(self.base_dir / "hosts" / self.host / "services.yaml")
             route_path = str(manifest.get("health_path") or "/")
             if not route_path.startswith("/"):
                 route_path = f"/{route_path}"
-            try:
-                resolved = {item[4][0] for item in socket.getaddrinfo(route_hostname, 443, type=socket.SOCK_STREAM)}
-                if bind_addr and bind_addr in resolved:
-                    self.pass_("live proof", f"Route DNS resolves {route_hostname} to {bind_addr}")
-                else:
-                    (self.fail if self.strict else self.warn)(
-                        "live proof",
-                        f"Route DNS resolved {route_hostname} to {sorted(resolved)}, expected {bind_addr}",
-                    )
-            except Exception as exc:
-                (self.fail if self.strict else self.warn)("live proof", f"Route DNS lookup failed: {exc}")
-            try:
-                with urllib.request.urlopen(f"https://{route_hostname}{route_path}", timeout=10) as response:
-                    response.read(4096)
-                if response.status < 400:
-                    self.pass_("live proof", f"HTTPS route responds: https://{route_hostname}{route_path}")
-                else:
-                    raise urllib.error.URLError(f"HTTP {response.status}")
-            except Exception as exc:
-                (self.fail if self.strict else self.warn)("live proof", f"HTTPS route failed: {exc}")
+            missing_dns = missing_home_dns_reason(route_hostname)
+            if missing_dns:
+                self.fail("live proof", missing_dns)
+            else:
+                expected_addr = expected_route_dns_addr(self.base_dir, self.host, route_hostname)
+                try:
+                    resolved = {item[4][0] for item in socket.getaddrinfo(route_hostname, 443, type=socket.SOCK_STREAM)}
+                    if expected_addr and expected_addr in resolved:
+                        self.pass_("live proof", f"Route DNS resolves {route_hostname} to {expected_addr}")
+                    else:
+                        (self.fail if self.strict else self.warn)(
+                            "live proof",
+                            f"Route DNS resolved {route_hostname} to {sorted(resolved)}, expected {expected_addr}",
+                        )
+                except Exception as exc:
+                    if is_home_feocco_hostname(route_hostname):
+                        self.fail("live proof", f"DNS is missing for {route_hostname}: {exc}")
+                    else:
+                        (self.fail if self.strict else self.warn)("live proof", f"Route DNS lookup failed: {exc}")
+                try:
+                    with urllib.request.urlopen(f"https://{route_hostname}{route_path}", timeout=10) as response:
+                        response.read(4096)
+                    if response.status < 400:
+                        self.pass_("live proof", f"HTTPS route responds: https://{route_hostname}{route_path}")
+                    else:
+                        raise urllib.error.URLError(f"HTTP {response.status}")
+                except Exception as exc:
+                    (self.fail if self.strict else self.warn)("live proof", f"HTTPS route failed: {exc}")
 
         if host_scoped_enabled(manifest, "monitoring", self.host) and self.host == "macmini":
             monitor_check = run([str(self.base_dir / "scripts/check-macmini-monitor-health")], cwd=self.base_dir, timeout=60)

@@ -1,6 +1,6 @@
 ---
 name: homelab-docker-deploy
-description: "Use when Codex needs to add, update, or troubleshoot deployment of a Dockerized service to Joe Feocco's multi-host homelab using the established workflow: app repo builds a GHCR image, private homelab-config repo stores Docker Compose runtime config, host service inventories whitelist deployable services, and self-hosted GitHub Actions runners deploy changes. Trigger for requests involving homelab deployment, Docker deployment, GHCR images, homelab-config, services.yaml, remote Docker Compose rollout, or adding a future repo to the same deployment pattern."
+description: "Use when Codex needs to add, update, or troubleshoot deployment of a Dockerized service to Joe Feocco's multi-host homelab using the established workflow: app repo builds a GHCR image, public homelab-config repo stores Docker Compose runtime config, host service inventories whitelist deployable services, and self-hosted GitHub Actions runners deploy changes. Trigger for requests involving homelab deployment, Docker deployment, GHCR images, homelab-config, services.yaml, remote Docker Compose rollout, or adding a future repo to the same deployment pattern."
 ---
 
 # Homelab Docker Deploy
@@ -86,14 +86,14 @@ Keep application code and runtime configuration separate.
      or container metrics are missing. State explicitly if monitoring is
      intentionally deferred.
    - Add `.env.example`; do not add real `.env`.
-   - If the service needs runtime environment values, use `$homelab-github-secrets` to add tracked non-secret values to `<service>/.env.config`, add only sensitive keys to `service-secrets.yaml`, upload ignored local `.env` secret values to GitHub Actions secrets, regenerate workflow secret mappings, and validate rendering.
+   - If the service needs runtime environment values, use `$homelab-github-secrets` to add tracked non-secret values to `<service>/.env.config`, regenerate workflow secret mappings, and validate rendering. Follow `AGENTS.md` for `optional_env`, private overlays, and `route_auth`.
    - Make an explicit SRE decision for every repo-managed app service:
      - Set `sre.enabled: true` when Joe should receive SRE issues/notifications for container errors.
      - Set `sre.enabled: false` or omit metadata only for infrastructure, intentionally unmanaged, noisy, experimental, or short-lived/dev containers.
-   - Add or update `homelab-sre-agent/services.yaml` so the log SRE agent can map the container/image back to the source repo, issue repo, deploy path, runbook, labels, `sre.enabled`, and `sre.autofix` decision.
+   - Add or update `services/homelab-sre-agent/services.yaml` so the log SRE agent can map the container/image back to the source repo, issue repo, deploy path, runbook, labels, `sre.enabled`, and `sre.autofix` decision.
    - If `sre.enabled: true`, verify the `homelab-sre` GitHub App is installed on the source/issue repo before relying on SRE issue comments, labels, or dispatch. If it is not installed, either install it or leave SRE disabled until it is.
    - Default `sre.autofix` to `false`; set it to `true` only when the source repo has a `homelab-sre-investigate` workflow, an `OPENAI_API_KEY` GitHub Actions secret, an `SRE_GITHUB_TOKEN` or approved bot/app PR token for draft PR creation, the repo is installed for the SRE GitHub App, and Joe explicitly wants draft PR automation for that service.
-   - Add config files only when they belong in the private homelab-config repo.
+   - Add config files only when they belong in this public repo.
    - Add `data/.gitkeep` for persistent state directories, not real runtime data.
    - Add the service to the chosen host manifest:
 
@@ -114,7 +114,7 @@ services:
    - For friend-private routes, also prove the public record uses the service
      TailVIP, raw TLS reaches the intended Caddy virtual host, and a friend
      identity cannot connect to an unrelated service.
-   - Run `./scripts/test-deploy-tooling`.
+   - Run `LC_ALL=C ./scripts/test-deploy-tooling --offline` for the deterministic suite. `--live` contacts the tailnet and belongs on the self-hosted macmini workflow. The default `--all` runs both.
    - Run `./scripts/homelab-deploy --host nasfeo --list`.
    - Run `./scripts/homelab-deploy --host macmini --list`.
    - Run `./scripts/homelab-deploy --host <host> <service> --dry-run --deploy-base-dir $HOME/code/homelab-config`.
@@ -182,7 +182,7 @@ services:
 - Do not end at "branch deployed" unless Joe explicitly wants temporary runtime
   state. Merge to `main` and redeploy from `main` when practical.
 - Do not deploy a service that requires environment values until `$homelab-github-secrets` has tracked non-secret config, uploaded required secret values, and `./scripts/check-service-secrets` passes.
-- Do not omit an SRE decision for repo-managed services. Either add explicit `homelab-sre-agent/services.yaml` metadata or state why the service should intentionally be unmanaged by the SRE agent.
+- Do not omit an SRE decision for repo-managed services. Either add explicit `services/homelab-sre-agent/services.yaml` metadata or state why the service should intentionally be unmanaged by the SRE agent.
 - Do not set `sre.autofix: true` unless the source repo has the wrapper workflow, required GitHub Actions secrets, GitHub App installation, and Joe wants approved Codex draft PRs for that service.
 - Do not make one giant Compose file unless services are tightly coupled.
 - Do not assume GHCR package visibility from repo visibility. New container packages may start private; verify the package itself.
