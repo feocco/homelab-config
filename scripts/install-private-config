@@ -1,5 +1,7 @@
 #!/bin/bash
 set -euo pipefail
+# Overlay files and temp files are owner-only from the moment they exist.
+umask 077
 
 # One-time migration helper: move identity fingerprints that were scrubbed from
 # tracked .env.config files into private, un-tracked host overlays consumed by
@@ -78,6 +80,8 @@ Options:
   --force                Overwrite existing overlay keys.
 
 Overlay root: ${HOMELAB_PRIVATE_CONFIG_DIR:-$HOME/homelab-private-config}
+
+Do not run this script with bash -x: the trace would print the values.
 EOF
 }
 
@@ -142,7 +146,10 @@ value_from_template() {
 write_overlays() {
   local deploy_base="$1"
   mkdir -p "${PRIVATE_ROOT}"
-  chmod 700 "${PRIVATE_ROOT}" 2>/dev/null || true
+  if ! chmod 700 "${PRIVATE_ROOT}"; then
+    echo "Could not set mode 700 on ${PRIVATE_ROOT}; refusing to write overlays." >&2
+    return 1
+  fi
 
   local entry host service key desc value src
   local wrote=0 skipped=0 missing=0
@@ -180,14 +187,16 @@ write_overlays() {
       continue
     fi
 
-    # Remove any existing line for this key (preserving unmanaged keys), then
-    # append the current value.
+    # Build the new file next to the old one (other keys kept, this key
+    # replaced), then swap it in with one mv so a crash never drops the key.
+    local tmp
+    tmp="$(mktemp "${overlay}.XXXXXX")"
     if [[ -f "${overlay}" ]]; then
-      grep -v "^${key}=" "${overlay}" > "${overlay}.tmp" 2>/dev/null || true
-      mv "${overlay}.tmp" "${overlay}"
+      grep -v "^${key}=" "${overlay}" > "${tmp}" || true
     fi
-    printf '%s=%s\n' "${key}" "${value}" >> "${overlay}"
-    chmod 600 "${overlay}"
+    printf '%s=%s\n' "${key}" "${value}" >> "${tmp}"
+    chmod 600 "${tmp}"
+    mv -f "${tmp}" "${overlay}"
     echo "  wrote   ${host}/${service} ${key}"
     wrote=$((wrote+1))
   done
