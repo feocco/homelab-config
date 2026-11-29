@@ -85,6 +85,7 @@ the Docker network only; never publish them on the tailnet.
 | --- | --- | --- | --- | --- |
 | homelab-functions `notifications.sqlite3` (notifications, actions, workflow reports) | Mac mini | SQLite | Nightly (homelab-backup) | Monthly drill |
 | homelab-functions `pebble-events.sqlite3` | Mac mini | SQLite | Nightly | Monthly drill |
+| homelab-functions `pebble-audio/` (Pebble ring recordings and JSON sidecars, kept permanently, about 11 to 15 MB per hour of speech) | Mac mini | Files | Nightly (`BACKUP_NIGHTLY_FILES`), weekly in the encrypted S3 archive (irreplaceable) | Monthly drill (file count and bytes) |
 | homelab-sre-agent `sre-agent.sqlite3` | Mac mini | SQLite | Nightly | Monthly drill |
 | fleet-catchup, waiting, mealie-planner, instacart-history-service, homebox, streaming-sessions collector | Mac mini | SQLite | Nightly | Monthly drill |
 | authentik-postgres (16) | Mac mini | Postgres | Nightly | Monthly drill |
