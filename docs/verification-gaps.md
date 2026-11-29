@@ -7,7 +7,7 @@ an app repo.
 Checked against `origin/main` at `cf4b978167c81b29f347fedd58d42c651259b44b`
 on 29 Nov 2026. Scope is `enabled: true` in `hosts/macmini/services.yaml` or
 `hosts/nasfeo/services.yaml`, joined to the Compose image and
-`services/homelab-sre-agent/services.yaml` `source.repo`. This pass did not
+`services/homelab-sre-agent/config/services.yaml` `source.repo`. This pass did not
 SSH to either host and did not probe tailnet health URLs, so "running" here
 means the host manifest enables the service. `homelab-functions` MCP was
 unavailable.

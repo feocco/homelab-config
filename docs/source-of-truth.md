@@ -79,7 +79,7 @@ Observability combines monitoring config, dashboards, and service metadata.
 - Blackbox probe config lives in `services/homelab-monitor/blackbox/`.
 - Smoke Signal targets are generated during `homelab-functions` deploy from the
   service catalog into `services/homelab-functions/config/`.
-- SRE issue/autofix metadata lives in `services/homelab-sre-agent/services.yaml`.
+- SRE issue/autofix metadata lives in `services/homelab-sre-agent/config/services.yaml`.
 - Homepage `siteMonitor` dots are UI hints only; Grafana and Prometheus remain
   the monitoring evidence source of truth.
 
