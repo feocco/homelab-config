@@ -1,6 +1,7 @@
 """Offline tests for backup.py (Python 3.14+). Run: python3 services/homelab-backup/test_backup.py"""
 import datetime as dt
 import http.server
+import io
 import importlib.util
 import json
 import os
@@ -242,6 +243,43 @@ class PullToNas(Fixture):
 
     def test_offsite_skips_cleanly_without_settings(self):
         self.assertEqual(self.nas.offsite()["offsite"]["skipped"], "not configured")
+
+    def test_configured_offsite_failure_alerts_joe(self):
+        import shutil
+        import types
+        import urllib.error
+        # Stub age so this runs in CI without pyrage; the failure under test is the PUT.
+        stub = types.SimpleNamespace(encrypt_file=lambda src, dst, recipients: shutil.copyfile(src, dst), x25519=types.SimpleNamespace(Recipient=types.SimpleNamespace(from_str=str)))
+        saved = sys.modules.get("pyrage")
+        sys.modules["pyrage"] = stub
+        self.addCleanup(lambda: sys.modules.__setitem__("pyrage", saved) if saved else sys.modules.pop("pyrage", None))
+        self.nas.pull()
+        os.environ.update({"BACKUP_S3_BUCKET": "b", "AWS_ACCESS_KEY_ID": "k", "AWS_SECRET_ACCESS_KEY": "s", "BACKUP_AGE_RECIPIENT": "age1test", "HOMELAB_FUNCTIONS_URL": "http://functions.invalid", "HOMELAB_FUNCTIONS_TOKEN": "t", "BACKUP_DRILL_DAY": "31"})
+
+        def denied(cfg, method, key, path):
+            raise urllib.error.HTTPError("https://s3", 403, "Forbidden", {}, None)
+
+        posts = []
+        self.nas.s3_request = denied
+        real_urlopen = self.nas.urllib.request.urlopen
+
+        def fake_urlopen(request, timeout=0):
+            if isinstance(request, self.nas.urllib.request.Request) and request.full_url.startswith("http://functions.invalid"):
+                posts.append((request.full_url, json.loads(request.data)))
+                return io.BytesIO(b"{}")
+            return real_urlopen(request, timeout=timeout)
+
+        self.nas.urllib.request.urlopen = fake_urlopen
+        try:
+            self.nas.nightly_nas(self.nas.dt.datetime(2026, 1, 4))  # Sunday: offsite runs
+        finally:
+            self.nas.urllib.request.urlopen = real_urlopen
+            for key in ("BACKUP_DRILL_DAY", "HOMELAB_FUNCTIONS_URL", "HOMELAB_FUNCTIONS_TOKEN"):
+                os.environ.pop(key)
+        notify = [body for url, body in posts if url.endswith("/v1/notify/joe")]
+        self.assertEqual(len(notify), 1, posts)
+        self.assertEqual(notify[0]["tag"], "homelab-backup-offsite")
+        self.assertIn("403", json.dumps([body for url, body in posts if url.endswith("/v1/workflow-reports")]))
 
     def test_nightly_without_aws_never_alerts(self):
         reports = []

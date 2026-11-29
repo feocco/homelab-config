@@ -248,7 +248,9 @@ def s3_request(cfg: dict, method: str, key: str, path: Path) -> dict:
     host = f"{cfg['bucket']}.s3.{cfg['region']}.amazonaws.com"
     uri = "/" + urllib.parse.quote(key, safe="/-_.~")
     if method == "PUT":
-        extra = {"x-amz-server-side-encryption": "AES256", "x-amz-storage-class": cfg["storage_class"], "content-length": str(path.stat().st_size)}
+        # If-None-Match: never overwrite an existing key (S3 conditional write;
+        # the writer's policy may deny PUTs without it).
+        extra = {"x-amz-server-side-encryption": "AES256", "x-amz-storage-class": cfg["storage_class"], "content-length": str(path.stat().st_size), "if-none-match": "*"}
         payload_hash = sha256_file(path)
     else:
         extra, payload_hash = {}, hashlib.sha256(b"").hexdigest()
