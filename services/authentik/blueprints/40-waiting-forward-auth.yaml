@@ -16,7 +16,8 @@ entries:
     attrs:
       is_superuser: false
       users:
-        - !Find [authentik_core.user, [email, joefeocco@gmail.com]]
+        # Owner email comes from the private overlay (HOMELAB_OWNER_EMAIL), not this public file.
+        - !Find [authentik_core.user, [email, !Env HOMELAB_OWNER_EMAIL]]
   - id: waiting-provider
     model: authentik_providers_proxy.proxyprovider
     identifiers:
