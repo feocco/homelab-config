@@ -1,0 +1,44 @@
+# Paths whose changes are major tier under the homelab engineering charter.
+# Stage 1: documentation only. Bots read this list and treat a PR that touches
+# a match as major (Joe's yes first). Stage 2 adds a CI check that enforces it.
+# DNS and route changes that follow the documented route_* patterns in
+# services/caddy/README.md are normal ops; changing the patterns is major.
+version: 1
+major:
+  - path: "services/authentik/**"
+    why: Identity provider configuration and blueprints
+  - path: "docs/adr/**"
+    why: Architecture decisions, including the auth model
+  - path: "scripts/tests/check-route-auth"
+    why: Auth allowlist; adding a route here opens it without the IdP
+  - path: "scripts/tests/check-route-convention"
+    why: Defines the documented route pattern itself
+  - path: "scripts/sync-cloudflare-dns"
+    why: Changes how public DNS records are written
+  - path: "scripts/dispatch-route-dns"
+    why: Changes how credentialed DNS operations run
+  - path: ".github/workflows/route-dns.yml"
+    why: Credentialed DNS workflow
+  - path: "scripts/tailscale-acl"
+    why: Tailnet ACL policy
+  - path: "docs/tailscale-friends-policy.hujson"
+    why: Friend access to the tailnet
+  - path: "hosts/*/tailscale-serve.yaml"
+    why: named_services entries change who can reach a host; plain Serve port entries for a new service are normal
+  - path: ".github/workflows/deploy.yml"
+    why: Deploy pipeline and runner trust
+  - path: ".github/workflows/workflow-policy.yml"
+    why: Runner-safety gate
+  - path: ".github/workflows/gates.yml"
+    why: Charter gate itself
+  - path: "scripts/check-workflow-policy"
+    why: Runner-safety validator
+  - path: "scripts/homelab-deploy"
+    why: The single deploy choke point and its guards
+  - path: "github-runner/**"
+    why: Self-hosted runner image; patch and minor bumps are normal, major bumps are not
+content:
+  - pattern: "route_public_dns:"
+    why: Public internet exposure through Cloudflare Tunnel
+  - pattern: "route_auth:"
+    why: Changing the auth mode of an existing service

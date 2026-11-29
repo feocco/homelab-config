@@ -18,6 +18,22 @@
 - Run one `homelab-log-watcher` per Docker host. The central
   `homelab-sre-agent` runs on `macmini`.
 
+## Engineering Charter
+
+- Every bot doing software work here follows the homelab engineering charter
+  (shared skill `homelab-engineering-charter`). Normal ops ship after green
+  checks; major changes wait for Joe's yes.
+- Paths and content listed in `.github/risk-paths.yml` make a PR major tier.
+  Stage 1 does not enforce this in CI; read it before choosing `Tier:`.
+- Fill in every section of `.github/pull_request_template.md`. The required
+  `PR evidence` check (`.github/workflows/gates.yml`, vendored from
+  `feocco/eng-gates`) fails on an empty section, a Verification section with
+  no http(s) link, or a blank `Changelog:` line.
+- This repo is public. Never commit personal info, secret values, public IPs,
+  or publicly reachable destinations; those belong in host private overlays.
+- After a merge or deploy, add the `Changelog:` line to
+  `feocco/homelab-changelog` CHANGELOG.md.
+
 ## Agent Workflows
 
 - Before service discovery, deploy planning, or source-of-truth questions, run
