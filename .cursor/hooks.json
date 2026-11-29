@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "hooks": {
+    "beforeShellExecution": [
+      {
+        "command": ".cursor/hooks/ci-local-gate",
+        "matcher": "(?:^|(?:&&|\\|\\||[;|\\n(`]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*git(?:\\s+(?:-C\\s+\\S+|-c\\s+\\S+|--git-dir=\\S+|--work-tree=\\S+))*\\s+push\\b|(?:^|(?:&&|\\|\\||[;|\\n(`]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*gh(?:\\s+(?:-R\\s+\\S+|--repo(?:=\\S+|\\s+\\S+)))*\\s+pr\\s+(?:create|ready)\\b",
+        "failClosed": true,
+        "timeout": 900
+      }
+    ],
+    "preToolUse": [
+      {
+        "command": ".cursor/hooks/ci-local-gate",
+        "matcher": "Shell",
+        "failClosed": true,
+        "timeout": 900
+      }
+    ]
+  }
+}
