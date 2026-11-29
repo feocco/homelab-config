@@ -9,6 +9,7 @@ Bot box side (needs gh; never prints a credential):
   revoke <name>           delete every app password, the env secret and box file
   list | prune            dispatch the host action and show its output
   smoke <name>            call the account's smoke_url (HTTPS only) with Basic auth
+  fetch <name> <url>      the caller helper: HTTPS-only GET as the account, body to stdout
 Mac mini runner side (called by .github/workflows/authentik-service-accounts.yml):
   host-apply --action list|rotate|revoke|prune [--account NAME] [--stamp STAMP]
 
@@ -574,8 +575,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def smoke_call(acct: dict, username: str, password: str, url: str | None = None) -> str:
-    url = url or str(acct.get("smoke_url", ""))
+def authed_get(username: str, password: str, url: str) -> tuple[int, bytes]:
+    """GET url as the service account. HTTPS only, no redirects, no cookie jar."""
     if not url.startswith("https://"):
         raise Fail(f"refusing to send credentials to a non-HTTPS URL: {url.split('://')[0]}://...")
     token = base64.b64encode(f"{username}:{password}".encode()).decode()
@@ -584,9 +585,14 @@ def smoke_call(acct: dict, username: str, password: str, url: str | None = None)
     opener = urllib.request.build_opener(_NoRedirect)
     try:
         with opener.open(req, timeout=20) as resp:
-            return "ok" if resp.status == 200 else f"status {resp.status}"
+            return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
-        return f"status {exc.code}"
+        return exc.code, b""
+
+
+def smoke_call(acct: dict, username: str, password: str, url: str | None = None) -> str:
+    status, _ = authed_get(username, password, url or str(acct.get("smoke_url", "")))
+    return "ok" if status == 200 else f"status {status}"
 
 
 def cmd_smoke(args) -> int:
@@ -595,6 +601,21 @@ def cmd_smoke(args) -> int:
     result = smoke_call(acct, username, password, args.url)
     print(f"authentik-sa smoke: {args.name} {result}")
     return 0 if result == "ok" else 1
+
+
+def cmd_fetch(args) -> int:
+    """The caller helper: bots load the credential through this, never `curl -u`."""
+    account(args.name)
+    username, password = read_box_secret(args.name)
+    status, body = authed_get(username, password, args.url)
+    if status != 200:
+        print(f"authentik-sa fetch: {args.name} status {status}", file=sys.stderr)
+        return 1
+    if args.output:
+        pathlib.Path(args.output).write_bytes(body)
+    else:
+        sys.stdout.buffer.write(body)
+    return 0
 
 
 # ---------------------------------------------------------------- main
@@ -610,6 +631,8 @@ def main(argv: list[str]) -> int:
     sub.add_parser("list").set_defaults(fn=cmd_simple("list"))
     sub.add_parser("prune").set_defaults(fn=cmd_simple("prune"))
     p = sub.add_parser("smoke"); p.add_argument("name"); p.add_argument("--url"); p.set_defaults(fn=cmd_smoke)
+    p = sub.add_parser("fetch"); p.add_argument("name"); p.add_argument("url"); p.add_argument("--output")
+    p.set_defaults(fn=cmd_fetch)
     p = sub.add_parser("host-apply")
     p.add_argument("--action", required=True, choices=["list", "rotate", "revoke", "prune"])
     p.add_argument("--account", default="")

@@ -141,6 +141,7 @@ Lifecycle, from the bot box:
 ```bash
 scripts/authentik-sa rotate sa-grok-bot   # issue or rotate, write the box secret, smoke test
 scripts/authentik-sa smoke sa-grok-bot    # HTTPS only; refuses http://
+scripts/authentik-sa fetch sa-grok-bot https://catchup.home.feocco.com/   # caller helper
 scripts/authentik-sa list                 # accounts, groups, token ids and expiry (no values)
 scripts/authentik-sa revoke sa-grok-bot   # delete every app password and session
 scripts/authentik-sa prune                # delete expired managed app passwords
@@ -154,6 +155,11 @@ Box consumers then read `/home/box/agent-data/secrets/authentik-sa/<name>.env`
 deleted after the host applies it. Each action appends a line without
 values to the box audit log; Authentik Events record token changes and
 every login.
+
+Callers must use `https://` URLs and must load the credential through
+`scripts/authentik-sa fetch <name> <https-url>` (or code with the same
+HTTPS-only refusal), never a hand-built `curl -u`: HSTS protects browsers,
+not scripts.
 
 Callers send HTTP Basic (`<name>:<app password>`) on every request and do not
 keep the outpost cookie, so a revoked password stops working within about 60
