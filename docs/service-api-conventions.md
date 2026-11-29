@@ -55,7 +55,6 @@ Initial local inspection found these API framework differences:
 | `hass-janitor` | Python `http.server` | Protected mutation API. |
 | `bedtime` | `aiohttp` | Health endpoint only. |
 | `plant-monitor` | `aiohttp` | Health/status-style backend. |
-| `dog-bowl-monitor` | `aiohttp` | Health/status-style backend. |
 
 Sampled services did not already expose OpenAPI or Swagger endpoints before
 the first pilot migration.

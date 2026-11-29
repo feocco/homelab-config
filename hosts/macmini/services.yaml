@@ -79,9 +79,6 @@ services:
     path: services/instacart-history-service
     enabled: true
 
-  dog-bowl-monitor:
-    path: services/dog-bowl-monitor
-    enabled: false
 
   laundry-monitor:
     path: services/laundry-monitor
