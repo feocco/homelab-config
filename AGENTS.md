@@ -21,18 +21,27 @@
 ## Engineering Charter
 
 - Every bot doing software work here follows the homelab engineering charter
-  (shared skill `homelab-engineering-charter`). Normal ops ship after green
-  checks; major changes wait for Joe's yes.
-- Paths and content listed in `.github/risk-paths.yml` make a PR major tier.
-  Stage 1 does not enforce this in CI; read it before choosing `Tier:`.
-- Fill in every section of `.github/pull_request_template.md`. The required
-  `PR evidence` check (`.github/workflows/gates.yml`, vendored from
-  `feocco/eng-gates`) fails on an empty section, a Verification section with
-  no http(s) link, or a blank `Changelog:` line.
-- This repo is public. Never commit personal info, secret values, public IPs,
-  or publicly reachable destinations; those belong in host private overlays.
-- After a merge or deploy, add the `Changelog:` line to
-  `feocco/homelab-changelog` CHANGELOG.md.
+  (shared skill `homelab-engineering-charter`). Tiers: normal ops ship after
+  the required checks pass; audited ops (host, OS, Docker daemon, Tailscale
+  policy) need a second bot's review of the plan and an audit log entry;
+  major changes wait for Joe's yes.
+- `.github/risk-paths.yml` lists the paths, content and actions for each tier.
+  The author bot sets `Tier:` from it; CI does not enforce tiers yet.
+- Fill in every section of `.github/pull_request_template.md`. Required checks
+  on main: `Validate workflow policy` and `PR evidence`. `Auth guard` and the
+  rest of `.github/workflows/gates.yml` also run on every PR.
+- Adding auth is normal ops. Removing or weakening it is never done by a bot:
+  `scripts/check-auth-not-weakened` fails the PR unless Joe adds the
+  `auth-change-approved-by-joe` label.
+- DNS and route changes that follow the documented `route_*` patterns are
+  normal ops. Keep them small and run `dispatch-route-dns --mode check` first.
+- Manage secrets through Actions secrets and host overlays only, never in chat,
+  code, PRs or logs. No guard-skipping flags, `[skip ci]` or break-glass
+  Compose.
+- This repo is public. Never commit personal info, secret values, public IPs
+  or publicly reachable destinations; the Public Content job enforces it.
+- Do not hand-write changelog entries. Put one `Changelog:` line in the PR;
+  the generator in `feocco/homelab-changelog` builds the changelog from it.
 
 ## Agent Workflows
 
