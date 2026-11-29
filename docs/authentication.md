@@ -119,6 +119,15 @@ are user-managed; MFA is not mandatory in the current policy.
 Use the `homelab-authentik-app-integration` skill for the executable cross-repo
 workflow.
 
+## Machine Identities
+
+Bots and services calling a forward-auth app authenticate as their own
+Authentik service account with an app password sent as HTTP Basic through
+Caddy. Accounts are least-privilege (one group, bound per app), cannot sign
+in interactively, rotate every 60 days, and are managed only by
+`scripts/authentik-sa`. See "Service accounts" in the
+[Authentik runbook](https://github.com/feocco/homelab-config/blob/main/services/authentik/README.md).
+
 ## Sources Of Truth
 
 - Architecture decision: `docs/adr/0001-unified-homelab-identity.md`
