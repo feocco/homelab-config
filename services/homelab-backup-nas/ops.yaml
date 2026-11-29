@@ -13,4 +13,4 @@ dashboard_group: Infrastructure
 dashboard_description: Primary backup copy with GFS retention; weekly encrypted archive to S3
 dashboard_icon: mdi-nas
 redeploy_on:
-  - ^services/homelab-backup/(backup.py|stores-nas.json)$
+  - ^services/homelab-backup/(backup.py|stores-nas.json|requirements-nas.txt)$

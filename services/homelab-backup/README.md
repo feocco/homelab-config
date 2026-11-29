@@ -30,8 +30,8 @@ homelab-functions; every drill and upload is recorded with a workflow report.
 
 ## Commands
 
-`docker exec homelab-backup python /app/backup.py ...` on the Mac mini, or
-`docker exec homelab-backup-nas env PYTHONPATH=/opt/pydeps python /app/backup.py ...` on the NAS:
+`docker exec homelab-backup python /src/backup.py ...` on the Mac mini, or
+`docker exec homelab-backup-nas env PYTHONPATH=/opt/pydeps python /src/backup.py ...` on the NAS:
 
 | Command | Does |
 | --- | --- |
@@ -92,5 +92,5 @@ data, including Authentik's; the NAS copy is plain (on the NAS volume), the S3
 copy is encrypted on the NAS before upload.
 
 `homelab-backup-nas` installs `pyrage` (age) at start from
-`services/homelab-backup-nas/requirements-nas.txt` with pinned hashes,
+`services/homelab-backup/requirements-nas.txt` with pinned hashes,
 wheels only, no dependencies.

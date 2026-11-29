@@ -12,13 +12,14 @@ services:
       - >-
         pip install --quiet --no-cache-dir --disable-pip-version-check
         --require-hashes --only-binary=:all: --no-deps --target /opt/pydeps
-        -r /app/requirements-nas.txt
-        && exec env PYTHONPATH=/opt/pydeps python /app/backup.py serve
+        -r /src/requirements-nas.txt
+        && exec env PYTHONPATH=/opt/pydeps python /src/backup.py serve
+    environment:
+      BACKUP_STORES_FILE: /src/stores-nas.json
     volumes:
-      # Same code as the Mac mini container, run with BACKUP_ROLE=nas.
-      - ../homelab-backup/backup.py:/app/backup.py:ro
-      - ../homelab-backup/stores-nas.json:/app/stores.json:ro
-      - ./requirements-nas.txt:/app/requirements-nas.txt:ro
+      # Same code as the Mac mini container, run with BACKUP_ROLE=nas. A
+      # directory mount, so deploy syncs never leave a stale single-file mount.
+      - ../homelab-backup:/src:ro
       # Primary backup copy: GFS-pruned (BACKUP_GFS daily,weekly,monthly).
       - ./data:/app/data
       # Monthly restore drills start a scratch Postgres with no network.
