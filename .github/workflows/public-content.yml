@@ -15,46 +15,11 @@ jobs:
     name: Public-content guard
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    env:
-      GITLEAKS_VERSION: 8.30.1
-      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
         with:
           fetch-depth: 0
 
-      - name: Pick the range to check
-        id: range
-        env:
-          EVENT: ${{ github.event_name }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-        run: |
-          if [[ "${EVENT}" == "pull_request" ]]; then
-            base="${PR_BASE}"
-          elif [[ -n "${PUSH_BEFORE}" && "${PUSH_BEFORE}" != 0000000000000000000000000000000000000000 ]]; then
-            base="${PUSH_BEFORE}"
-          else
-            base="$(git rev-parse HEAD~1)"
-          fi
-          echo "base=${base}" >> "${GITHUB_OUTPUT}"
-
-      - name: Install gitleaks (checksum pinned)
-        run: |
-          curl -fsSL -o /tmp/gitleaks.tgz \
-            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tgz" | sha256sum -c -
-          tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
-
-      - name: gitleaks on the new commits
-        env:
-          BASE: ${{ steps.range.outputs.base }}
-        run: /tmp/gitleaks git --config .gitleaks.toml --redact --no-banner --log-opts="${BASE}..HEAD" .
-
-      - name: Personal data and public destinations on added lines
-        env:
-          BASE: ${{ steps.range.outputs.base }}
-        run: |
-          scripts/tests/check-public-content
-          scripts/check-public-content --range "${BASE}...HEAD"
+      - name: Run public-content
+        run: scripts/verify --job public-content

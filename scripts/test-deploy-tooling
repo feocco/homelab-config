@@ -146,7 +146,9 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-redeploy-image offline
   run_check check-deploy-guards offline
   run_check check-deploy-sha-guard offline
+  run_check check-main-deploy-ref offline
   run_check check-workflow-policy offline
+  run_check check-verify offline
   run_check check-deploy-service-choices offline
   run_check check-tailnet-client-probe offline
   run_check check-blackbox-targets offline

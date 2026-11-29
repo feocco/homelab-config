@@ -297,6 +297,7 @@ def build_catalog(base_dir: pathlib.Path) -> dict[str, Any]:
                     "health_path": str(manifest.get("health_path") or ""),
                     "homepage_url": homepage_url,
                     "route_hostname": manifest_value(manifest, "route_hostname"),
+                    "route_auth": manifest_value(manifest, "route_auth"),
                     "route_https": manifest.get("route_https") is True,
                     "route_dns": manifest_value(manifest, "route_dns"),
                     "route_target_port": manifest.get("route_target_port"),

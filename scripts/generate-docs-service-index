@@ -48,6 +48,22 @@ def fetch_text(url: str, timeout: float) -> tuple[int, str, str]:
         return response.status, response.headers.get("Content-Type", ""), body
 
 
+def probe_urls(row: dict[str, Any]) -> tuple[str, str]:
+    """URLs the docs build fetches to validate /docs and /openapi.json.
+
+    Behind Authentik forward auth the route answers a signed-out build with a
+    login redirect, so probe the same app on its tailnet port instead. The
+    page still links and embeds the route URL, which readers open signed in.
+    """
+    docs_url = str(row.get("docs_url") or "")
+    openapi = openapi_url(row)
+    live = str(row.get("live_base_url") or "")
+    if row.get("route_auth") == "authentik_forward_auth" and live and docs_url and openapi:
+        probe_row = {**row, "docs_url": live.rstrip("/") + "/" + str(row.get("docs_path") or "").lstrip("/")}
+        return probe_row["docs_url"], openapi_url(probe_row)
+    return docs_url, openapi
+
+
 def docs_status(row: dict[str, Any], timeout: float) -> tuple[str, str]:
     docs_url = str(row.get("docs_url") or "")
     openapi = openapi_url(row)
@@ -55,6 +71,7 @@ def docs_status(row: dict[str, Any], timeout: float) -> tuple[str, str]:
         return "Not migrated", "No `docs_path` or `openapi_path` is declared."
     if not docs_url or not openapi:
         return "Declared but failing", "Docs metadata is incomplete."
+    docs_url, openapi = probe_urls(row)
     try:
         docs_status_code, docs_content_type, _ = fetch_text(docs_url, timeout)
         if docs_status_code >= 400 or "text/html" not in docs_content_type.lower():

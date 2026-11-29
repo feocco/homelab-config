@@ -1,0 +1,575 @@
+#!/usr/bin/env bash
+
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+LIST_JOBS=(
+  pr-evidence
+  auth-guard
+  workflow-policy
+  deploy-tooling
+  public-content
+  drift-guard
+)
+RUN_JOBS=(
+  drift-guard
+  pr-evidence
+  workflow-policy
+  public-content
+  deploy-tooling
+)
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/verify [--list | --self-test | --job NAME | NAME]
+
+  (no args)     Run every local job: drift-guard, pr-evidence, workflow-policy,
+                public-content, deploy-tooling. Refuses a dirty tree.
+  --job NAME    Run one job. Each required CI job's only run step is
+                `scripts/verify --job NAME`.
+  --list        Print job names, one per line.
+  --self-test   Check that the drift guard catches planted workflow drift.
+
+auth-guard runs in CI only: it needs the PR base and Joe's label, so a local
+run would block a PR that is waiting for him.
+
+The eng-gates pre-PR hook (.cursor/hooks/pre-pr-gate) runs this script before
+git push and gh pr create and caches passes by tree hash. The opt-in git
+fallback is scripts/install-hooks.
+EOF
+}
+
+reexec_clean() {
+  if [[ "${VERIFY_CLEAN:-}" == "1" ]]; then
+    return 0
+  fi
+  if [[ -z "${HOME:-}" || -z "${PATH:-}" ]]; then
+    echo "verify: HOME and PATH are required" >&2
+    exit 1
+  fi
+  local -a env_args=(
+    "VERIFY_CLEAN=1"
+    "PATH=${PATH}"
+    "HOME=${HOME}"
+    "LC_ALL=C"
+    "LANG=${LANG:-C.UTF-8}"
+    "TMPDIR=${TMPDIR:-/tmp}"
+  )
+  local key
+  for key in \
+    USER LOGNAME SHELL \
+    GITHUB_EVENT_PATH GITHUB_EVENT_NAME GITHUB_ACTIONS GITHUB_WORKSPACE \
+    GITHUB_SHA GITHUB_REF GITHUB_REPOSITORY GITHUB_RUN_ID GITHUB_OUTPUT \
+    CI RUNNER_TEMP RUNNER_OS RUNNER_TOOL_CACHE \
+    XDG_CACHE_HOME \
+    SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE REQUESTS_CA_BUNDLE \
+    HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy
+  do
+    if [[ -n "${!key:-}" ]]; then
+      env_args+=("${key}=${!key}")
+    fi
+  done
+  exec env -i "${env_args[@]}" "$0" "$@"
+}
+
+tree_status() {
+  git -C "$1" status --porcelain --untracked-files=all
+}
+
+require_clean_tree() {
+  local status
+  status="$(tree_status "${ROOT}")" || exit 1
+  if [[ -n "${status}" ]]; then
+    echo "verify: refusing a dirty tree. Commit or stash changes, then retry." >&2
+    echo "${status}" >&2
+    exit 1
+  fi
+}
+
+pin_python() {
+  local found=""
+  if python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 14) else 1)' 2>/dev/null; then
+    return 0
+  fi
+  if command -v python3.14 >/dev/null 2>&1; then
+    found="$(command -v python3.14)"
+  elif command -v uv >/dev/null 2>&1; then
+    found="$(uv python find 3.14 2>/dev/null || { uv python install 3.14 >&2 && uv python find 3.14; })" || found=""
+  fi
+  if [[ -z "${found}" ]]; then
+    echo "verify: CI runs Python 3.14 and this host has $(python3 --version 2>&1). Install it (uv python install 3.14) and retry." >&2
+    exit 1
+  fi
+  mkdir -p "${CACHE_ROOT}/bin"
+  ln -sfn "${found}" "${CACHE_ROOT}/bin/python3"
+  ln -sfn "${found}" "${CACHE_ROOT}/bin/python"
+  export PATH="${CACHE_ROOT}/bin:${PATH}"
+}
+
+ensure_pyyaml() {
+  if python3 -c 'import yaml' >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "verify: installing pinned PyYAML" >&2
+  mkdir -p "${CACHE_ROOT}"
+  if (
+    cd "${ROOT}" &&
+      python3 -m pip install --require-hashes -r scripts/requirements-workflow-policy.txt
+  ); then
+    python3 -c 'import yaml' >/dev/null 2>&1 || return 1
+    return 0
+  fi
+  local venv="${CACHE_ROOT}/pyyaml-venv-$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+  python3 -m venv "${venv}" || return 1
+  "${venv}/bin/python" -m pip install --require-hashes \
+    -r "${ROOT}/scripts/requirements-workflow-policy.txt" || return 1
+  export PATH="${venv}/bin:${PATH}"
+  python3 -c 'import yaml' >/dev/null 2>&1 || return 1
+}
+
+job_pr_evidence() {
+  (cd "${ROOT}" && scripts/tests/check-pr-evidence) || return 1
+  if [[ "${GITHUB_ACTIONS:-}" != "true" ]]; then
+    return 0
+  fi
+  if [[ "${GITHUB_EVENT_NAME:-}" != "pull_request" ]]; then
+    echo "verify: pr-evidence: GITHUB_ACTIONS is set but the event is not pull_request" >&2
+    return 1
+  fi
+  if [[ -z "${GITHUB_EVENT_PATH:-}" || ! -f "${GITHUB_EVENT_PATH}" ]]; then
+    echo "verify: pr-evidence: pull_request event file is missing" >&2
+    return 1
+  fi
+  (cd "${ROOT}" && python3 scripts/check-pr-evidence) || return 1
+}
+
+job_auth_guard() {
+  ensure_pyyaml || return 1
+  (cd "${ROOT}" && scripts/tests/check-auth-not-weakened) || return 1
+  local base="" approved="no" parsed=""
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    if [[ -z "${GITHUB_EVENT_PATH:-}" || ! -f "${GITHUB_EVENT_PATH}" ]]; then
+      echo "verify: auth-guard: event file is missing" >&2
+      return 1
+    fi
+    parsed="$(python3 - <<'PY'
+import json, os, sys
+path = os.environ.get("GITHUB_EVENT_PATH") or ""
+with open(path, encoding="utf-8") as handle:
+    event = json.load(handle)
+pr = event.get("pull_request") or {}
+base = ((pr.get("base") or {}).get("sha")) or ""
+labels = []
+for item in pr.get("labels") or []:
+    if isinstance(item, dict):
+        labels.append(str(item.get("name") or ""))
+    else:
+        labels.append(str(item))
+if not base:
+    sys.exit(1)
+sys.stdout.write(base + "\n")
+sys.stdout.write("yes\n" if "auth-change-approved-by-joe" in labels else "no\n")
+PY
+)" || {
+      echo "verify: auth-guard: could not read the pull request base from the event" >&2
+      return 1
+    }
+    base="${parsed%%$'\n'*}"
+    approved="${parsed##*$'\n'}"
+  else
+    if ! git -C "${ROOT}" rev-parse --verify --quiet origin/main >/dev/null; then
+      echo "verify: auth-guard: origin/main is not available; fetch it and retry" >&2
+      return 1
+    fi
+    base="origin/main"
+  fi
+  local -a args=(scripts/check-auth-not-weakened --base "${base}" --head HEAD)
+  if [[ "${approved}" == "yes" ]]; then
+    args+=(--approved)
+  fi
+  (cd "${ROOT}" && "${args[@]}") || return 1
+}
+
+job_workflow_policy() {
+  ensure_pyyaml || return 1
+  (
+    cd "${ROOT}" &&
+      scripts/check-workflow-policy \
+        --repository feocco/homelab-config \
+        --deploy-workflow .github/workflows/deploy.yml \
+        --deploy-workflow .github/workflows/authentik-service-accounts.yml &&
+      scripts/tests/check-workflow-policy &&
+      scripts/tests/check-route-auth &&
+      scripts/tests/check-idp-isolation
+  ) || return 1
+}
+
+job_deploy_tooling() {
+  ensure_pyyaml || return 1
+  (cd "${ROOT}" && scripts/test-deploy-tooling --offline) || return 1
+}
+
+public_content_base() {
+  local before=""
+  if [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" ]]; then
+    python3 -c 'import json, os, sys
+path = os.environ["GITHUB_EVENT_PATH"]
+event = json.load(open(path, encoding="utf-8"))
+base = ((event.get("pull_request") or {}).get("base") or {}).get("sha") or ""
+if not base:
+    sys.exit(1)
+print(base)'
+    return
+  fi
+  if [[ "${GITHUB_EVENT_NAME:-}" == "push" ]]; then
+    before="$(python3 -c 'import json, os
+event = json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8"))
+print(event.get("before") or "")')" || return 1
+    if [[ -n "${before}" && "${before}" != 0000000000000000000000000000000000000000 ]]; then
+      printf '%s\n' "${before}"
+      return
+    fi
+    git -C "${ROOT}" rev-parse HEAD~1
+    return
+  fi
+  if git -C "${ROOT}" rev-parse --verify --quiet origin/main >/dev/null; then
+    printf '%s\n' "origin/main"
+    return
+  fi
+  echo "verify: public-content: origin/main is not available; fetch it and retry" >&2
+  return 1
+}
+
+ensure_gitleaks() {
+  local version="8.30.1"
+  local sha="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+  local dest="${CACHE_ROOT}/gitleaks-${version}-linux-x64/gitleaks"
+  if [[ -x "${dest}" ]]; then
+    GITLEAKS="${dest}"
+    return 0
+  fi
+  if [[ "$(uname -s)" != "Linux" || "$(uname -m)" != "x86_64" ]]; then
+    echo "verify: gitleaks ${version} is pinned for linux/x86_64 (this host is $(uname -s)/$(uname -m))" >&2
+    return 1
+  fi
+  local tmp
+  tmp="$(mktemp -d)"
+  curl -fsSL -o "${tmp}/gitleaks.tgz" \
+    "https://github.com/gitleaks/gitleaks/releases/download/v${version}/gitleaks_${version}_linux_x64.tar.gz" \
+    || { rm -rf "${tmp}"; return 1; }
+  echo "${sha}  ${tmp}/gitleaks.tgz" | sha256sum -c - || { rm -rf "${tmp}"; return 1; }
+  tar -xzf "${tmp}/gitleaks.tgz" -C "${tmp}" gitleaks || { rm -rf "${tmp}"; return 1; }
+  mkdir -p "$(dirname "${dest}")"
+  mv "${tmp}/gitleaks" "${dest}"
+  chmod +x "${dest}"
+  rm -rf "${tmp}"
+  GITLEAKS="${dest}"
+}
+
+job_public_content() {
+  local base=""
+  (cd "${ROOT}" && scripts/tests/check-public-content) || return 1
+  base="$(public_content_base)" || return 1
+  ensure_gitleaks || return 1
+  (
+    cd "${ROOT}" &&
+      "${GITLEAKS}" git --config .gitleaks.toml --redact --no-banner --log-opts="${base}..HEAD" . &&
+      scripts/check-public-content --range "${base}...HEAD"
+  ) || return 1
+}
+
+run_drift() {
+  python3 - "$@" <<'PY'
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+import yaml
+
+EXPECTED = {
+    ".github/workflows/gates.yml": {
+        "pr-evidence": ("pr-evidence", "PR evidence"),
+        "auth-guard": ("auth-guard", "Auth guard"),
+    },
+    ".github/workflows/workflow-policy.yml": {
+        "validate": ("workflow-policy", "Validate workflow policy"),
+        "drift-guard": ("drift-guard", "Verify drift guard"),
+    },
+    ".github/workflows/deploy-tooling.yml": {
+        "validate": ("deploy-tooling", "Validate deploy tooling"),
+    },
+    ".github/workflows/public-content.yml": {
+        "guard": ("public-content", "Public-content guard"),
+    },
+}
+
+
+def scan(root: Path) -> list[str]:
+    findings: list[str] = []
+    for relative, jobs in EXPECTED.items():
+        path = root / relative
+        if not path.is_file():
+            findings.append(f"{relative} is missing")
+            continue
+        try:
+            document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except yaml.YAMLError as error:
+            findings.append(f"{relative} cannot be parsed: {error}")
+            continue
+        if not isinstance(document, dict):
+            findings.append(f"{relative} is not a workflow mapping")
+            continue
+        workflow_jobs = document.get("jobs")
+        if not isinstance(workflow_jobs, dict):
+            findings.append(f"{relative} has no jobs mapping")
+            continue
+        for job_id, (local_job, display) in jobs.items():
+            expected_run = f"scripts/verify --job {local_job}"
+            job = workflow_jobs.get(job_id)
+            if not isinstance(job, dict):
+                findings.append(f"{relative} is missing job {job_id}")
+                continue
+            name = job.get("name")
+            if name != display:
+                findings.append(
+                    f"{relative} job {job_id} name is {name!r}, expected {display!r}"
+                )
+            if job.get("continue-on-error"):
+                findings.append(f"{relative} job {job_id} sets continue-on-error")
+            steps = job.get("steps")
+            if not isinstance(steps, list):
+                findings.append(f"{relative} job {job_id} has no steps")
+                continue
+            runs: list[str] = []
+            for index, step in enumerate(steps, start=1):
+                if not isinstance(step, dict):
+                    findings.append(f"{relative} job {job_id} step {index} is not a mapping")
+                    continue
+                if step.get("continue-on-error"):
+                    findings.append(
+                        f"{relative} job {job_id} step {index} sets continue-on-error"
+                    )
+                if "run" not in step:
+                    continue
+                value = step.get("run")
+                runs.append(value.strip() if isinstance(value, str) else f"<non-string {type(value).__name__}>")
+            if runs != [expected_run]:
+                shown = ", ".join(repr(item) for item in runs) or "<none>"
+                findings.append(
+                    f"{relative} job {job_id} run steps are {shown}, expected {expected_run!r}"
+                )
+    return findings
+
+
+def require_finding(root: Path, needle: str, label: str) -> str | None:
+    findings = scan(root)
+    if any(needle in item for item in findings):
+        return None
+    return f"self-test: {label} was accepted:\n" + "\n".join(findings)
+
+
+def self_test(root: Path) -> int:
+    findings = scan(root)
+    if findings:
+        print("self-test: real workflows failed the drift scan:", file=sys.stderr)
+        print("\n".join(findings), file=sys.stderr)
+        return 1
+    gates_rel = ".github/workflows/gates.yml"
+    original = (root / gates_rel).read_text(encoding="utf-8")
+    run_line = "        run: scripts/verify --job pr-evidence\n"
+    if original.count(run_line) != 1:
+        print("self-test: expected one pr-evidence run line to mutate", file=sys.stderr)
+        return 1
+    mutations = (
+        (
+            "suffix",
+            "&& true",
+            original.replace(run_line, "        run: scripts/verify --job pr-evidence && true\n", 1),
+        ),
+        (
+            "extra step",
+            "echo extra",
+            original.replace(
+                run_line,
+                run_line + "      - name: extra\n        run: echo extra\n",
+                1,
+            ),
+        ),
+        (
+            "renamed check",
+            "PR evidence changed",
+            original.replace("name: PR evidence\n", "name: PR evidence changed\n", 1),
+        ),
+        (
+            "continue-on-error",
+            "continue-on-error",
+            original.replace(
+                "  pr-evidence:\n    name: PR evidence\n",
+                "  pr-evidence:\n    name: PR evidence\n    continue-on-error: true\n",
+                1,
+            ),
+        ),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        temp_root = Path(tmp)
+        for label, needle, text in mutations:
+            shutil.copytree(root / ".github" / "workflows", temp_root / ".github" / "workflows")
+            (temp_root / gates_rel).write_text(text, encoding="utf-8")
+            error = require_finding(temp_root, needle, label)
+            shutil.rmtree(temp_root / ".github")
+            if error:
+                print(error, file=sys.stderr)
+                return 1
+    print("verify drift self-test passed")
+    return 0
+
+
+def main() -> int:
+    mode, root_text = sys.argv[1], sys.argv[2]
+    root = Path(root_text)
+    if mode == "scan":
+        findings = scan(root)
+        if findings:
+            print("verify drift-guard failed:", file=sys.stderr)
+            print("\n".join(findings), file=sys.stderr)
+            return 1
+        print("verify drift-guard passed")
+        return 0
+    if mode == "self-test":
+        return self_test(root)
+    print(f"unknown drift mode {mode}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PY
+}
+
+job_drift_guard() {
+  ensure_pyyaml || return 1
+  run_drift scan "${ROOT}" || return 1
+}
+
+self_test() {
+  ensure_pyyaml || return 1
+  run_drift self-test "${ROOT}" || return 1
+  local tmp status
+  tmp="$(mktemp -d)"
+  git -C "${tmp}" init -q
+  git -C "${tmp}" config user.email "verify@example.com"
+  git -C "${tmp}" config user.name "verify"
+  echo a > "${tmp}/a"
+  git -C "${tmp}" add a
+  git -C "${tmp}" commit -qm init
+  status="$(tree_status "${tmp}")" || { rm -rf "${tmp}"; return 1; }
+  if [[ -n "${status}" ]]; then
+    echo "self-test: clean temp repo reported dirty" >&2
+    rm -rf "${tmp}"
+    return 1
+  fi
+  echo b >> "${tmp}/a"
+  status="$(tree_status "${tmp}")" || { rm -rf "${tmp}"; return 1; }
+  rm -rf "${tmp}"
+  if [[ -z "${status}" ]]; then
+    echo "self-test: dirty temp repo reported clean" >&2
+    return 1
+  fi
+  echo "verify self-test passed"
+}
+
+known_job() {
+  local job="$1" item
+  for item in "${LIST_JOBS[@]}"; do
+    if [[ "${item}" == "${job}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+run_jobs() {
+  local job
+  for job in "$@"; do
+    echo "verify: run ${job}" >&2
+    case "${job}" in
+      pr-evidence) job_pr_evidence || return 1 ;;
+      auth-guard) job_auth_guard || return 1 ;;
+      workflow-policy) job_workflow_policy || return 1 ;;
+      deploy-tooling) job_deploy_tooling || return 1 ;;
+      public-content) job_public_content || return 1 ;;
+      drift-guard) job_drift_guard || return 1 ;;
+      *)
+        echo "verify: unknown job ${job}" >&2
+        return 2
+        ;;
+    esac
+    echo "verify: ${job} passed" >&2
+  done
+}
+
+main() {
+  reexec_clean "$@"
+  CACHE_ROOT="${XDG_CACHE_HOME:-${HOME}/.cache}/homelab-verify"
+  if [[ "${1:-}" == "--job" ]]; then
+    if [[ "$#" -ne 2 ]]; then
+      echo "verify: --job takes one job name" >&2
+      exit 2
+    fi
+    shift
+  fi
+  case "${1:-}" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --list)
+      printf '%s\n' "${LIST_JOBS[@]}"
+      exit 0
+      ;;
+    --self-test)
+      self_test
+      exit 0
+      ;;
+    "")
+      ;;
+    -*)
+      echo "verify: unknown option ${1}" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      if ! known_job "$1"; then
+        echo "verify: unknown job $1" >&2
+        usage >&2
+        exit 2
+      fi
+      if [[ "$#" -ne 1 ]]; then
+        echo "verify: pass one job or none" >&2
+        exit 2
+      fi
+      ;;
+  esac
+
+  require_clean_tree
+  pin_python
+  local -a jobs=()
+  if [[ "$#" -eq 0 ]]; then
+    jobs=("${RUN_JOBS[@]}")
+  else
+    jobs=("$1")
+  fi
+  local tree
+  tree="$(git -C "${ROOT}" rev-parse 'HEAD^{tree}')" || exit 1
+  echo "verify: tree ${tree}" >&2
+  if ! run_jobs "${jobs[@]}"; then
+    echo "verify: failed on ${tree}" >&2
+    exit 1
+  fi
+  echo "verify: passed on ${tree}"
+}
+
+main "$@"
