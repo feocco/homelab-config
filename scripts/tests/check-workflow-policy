@@ -318,9 +318,14 @@ if accepted_bypasses:
     )
 
 offline_workflow = (REPO_DIR / ".github" / "workflows" / "deploy-tooling.yml").read_text()
-if "test-deploy-tooling --offline" not in offline_workflow:
+verify_text = (REPO_DIR / "scripts" / "verify").read_text()
+if "scripts/verify --job deploy-tooling" not in offline_workflow:
     raise AssertionError(
-        "GitHub-hosted Deploy Tooling must run scripts/test-deploy-tooling --offline"
+        "GitHub-hosted Deploy Tooling must run scripts/verify deploy-tooling"
+    )
+if "test-deploy-tooling --offline" not in verify_text:
+    raise AssertionError(
+        "scripts/verify deploy-tooling must run scripts/test-deploy-tooling --offline"
     )
 if "self-hosted" in offline_workflow:
     raise AssertionError("offline Deploy Tooling must stay on GitHub-hosted runners")
@@ -384,13 +389,19 @@ if not action_refs or any(
     raise AssertionError("Workflow Policy actions must be pinned to full commit SHAs")
 if "runs-on: ubuntu-latest" not in gate_text or "runs-on: self-hosted" in gate_text:
     raise AssertionError("Workflow Policy must use GitHub-hosted runners only")
-if "--deploy-workflow .github/workflows/deploy.yml" not in gate_text:
-    raise AssertionError("Workflow Policy must explicitly identify deploy.yml")
+if "scripts/verify --job workflow-policy" not in gate_text:
+    raise AssertionError("Workflow Policy must run scripts/verify workflow-policy")
+if "--deploy-workflow .github/workflows/deploy.yml" not in verify_text:
+    raise AssertionError(
+        "scripts/verify workflow-policy must explicitly identify deploy.yml"
+    )
 if (
-    "python -m pip install --require-hashes "
+    "python3 -m pip install --require-hashes "
     "-r scripts/requirements-workflow-policy.txt"
-) not in gate_text:
-    raise AssertionError("Workflow Policy must install PyYAML with --require-hashes")
+) not in verify_text:
+    raise AssertionError(
+        "scripts/verify must install PyYAML with --require-hashes"
+    )
 
 requirements_text = (
     REPO_DIR / "scripts" / "requirements-workflow-policy.txt"
