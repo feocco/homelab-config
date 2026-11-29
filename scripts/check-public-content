@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Public-content guard: keep personal data and public destinations out of this public repo.
+
+Checks lines added in a git range (default) or every tracked file (--all) for:
+
+  public-ip     IPv4/IPv6 outside private, CGNAT (100.64/10), loopback,
+                link-local and documentation ranges.
+  email         Addresses outside example/test/invalid/noreply domains.
+  name          Personal names and places, matched by hashed token so this
+                file does not publish the list it protects.
+  public-host   *.feocco.com names outside home.feocco.com (internal-only)
+                that are not already known, plus Cloudflare quick tunnels.
+
+Secrets are gitleaks' job (see .github/workflows/public-content.yml).
+
+Allow a deliberate line by ending it with the marker `public-content: allow`
+in a comment. Usage:
+
+  scripts/check-public-content                  # origin/main...HEAD
+  scripts/check-public-content --range A..B
+  scripts/check-public-content --all
+"""
+import argparse
+import hashlib
+import ipaddress
+import re
+import subprocess
+import sys
+
+ALLOW_MARKER = "public-content: allow"
+
+SAFE_NETS = [ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+    "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16",
+    "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3",
+    "::/128", "::1/128", "fc00::/7", "fe80::/10", "fd7a:115c:a1e0::/48", "2001:db8::/32",
+)]
+# Public resolvers are not personal destinations.
+SAFE_IPS = {"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112"}
+
+SAFE_EMAIL_DOMAINS = re.compile(
+    r"(^|\.)(example\.(com|org|net)|invalid|test|localhost|local|"
+    r"host\.docker\.internal|users\.noreply\.github\.com|noreply\.github\.com|github\.com)$",
+    re.I,
+)
+
+# sha256(lowercase token)[:16]. Add a name: python3 -c 'import hashlib;print(hashlib.sha256(b"name").hexdigest()[:16])'
+NAME_HASHES = {
+    "00f2e65596ab8c19", "e1fc45f7880e0505", "67c632a353f631c8", "a37c36f0e516abf8",
+    "17eebc0598244f4c", "abd67856995c4e21", "905b152ddecbc715",
+    "ceaf135cba85f647",  # zzcanaryname, used by scripts/tests/check-public-content
+}
+
+# Public-facing names already reviewed (Cloudflare zone apex and the Access-gated Mealie route).
+KNOWN_PUBLIC_HOSTS = {"feocco.com", "mealie.feocco.com"}
+
+IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
+IPV6 = re.compile(r"(?<![\w:.])[0-9a-fA-F]{0,4}:[0-9a-fA-F:]*:[0-9a-fA-F]{0,4}(?![\w:.])")
+EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})\b")
+WORD = re.compile(r"[A-Za-z]{3,}")
+HOST = re.compile(r"\b((?:[a-z0-9-]+\.)*feocco\.com)\b", re.I)
+QUICK_TUNNEL = re.compile(r"\b[\w-]+\.(trycloudflare\.com|cfargotunnel\.com)\b", re.I)
+
+SKIP_PATHS = re.compile(r"^(scripts/requirements-[^/]*\.txt|.*\.lock|.*lock\.json)$")
+
+
+def redact(value: str) -> str:
+    return value[:4] + "…" if len(value) > 4 else value
+
+
+def public_ip(text: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    if text in SAFE_IPS:
+        return False
+    return not any(ip in net for net in SAFE_NETS if net.version == ip.version)
+
+
+def check_line(line: str) -> list[tuple[str, str]]:
+    if ALLOW_MARKER in line:
+        return []
+    found = []
+    for m in IPV4.finditer(line):
+        if public_ip(m.group(0)):
+            found.append(("public-ip", m.group(0)))
+    for m in IPV6.finditer(line):
+        value = m.group(0)
+        if public_ip(value):
+            found.append(("public-ip", value))
+    for m in EMAIL.finditer(line):
+        if not SAFE_EMAIL_DOMAINS.search(m.group(1)) and not m.group(1).lower().endswith(("cursor.com",)):
+            found.append(("email", m.group(0)))
+    for m in WORD.finditer(line):
+        if hashlib.sha256(m.group(0).lower().encode()).hexdigest()[:16] in NAME_HASHES:
+            found.append(("name", m.group(0)))
+    for m in HOST.finditer(line):
+        host = m.group(1).lower()
+        if not (host == "home.feocco.com" or host.endswith(".home.feocco.com")) and host not in KNOWN_PUBLIC_HOSTS:
+            found.append(("public-host", host))
+    for m in QUICK_TUNNEL.finditer(line):
+        found.append(("public-host", m.group(0)))
+    return found
+
+
+def added_lines(rng: str):
+    diff = subprocess.run(
+        ["git", "diff", "--unified=0", "--no-color", "--no-ext-diff", rng],
+        check=True, capture_output=True, text=True, errors="replace",
+    ).stdout
+    path, lineno = None, 0
+    for raw in diff.splitlines():
+        if raw.startswith("+++ "):
+            path = raw[6:] if raw.startswith("+++ b/") else None
+        elif raw.startswith("@@"):
+            lineno = int(re.search(r"\+(\d+)", raw).group(1))
+        elif raw.startswith("+") and path:
+            yield path, lineno, raw[1:]
+            lineno += 1
+
+
+def tracked_lines():
+    files = subprocess.run(["git", "ls-files", "-z"], check=True, capture_output=True).stdout.split(b"\0")
+    for f in filter(None, files):
+        path = f.decode()
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for n, line in enumerate(fh, 1):
+                    yield path, n, line
+        except (IsADirectoryError, FileNotFoundError):
+            continue
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--range", default="origin/main...HEAD")
+    ap.add_argument("--all", action="store_true")
+    args = ap.parse_args()
+    lines = tracked_lines() if args.all else added_lines(args.range)
+    findings = []
+    for path, n, line in lines:
+        if path in {"scripts/check-public-content", "scripts/tests/check-public-content"} or SKIP_PATHS.match(path):
+            continue
+        for kind, value in check_line(line):
+            findings.append(f"{path}:{n}: {kind}: {redact(value)}")
+    if findings:
+        print("Public-content guard failed. This repo is public; keep these out of it:")
+        print("\n".join(findings))
+        print(
+            "\nFix: move the value to the host's private overlay "
+            "($HOME/homelab-private-config/<host>/<service>.env, see scripts/install-private-config) "
+            "and track replace_me, or use an example.com/RFC 5737 placeholder. "
+            f"If the line is deliberately public, end it with a '{ALLOW_MARKER}' comment."
+        )
+        return 1
+    print("Public-content guard passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,15 @@
+# gitleaks config for the public-content guard (.github/workflows/public-content.yml).
+# Default rules, minus the placeholders this repo tracks on purpose.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Tracked placeholders and test fixtures"
+regexes = [
+  '''replace_me''',
+  '''sk-proj-replace''',
+  '''(?i)\b(dummy|fixture|fake|test-[a-z-]+)\b''',
+]
+paths = [
+  '''^scripts/tests/fixtures/''',
+]
