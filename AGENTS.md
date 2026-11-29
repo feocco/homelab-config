@@ -69,6 +69,11 @@
   the script directly on those same commands exited 2 and denied.
   `ManagePullRequest` did not consult the hook; it refused only because the
   branch was not on the remote. Required GitHub checks stay the real gate.
+- Later in the same session the project hook did deny a Shell command
+  whose text was `git push` (drift-guard, exit 2) before git started. The
+  same runtime had skipped it on the earlier probe, so that hook is still
+  not a gate. A push whose shell text did not match the project-hook
+  pattern still reached git, and the pre-push hook rejected that push.
 - `scripts/ci-local --install` wires `.githooks/pre-push` into the hook
   path git will actually run, without changing `core.hooksPath`. When that
   path is Cursor's dispatcher directory, the command links `pre-push` to
@@ -76,7 +81,11 @@
   `.githooks/pre-push`. A clone with no `core.hooksPath` gets the link in
   `.git/hooks`. `git config core.hooksPath .githooks` is the direct setup.
   The hook runs `scripts/ci-local`. A delete-only push skips it. `gh pr
-  create` and `ManagePullRequest` do not run it.
+  create` and `ManagePullRequest` do not run it. After `--install`, a git
+  push that reached the git binary was rejected: drift-guard failed on
+  tree `8e3f04077194effb4ae41ad462170175fd9f69df`, git exited 1 with
+  `failed to push some refs`, and the local remote did not receive the
+  branch. The failing commit was not pushed to origin.
 - `scripts/ci-local` may skip work when this clean tree hash already passed.
   The cache is under `${XDG_CACHE_HOME:-$HOME/.cache}/homelab-ci-local`, not
   in the repo. Hooks always execute `scripts/ci-local`; they do not trust a
@@ -244,11 +253,13 @@
   long-running app to start and no language dependency manifests. Standard
   commands live in `docs/operator-runbook.md` (owner deploy) and the
   `## Agent Workflows` section above (validate/secrets).
-- `.cursor/hooks.json` does not run for this cloud agent's Shell tool or
-  for `ManagePullRequest`. Those paths skip the local hook script.
+- `.cursor/hooks.json` is not a gate on this cloud agent. One Shell
+  `git push` ran git (exit 128); a later one was denied by the project
+  hook before git started. `ManagePullRequest` does not run the hook.
   `scripts/ci-local --install` chains `.githooks/pre-push` through the
-  platform git dispatcher without replacing `core.hooksPath`. Required
-  GitHub checks are the gate for a push or a pull request. See `## Local CI`.
+  platform git dispatcher without replacing `core.hooksPath`, and that
+  git hook rejected a push of a failing tree. Required GitHub checks are
+  the gate for a push or a pull request. See `## Local CI`.
 - Secret-sort scripts export `LC_ALL=C` themselves via `lib-service-secrets`.
   The generated secret block in `.github/workflows/deploy.yml` is sorted under
   C collation (underscore sorts after letters). Under `en_US.UTF-8`, bare
