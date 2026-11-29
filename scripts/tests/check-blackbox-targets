@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Blackbox HTTP targets match the service port, health path, and bind address."""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+PROM = REPO / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml"
+
+MACMINI = ("streaming-sessions", "home-ops")
+NASFEO = (
+    "homelab-smoke-signal",
+    "homelab-log-watcher",
+)
+KEPT = (
+    ("homepage", "macmini", "http://host.docker.internal:7576/"),
+    ("homelab-log-watcher", "macmini", "http://host.docker.internal:8093/health"),
+    ("pi-hole", "nasfeo", "http://192.168.1.191:8181/admin/"),
+)
+
+
+def env_value(path: Path, key: str) -> str:
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith(f"{key}="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
+def ops_value(service: str, key: str) -> str:
+    text = (REPO / "services" / service / "ops.yaml").read_text(encoding="utf-8")
+    match = re.search(rf"^{key}:\s*(\S+)\s*$", text, re.M)
+    if not match:
+        raise SystemExit(f"{service}: missing {key}")
+    return match.group(1).strip("\"'")
+
+
+def targets(text: str) -> list[tuple[str, str, str]]:
+    job = text.split("job_name: blackbox-http", 1)
+    if len(job) != 2:
+        raise SystemExit("prometheus.yml has no blackbox-http job")
+    body = job[1].split("\n  - job_name:", 1)[0]
+    found = re.findall(
+        r"- targets:\n\s+- (\S+)\n\s+labels:\n\s+service: (\S+)\n\s+host: (\S+)",
+        body,
+    )
+    return [(service, host, url) for url, service, host in found]
+
+
+def bind_addr(service: str, host: str) -> str:
+    candidates = [REPO / "services" / service / ".env.config"]
+    if host == "nasfeo":
+        candidates.insert(0, REPO / "hosts" / "nasfeo" / f"{service}.env.config")
+    for path in candidates:
+        if not path.exists():
+            continue
+        value = env_value(path, "HOST_BIND_ADDR")
+        if value:
+            return value
+    raise SystemExit(f"{service}: HOST_BIND_ADDR is missing for {host}")
+
+
+def expected_url(service: str, host: str) -> str:
+    port = ops_value(service, "http_port")
+    health = ops_value(service, "health_path")
+    if not health.startswith("/"):
+        raise SystemExit(f"{service}: health_path must start with /")
+    if host == "macmini":
+        return f"http://host.docker.internal:{port}{health}"
+    if host == "nasfeo":
+        return f"http://{bind_addr(service, host)}:{port}{health}"
+    raise SystemExit(f"unsupported host {host}")
+
+
+def main() -> int:
+    found = targets(PROM.read_text(encoding="utf-8"))
+    pairs = [(service, host) for service, host, _url in found]
+    errors: list[str] = []
+    if len(pairs) != len(set(pairs)):
+        errors.append("duplicate blackbox service/host pair")
+    expected: list[tuple[str, str, str]] = []
+    for service in MACMINI:
+        bind = bind_addr(service, "macmini")
+        if bind != "127.0.0.1":
+            errors.append(f"{service}: HOST_BIND_ADDR is {bind}, want 127.0.0.1")
+        expected.append((service, "macmini", expected_url(service, "macmini")))
+    for service in NASFEO:
+        expected.append((service, "nasfeo", expected_url(service, "nasfeo")))
+    for item in (*expected, *KEPT):
+        if item not in found:
+            errors.append(f"missing blackbox target {item[0]} {item[1]} {item[2]}")
+    if errors:
+        print("\n".join(errors), file=sys.stderr)
+        return 1
+    print(f"blackbox targets: ok ({len(found)} probes, {len(expected)} new)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

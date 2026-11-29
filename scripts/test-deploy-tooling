@@ -142,6 +142,7 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-workflow-policy offline
   run_check check-deploy-service-choices offline
   run_check check-tailnet-client-probe offline
+  run_check check-blackbox-targets offline
 fi
 
 if [[ "${SCOPE}" != "offline" ]]; then
