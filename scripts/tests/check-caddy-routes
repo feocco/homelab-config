@@ -27,6 +27,19 @@ assert_contains "${caddy_tmp}/Caddyfile" 'reverse_proxy host.docker.internal:810
 assert_contains "${caddy_tmp}/Caddyfile" 'tls {'
 assert_contains "${caddy_tmp}/Caddyfile" 'dns cloudflare {env.CLOUDFLARE_API_TOKEN}'
 assert_contains "${caddy_tmp}/Caddyfile" 'http://home.arpa {'
+python3 - "${caddy_tmp}/Caddyfile" <<'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+block = re.search(r"^homelab-functions\.home\.feocco\.com \{\n(.*?)^\}", text, re.M | re.S)
+assert block, "homelab-functions site block missing"
+body = block.group(1)
+assert "@idp_bypass path /v1/* /health" in body, "only bearer APIs and /health bypass forward auth"
+assert "forward_auth host.docker.internal:9000" in body, "homelab-functions must use Authentik forward auth"
+assert "request_header -X-Authentik-Username" in body, "client identity headers must be stripped"
+assert "/listen" not in body.split("handle @idp_bypass")[1].split("}")[0], "/listen must not bypass forward auth"
+global_options = text.split("\n}\n", 1)[0]
+assert 'request>uri regexp "^/listen/[^?#]*" "/listen/REDACTED"' in global_options, "Caddy logs must redact /listen/ links"
+PY
 assert_contains "${caddy_tmp}/Caddyfile" 'redir https://home.feocco.com{uri} 308'
 rm -rf "${caddy_tmp}"
 

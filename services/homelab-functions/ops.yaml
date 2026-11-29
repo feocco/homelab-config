@@ -16,7 +16,13 @@ tailnet: true
 monitoring: true
 sre: true
 route_hostname: homelab-functions.home.feocco.com
-route_auth: api_token
+# Bearer APIs (/v1/*) and /health bypass forward auth and keep the app's
+# api_token check. Everything else (the catch-up audio at /listen/{token},
+# /docs and /openapi.json) needs an Authentik sign-in (homelab-owners).
+route_auth: authentik_forward_auth
+route_auth_bypass_paths:
+  - /v1/*
+  - /health
 route_target_port: 8091
 route_https: true
 route_dns: unifi
