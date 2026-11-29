@@ -38,7 +38,10 @@ assert "forward_auth host.docker.internal:9000" in body, "homelab-functions must
 assert "request_header -X-Authentik-Username" in body, "client identity headers must be stripped"
 assert "/listen" not in body.split("handle @idp_bypass")[1].split("}")[0], "/listen must not bypass forward auth"
 global_options = text.split("\n}\n", 1)[0]
-assert 'request>uri regexp "^/listen/[^?#]*" "/listen/REDACTED"' in global_options, "Caddy logs must redact /listen/ links"
+assert 'request>uri regexp "(?i)listen(/|%2F|%252F)[A-Za-z0-9_-]+" "listen${1}REDACTED"' in global_options, "Caddy logs must redact /listen/ links, raw or percent-encoded, anywhere in the URI"
+assert "request>headers>Referer delete" in global_options, "Caddy logs must drop the Referer header"
+sites = text.split("\n}\n", 1)[1]
+assert not re.search(r"^\s+log(\s|$)", sites, re.M), "a site-level log directive would bypass the global redaction filter"
 PY
 assert_contains "${caddy_tmp}/Caddyfile" 'redir https://home.feocco.com{uri} 308'
 rm -rf "${caddy_tmp}"

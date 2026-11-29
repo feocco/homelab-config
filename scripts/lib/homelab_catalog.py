@@ -484,16 +484,20 @@ def authentik_forward_auth_block(target_port: Any, bypass_paths: list[str]) -> s
 
 
 # Capability links carry a secret in the path. Caddy's default logger includes
-# request>uri on error entries, so rewrite those paths before anything is written.
-CADDY_REDACTED_PATH_PREFIXES = ("/listen/",)
+# request>uri on error entries, and Authentik's forward-auth redirect carries
+# the original URL percent-encoded in rd= on /outpost.goauthentik.io/* paths.
+# So match the link segment anywhere in the URI, raw or encoded, and drop the
+# Referer header, which can carry the same URL.
+CADDY_REDACTED_LINK_SEGMENTS = ("listen",)
 CADDY_LOG_REDACTION = [
     "\tlog default {",
     "\t\tformat filter {",
     "\t\t\twrap json",
     *(
-        f'\t\t\trequest>uri regexp "^{prefix}[^?#]*" "{prefix}REDACTED"'
-        for prefix in CADDY_REDACTED_PATH_PREFIXES
+        f'\t\t\trequest>uri regexp "(?i){segment}(/|%2F|%252F)[A-Za-z0-9_-]+" "{segment}${{1}}REDACTED"'
+        for segment in CADDY_REDACTED_LINK_SEGMENTS
     ),
+    "\t\t\trequest>headers>Referer delete",
     "\t\t}",
     "\t}",
 ]

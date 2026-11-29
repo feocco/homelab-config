@@ -145,6 +145,40 @@ Stop the old container manually after verifying the new host.
 - Friend-facing HTTPS uses Tailscale Services (`svc:`) plus Authentik.
 - Containers with `docker.sock` are trusted infrastructure.
 
+## Capability-link log drill
+
+Run this after any deploy that changes a route serving `/listen/<token>`
+links (homelab-functions today) or the Caddy log filter. It proves that no
+link token reaches the Caddy, Authentik server or embedded outpost logs.
+The embedded outpost runs inside `authentik-server`.
+
+1. Make a canary. It's a token-shaped string that's never issued, so the app
+   answers 404. Keep it in a shell variable only:
+   `CANARY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')`
+   and note the start time: `START=$(date -u +%Y-%m-%dT%H:%M:%SZ)`.
+2. Signed out: `curl -s -o /dev/null -w '%{http_code}\n' "https://homelab-functions.home.feocco.com/listen/$CANARY"`.
+   Expect a 302 to `/outpost.goauthentik.io/start?rd=...` (the canary is
+   percent-encoded in `rd=`). Follow it once with `curl -L` so Authentik
+   logs the start and flow requests too.
+3. Signed in: open the same URL in a browser signed in to Authentik as a
+   `homelab-owners` member. Expect the app's 404 JSON.
+4. Forced upstream error: while the deploy workflow recreates
+   `homelab-functions`, repeat step 3 (or a signed-in `curl` with the
+   browser's session cookie, without echoing the cookie) until at least one
+   request returns 502. Caddy then writes an `http.log.error` entry with
+   `request>uri`. Don't stop the container by hand or with break-glass
+   compose.
+5. Grep on macmini:
+   `for c in caddy authentik-server authentik-worker; do printf '%s ' "$c"; docker logs --since "$START" "$c" 2>&1 | grep -c -F -e "$CANARY" -e "${CANARY//-/%2D}"; done`
+   Expect `0` for every container. Then check that step 4 really produced an
+   error entry: `docker logs --since "$START" caddy 2>&1 | grep -c 'listen/REDACTED'`
+   should be at least 1.
+6. Record the date and time (America/New_York), the commit SHAs, the status
+   codes from steps 2 to 4 and the per-container counts in the audit log
+   entry for the deploy. Never record the canary itself. If an Authentik log
+   carries it, note that in ADR 0002 as a residual risk (Authentik logs are
+   admin-only) instead of blocking, and file a follow-up.
+
 ## SRE Metadata
 
 Update `services/homelab-sre-agent/config/services.yaml` when adding or renaming a
