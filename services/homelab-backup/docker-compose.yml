@@ -1,0 +1,35 @@
+services:
+  homelab-backup:
+    image: python:3.12-slim
+    container_name: homelab-backup
+    restart: unless-stopped
+    env_file:
+      - .env
+    command:
+      - python
+      - /app/backup.py
+      - serve
+    volumes:
+      - ./backup.py:/app/backup.py:ro
+      - ./stores.json:/app/stores.json:ro
+      - ./data:/app/data
+      # Postgres dumps run `docker exec <db> pg_dump` and restore drills start
+      # a scratch Postgres with no network, both through the Docker API.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # SQLite stores (generated list checked by scripts/generate-backup-inventory
+      # --check). Read-write only so SQLite can share WAL locks; backups open
+      # each database with mode=ro.
+      - ../fleet-catchup/data:/stores/fleet-catchup/data
+      - ../homebox/data:/stores/homebox/data
+      - ../homelab-functions/data:/stores/homelab-functions/data
+      - ../homelab-sre-agent/data:/stores/homelab-sre-agent/data
+      - ../instacart-history-service/data:/stores/instacart-history-service/data
+      - ../mealie-planner/data:/stores/mealie-planner/data
+      - ../streaming-sessions/data:/stores/streaming-sessions/data
+      - ../waiting/data:/stores/waiting/data
+    logging:
+      driver: local
+      options:
+        max-size: "5m"
+        max-file: "1"
+        compress: "false"

@@ -41,3 +41,7 @@ secrets:
   - HA_URL
   - HA_LONG_LIVED_TOKEN
   - HOMELAB_FUNCTIONS_TOKEN
+# Stores backed up nightly by homelab-backup. Format: sqlite:<path in service dir>
+# or postgres:<container>:<database>:<user>. See docs/storage-guide.md.
+storage:
+  - postgres:pirate-radio-postgres:pirate_radio:pirate_radio

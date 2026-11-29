@@ -1,0 +1,14 @@
+service: homelab-backup
+kind: app
+host: macmini
+source_repo: feocco/homelab-config
+image: python:3.12-slim
+public_image: true
+container: homelab-backup
+monitoring: false
+sre: false
+route_exempt_reason: batch job with no HTTP interface
+dashboard_name: Homelab Backup
+dashboard_group: Infrastructure
+dashboard_description: Nightly database backups to S3 with a monthly restore drill
+dashboard_icon: mdi-database-arrow-up

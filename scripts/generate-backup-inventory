@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Generate services/homelab-backup/stores.json from `storage:` in ops.yaml.
+
+Entry format (flat, like every ops.yaml field):
+  sqlite:<path relative to the service dir>      e.g. sqlite:data/notifications.sqlite3
+  postgres:<container>:<database>:<user>         e.g. postgres:mealie-postgres:mealie:mealie
+
+--check fails when stores.json is stale, an entry is malformed, two stores
+share a name, or a SQLite store's directory is not mounted into the
+homelab-backup container at /stores/<service>/<dir>.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import re
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "lib"))
+from homelab_catalog import service_manifests  # noqa: E402
+
+BACKUP_DIR = pathlib.Path("services/homelab-backup")
+NAME_RE = re.compile(r"[^a-z0-9]+")
+
+
+def parse_entry(service: str, entry: str) -> dict:
+    kind, _, rest = str(entry).partition(":")
+    if kind == "sqlite" and rest and not rest.startswith(("/", "..")) and ".." not in rest.split("/"):
+        stem = pathlib.PurePosixPath(rest).name.split(".")[0]
+        return {"service": service, "name": NAME_RE.sub("-", stem.lower()).strip("-"), "kind": "sqlite", "path": f"/stores/{service}/{rest}", "source": rest}
+    parts = rest.split(":")
+    if kind == "postgres" and len(parts) == 3 and all(parts):
+        container, database, user = parts
+        return {"service": service, "name": NAME_RE.sub("-", database.lower()).strip("-"), "kind": "postgres", "container": container, "database": database, "user": user}
+    raise ValueError(f"{service}: bad storage entry {entry!r}")
+
+
+def build(base: pathlib.Path) -> dict:
+    stores = []
+    for service, manifest in sorted(service_manifests(base).items()):
+        for entry in manifest.get("storage", []) or []:
+            stores.append(parse_entry(service, entry))
+    seen = set()
+    for store in stores:
+        key = (store["service"], store["name"])
+        if key in seen:
+            raise ValueError(f"duplicate store name {key}")
+        seen.add(key)
+    return {"_generated_by": "scripts/generate-backup-inventory; do not edit", "stores": stores}
+
+
+def required_mounts(inventory: dict) -> set[str]:
+    mounts = set()
+    for store in inventory["stores"]:
+        if store["kind"] == "sqlite":
+            directory = str(pathlib.PurePosixPath(store["source"]).parent)
+            mounts.add(f"../{store['service']}/{directory}:/stores/{store['service']}/{directory}")
+    return mounts
+
+
+def render(inventory: dict) -> str:
+    return json.dumps(inventory, indent=2) + "\n"
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--base-dir", default=str(pathlib.Path(__file__).resolve().parent.parent))
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args(argv)
+    base = pathlib.Path(args.base_dir)
+    try:
+        inventory = build(base)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    target = base / BACKUP_DIR / "stores.json"
+    if not args.check:
+        target.write_text(render(inventory))
+        print(f"Wrote {target} ({len(inventory['stores'])} stores)")
+        return 0
+    errors = []
+    if not target.exists() or target.read_text() != render(inventory):
+        errors.append(f"{target} is stale; run scripts/generate-backup-inventory")
+    compose = (base / BACKUP_DIR / "docker-compose.yml").read_text()
+    for mount in sorted(required_mounts(inventory)):
+        if mount not in compose:
+            errors.append(f"homelab-backup compose is missing the volume `{mount}`")
+    for error in errors:
+        print(f"ERROR: {error}", file=sys.stderr)
+    if not errors:
+        print(f"Backup inventory OK ({len(inventory['stores'])} stores)")
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

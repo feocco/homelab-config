@@ -37,6 +37,7 @@ nav:
       - How To Navigate: docs/how-to-navigate.md
       - Docs Site: docs/docs-site.md
       - Service API Conventions: docs/service-api-conventions.md
+      - Storage Guide: docs/storage-guide.md
       - Service Docs Migration: docs/service-docs-migration.md
   - Domains:
       - Services: docs/generated/service-index.md
@@ -44,6 +45,7 @@ nav:
       - Authentication And Identity: docs/authentication.md
       - Observability: services/homelab-monitor/README.md
       - Gaps And Roadmap: docs/gaps-roadmap.md
+      - 'Proposal: Storage Backups': docs/proposals/storage-backups.md
   - Operations:
       - Owner Runbook: docs/operator-runbook.md
       - Deployment Source Of Truth: docs/deployment-source-of-truth.md

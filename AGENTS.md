@@ -33,6 +33,12 @@
 - Adding auth is normal ops. Removing or weakening it is never done by a bot:
   `scripts/check-auth-not-weakened` fails the PR unless Joe adds the
   `auth-change-approved-by-joe` label.
+- Additive storage for new functionality (new tables, columns, indexes,
+  topics, or a new database in an approved store) is normal ops when the
+  migration is numbered, idempotent and takes a pre-migration backup, and the
+  PR's Rollback names that backup. Destructive or lossy changes (drop, rename,
+  narrow, rewrite rows, delete a store or backups, shorten retention, expose
+  data) are major. `docs/storage-guide.md` says which store to use.
 - DNS and route changes that follow the documented `route_*` patterns are
   normal ops. Keep them small and run `dispatch-route-dns --mode check` first.
 - Manage secrets through Actions secrets and host overlays only, never in chat,
