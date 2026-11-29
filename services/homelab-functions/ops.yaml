@@ -23,6 +23,9 @@ route_auth: authentik_forward_auth
 route_auth_bypass_paths:
   - /v1/*
   - /health
+# HL-SEC-011: Caddy proves the authenticated path to the app with this secret,
+# so a caller on :8091 can't forge X-Authentik-* headers.
+route_proxy_secret_env: HOMELAB_FUNCTIONS_PROXY_SECRET
 route_target_port: 8091
 route_https: true
 route_dns: unifi

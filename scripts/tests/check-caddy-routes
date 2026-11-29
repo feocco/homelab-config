@@ -40,6 +40,14 @@ assert "/listen" not in body.split("handle @idp_bypass")[1].split("}")[0], "/lis
 global_options = text.split("\n}\n", 1)[0]
 assert 'request>uri regexp "(?i)listen(/|%2F|%252F)[A-Za-z0-9_-]+" "listen${1}REDACTED"' in global_options, "Caddy logs must redact /listen/ links, raw or percent-encoded, anywhere in the URI"
 assert "request>headers>Referer delete" in global_options, "Caddy logs must drop the Referer header"
+assert "request>headers>X-Homelab-Proxy-Auth delete" in global_options, "Caddy logs must drop the proxy-auth header"
+bypass_handle = body.split("handle @idp_bypass {")[1].split("\t}")[0]
+auth_handle = body.split("\thandle {")[1]
+assert "request_header -X-Homelab-Proxy-Auth" in body.split("handle")[0], "client proxy-auth copies must be stripped at site level"
+assert "Authorization" not in bypass_handle and "X-Homelab-Proxy-Auth" not in bypass_handle, "bearer bypass keeps Authorization and never gets the proxy secret"
+assert auth_handle.index("forward_auth") < auth_handle.index("request_header -Authorization") < auth_handle.index("request_header X-Homelab-Proxy-Auth {env.HOMELAB_FUNCTIONS_PROXY_SECRET}") < auth_handle.index("reverse_proxy"), "authenticated handle: forward_auth, drop Authorization, add proxy secret, then proxy"
+waiting = re.search(r"^waiting\.home\.feocco\.com \{\n(.*?)^\}", text, re.M | re.S).group(1)
+assert "request_header -X-Homelab-Proxy-Auth" in waiting and "{env.HOMELAB_FUNCTIONS_PROXY_SECRET}" not in waiting, "only routes that opt in get the proxy secret"
 sites = text.split("\n}\n", 1)[1]
 assert not re.search(r"^\s+log(\s|$)", sites, re.M), "a site-level log directive would bypass the global redaction filter"
 PY
