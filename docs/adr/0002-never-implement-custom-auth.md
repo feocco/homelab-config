@@ -57,6 +57,13 @@ Forward-auth rules:
 - The authenticated handle drops the client `Authorization` header after
   `forward_auth`, so Basic credentials reach Authentik and never the app. The
   bypass handle keeps it for bearer callers.
+- Accepted residual (HL-SEC-011, low): the Authentik embedded outpost's access
+  log records the full request path, so a client that calls
+  `/outpost.goauthentik.io/start?rd=<url>` directly with a capability link in
+  `rd` leaves that link in the authentik-server log. The normal signed-out
+  redirect does not log it. The log stays on the Mac mini, readable only from
+  the tailnet, and the links are read-only, need a homelab-owners session and
+  expire within 7 days.
 - A forged client `X-Authentik-Username` is stripped by Caddy; this is verified
   live on each new forward-auth route.
 - The ADR 0001 rule "proxy-supplied identity headers are never trusted" still
