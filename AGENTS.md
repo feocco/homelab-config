@@ -95,6 +95,10 @@
   new networking paths; the convention is defined once in
   `services/caddy/README.md` and enforced by
   `scripts/tests/check-route-convention`.
+- Non-secret identifiers that must stay out of this public repo (a bucket
+  name) go under `optional_vars:`: they are wired from an Actions repo
+  **variable** (`vars.<PREFIX>__<KEY>`), use no secret slot (the repo limit is
+  100), and render like `optional_env`.
 - Secrets a service can run without go under `optional_env:` in
   `service-secrets.yaml`. They are wired into deploy.yml by the generator and
   rendered into `.env` only when the Actions secret exists and is non-empty, so
