@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Auth guard: a change may add auth but never remove or weaken it.
+
+Compares a base git ref with a head ref (default: the working tree) and fails
+when the head:
+
+  - lowers a route's `route_auth` (Authentik > api_token > tailnet_open > none)
+    while the route still exists,
+  - adds a `route_auth_bypass_paths` entry to a forward-auth route,
+  - removes an Authentik blueprint entry that enforces access (policy binding,
+    proxy or OAuth2 provider, application) or a provider from the embedded
+    outpost, including by deleting a blueprint file.
+
+Removing a route or a whole service is not an auth change; that needs Joe's
+yes under the charter's "removing a service" rule instead.
+
+Joe's yes is the only exception. Pass --approved (CI passes it when the PR has
+the `auth-change-approved-by-joe` label); violations are then printed as
+warnings and the check passes.
+
+Usage: check-auth-not-weakened --base <ref> [--head <ref>] [--repo DIR] [--approved]
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+try:
+    import yaml
+except ImportError:
+    print("PyYAML is required: python -m pip install --require-hashes -r scripts/requirements-workflow-policy.txt", file=sys.stderr)
+    raise SystemExit(2)
+
+APPROVAL_LABEL = "auth-change-approved-by-joe"
+RANK = {"idp": 3, "authentik_oidc": 3, "authentik_forward_auth": 3, "api_token": 2, "tailnet_open": 1, "": 0}
+ENFORCING_MODELS = {
+    "authentik_policies.policybinding",
+    "authentik_providers_proxy.proxyprovider",
+    "authentik_providers_oauth2.oauth2provider",
+    "authentik_core.application",
+}
+OUTPOST_MODEL = "authentik_outposts.outpost"
+
+
+class Tree:
+    """Read files from a git ref, or from the working tree when ref is None."""
+
+    def __init__(self, repo: Path, ref: str | None):
+        self.repo, self.ref = repo, ref
+
+    def files(self, prefix: str) -> list[str]:
+        if self.ref is None:
+            base = self.repo / prefix
+            return sorted(str(p.relative_to(self.repo)) for p in base.rglob("*") if p.is_file()) if base.exists() else []
+        out = subprocess.run(["git", "-C", str(self.repo), "ls-tree", "-r", "--name-only", self.ref, "--", prefix],
+                             check=True, capture_output=True, text=True).stdout
+        return sorted(line for line in out.splitlines() if line)
+
+    def read(self, path: str) -> str:
+        if self.ref is None:
+            return (self.repo / path).read_text()
+        return subprocess.run(["git", "-C", str(self.repo), "show", f"{self.ref}:{path}"],
+                              check=True, capture_output=True, text=True).stdout
+
+
+def scalar(text: str, key: str) -> str:
+    match = re.search(rf"^{key}:\s*(.+?)\s*$", text, re.M)
+    return match.group(1).strip("\"'") if match else ""
+
+
+def bypass_paths(text: str) -> set[str]:
+    block = re.search(r"^route_auth_bypass_paths:\s*\n((?:\s+- .*\n?)+)", text, re.M)
+    if not block:
+        return set()
+    return {line.strip()[2:].strip().strip("\"'") for line in block.group(1).splitlines() if line.strip()}
+
+
+def routes(tree: Tree) -> dict[str, dict]:
+    found = {}
+    for path in tree.files("services"):
+        if not re.fullmatch(r"services/[^/]+/ops\.yaml", path):
+            continue
+        text = tree.read(path)
+        if not scalar(text, "route_hostname") or scalar(text, "route_redirect_to"):
+            continue
+        found[path.split("/")[1]] = {"auth": scalar(text, "route_auth"), "bypass": bypass_paths(text)}
+    return found
+
+
+class TagLoader(yaml.SafeLoader):
+    pass
+
+
+def _any_tag(loader: yaml.Loader, suffix: str, node: yaml.Node):
+    if isinstance(node, yaml.SequenceNode):
+        return [f"!{suffix}"] + [str(v) for v in loader.construct_sequence(node, deep=True)]
+    if isinstance(node, yaml.MappingNode):
+        return {f"!{suffix}": loader.construct_mapping(node, deep=True)}
+    return f"!{suffix} {loader.construct_scalar(node)}"
+
+
+TagLoader.add_multi_constructor("!", _any_tag)
+
+
+def blueprint_keys(tree: Tree) -> tuple[set[str], set[str]]:
+    entries, outpost_providers = set(), set()
+    for path in tree.files("services/authentik/blueprints"):
+        if not path.endswith((".yaml", ".yml")):
+            continue
+        doc = yaml.load(tree.read(path), Loader=TagLoader) or {}
+        for entry in doc.get("entries") or []:
+            model = entry.get("model", "")
+            ident = entry.get("identifiers") or {}
+            if model in ENFORCING_MODELS:
+                entries.add(f"{model} {sorted((k, str(v)) for k, v in ident.items())}")
+            if model == OUTPOST_MODEL:
+                for provider in (entry.get("attrs") or {}).get("providers") or []:
+                    outpost_providers.add(f"{sorted((k, str(v)) for k, v in ident.items())} {provider}")
+    return entries, outpost_providers
+
+
+def violations(base: Tree, head: Tree) -> list[str]:
+    found: list[str] = []
+    before, after = routes(base), routes(head)
+    for service, old in sorted(before.items()):
+        new = after.get(service)
+        if new is None:
+            continue
+        if RANK.get(new["auth"], 0) < RANK.get(old["auth"], 0):
+            found.append(f"{service}: route_auth weakened from '{old['auth']}' to '{new['auth'] or 'none'}'")
+        added = new["bypass"] - old["bypass"]
+        if added:
+            found.append(f"{service}: new route_auth_bypass_paths {sorted(added)}")
+    old_entries, old_outpost = blueprint_keys(base)
+    new_entries, new_outpost = blueprint_keys(head)
+    for key in sorted(old_entries - new_entries):
+        found.append(f"Authentik blueprint entry removed: {key}")
+    for key in sorted(old_outpost - new_outpost):
+        found.append(f"Provider removed from Authentik outpost: {key}")
+    return found
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Fail when a change removes or weakens auth.")
+    parser.add_argument("--base", required=True)
+    parser.add_argument("--head")
+    parser.add_argument("--repo", default=str(Path(__file__).resolve().parents[1]))
+    parser.add_argument("--approved", action="store_true", help=f"Joe approved (PR label {APPROVAL_LABEL})")
+    args = parser.parse_args()
+    repo = Path(args.repo)
+    found = violations(Tree(repo, args.base), Tree(repo, args.head))
+    if not found:
+        print("auth guard: no auth removed or weakened")
+        return 0
+    for item in found:
+        print(f"{'WARN (approved by Joe)' if args.approved else 'FAIL'}: {item}", file=sys.stderr)
+    if args.approved:
+        print(f"auth guard: passing because the PR has the {APPROVAL_LABEL} label", file=sys.stderr)
+        return 0
+    print(f"auth guard: adding auth is fine; removing or weakening it needs Joe's yes as the {APPROVAL_LABEL} label", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,67 @@
+# Risk tiers for paths and content in this repo (homelab engineering charter v1).
+# The author bot reads this list and sets `Tier:` in the PR. A future risk
+# classifier will enforce it in CI. Anything not listed is normal ops.
+#
+# normal   Ship after the required checks pass, then the changelog generator logs it.
+# audited  No Joe yes needed. A second bot (security or Verify) reviews the plan
+#          before it is applied, and the PR links an audit log entry.
+# major    Joe's explicit yes for that change.
+#
+# Normal ops include DNS and route changes that follow the documented route_*
+# patterns, adding auth, new secrets and rotations through secure stores, and
+# dependency bumps that pass the dependency policy.
+version: 2
+major:
+  paths:
+    - path: ".github/workflows/**"
+      why: CI/CD gates and the deploy pipeline
+    - path: ".github/risk-paths.yml"
+      why: This tier list
+    - path: "scripts/check-*"
+      why: Gate scripts (workflow policy, PR evidence, auth guard, public content)
+    - path: "scripts/tests/check-auth-not-weakened"
+      why: Auth guard fixtures
+    - path: "scripts/tests/check-route-auth"
+      why: Auth allowlist; adding a route here opens it without the IdP
+    - path: "scripts/tests/check-route-convention"
+      why: Defines the documented route pattern itself
+    - path: "scripts/homelab-deploy"
+      why: The single deploy choke point and its guards
+    - path: "scripts/sync-cloudflare-dns"
+      why: Changes how DNS records are written, not which ones
+    - path: "scripts/dispatch-route-dns"
+      why: Changes how credentialed DNS operations run
+    - path: "docs/adr/**"
+      why: Architecture decisions, including the auth model
+    - path: "docs/tailscale-friends-policy.hujson"
+      why: Access for people outside Joe's devices
+  content:
+    - pattern: "route_public_dns:"
+      why: Public internet exposure through Cloudflare Tunnel
+    - pattern: "named_services:"
+      why: Friend-facing Tailscale services
+    - pattern: "deleted services/*/ops.yaml or a changed route_hostname"
+      why: Removing a service Joe uses or changing its URL
+audited:
+  paths:
+    - path: "hosts/*/tailscale-serve.yaml"
+      why: Host network exposure on the tailnet
+    - path: "scripts/tailscale-acl"
+      why: Tailnet ACL policy
+    - path: "scripts/sync-tailscale-split-dns"
+      why: Tailnet DNS policy
+    - path: "github-runner/**"
+      why: Self-hosted runner image on the NAS
+    - path: "scripts/migrate-host-runtime-layout"
+      why: Moves runtime state on a host
+    - path: "scripts/install-private-config"
+      why: Writes host private overlays
+  actions:
+    - DSM and macOS updates
+    - Docker daemon config changes and Docker restarts
+    - Tailscale ACL or tailnet policy changes
+    - Host package installs and sudoers changes
+never:
+  - Removing or weakening auth (CI auth guard; Joe's only exception is the auth-change-approved-by-joe label)
+  - Personal data in code, PRs, commits or logs (application data in a private overlay, DB or secret store is fine)
+  - Secret values in chat, code, PRs or logs
