@@ -2,9 +2,17 @@ name: Deploy Tooling Live
 
 # Tailnet checks only. pull_request must stay off this file: the job uses the
 # macmini self-hosted runner. Deploy jobs do not wait on this workflow.
+# Path filters skip docs-only and agent-doc pushes (for example #72).
+# workflow_dispatch has no path filter so the live check can still be run by hand.
 on:
   push:
     branches: [main]
+    paths:
+      - "scripts/**"
+      - "services/**"
+      - "hosts/**"
+      - "service-secrets.yaml"
+      - ".github/workflows/deploy-tooling-live.yml"
   workflow_dispatch:
 
 permissions:
