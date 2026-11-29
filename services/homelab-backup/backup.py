@@ -6,7 +6,8 @@ mac (container homelab-backup on the Mac mini)
   Nightly at BACKUP_AT: dump every Postgres and SQLite store from stores.json
   (generated from `storage:` in ops.yaml) into data/<service>/<store>/ as
   zstd files with a manifest; on BACKUP_FILES_WEEKDAY also archive the
-  `files:` stores. Keeps BACKUP_KEEP_LOCAL copies. Serves them read-only to
+  `files:` stores, and every night archive the `files:` stores named in
+  BACKUP_NIGHTLY_FILES (comma-separated `service/name`). Keeps BACKUP_KEEP_LOCAL copies. Serves them read-only to
   the NAS over HTTP with a bearer token (GET /v1/inventory, /v1/file/...).
 
 nas (container homelab-backup-nas on nasfeo), the primary backup target
@@ -813,11 +814,20 @@ def next_run(now: dt.datetime, at: str) -> dt.datetime:
     return candidate if candidate > now else candidate + dt.timedelta(days=1)
 
 
+def files_due(stores: list[dict], today: dt.datetime) -> list[dict]:
+    """Files stores to archive tonight: all of them on BACKUP_FILES_WEEKDAY, plus the
+    `service/name` stores listed in BACKUP_NIGHTLY_FILES every night."""
+    weekly = today.weekday() == int(os.environ.get("BACKUP_FILES_WEEKDAY", "6"))
+    nightly = {name.strip() for name in os.environ.get("BACKUP_NIGHTLY_FILES", "").split(",") if name.strip()}
+    return [s for s in stores if s["kind"] == "files" and (weekly or f"{s['service']}/{s['name']}" in nightly)]
+
+
 def nightly_mac(today: dt.datetime) -> None:
     stores = load_stores()
     report("backup", run_stores([s for s in stores if s["kind"] != "files"], "backup"))
-    if today.weekday() == int(os.environ.get("BACKUP_FILES_WEEKDAY", "6")):
-        report("files", run_stores([s for s in stores if s["kind"] == "files"], "files"))
+    files = files_due(stores, today)
+    if files:
+        report("files", run_stores(files, "files"))
 
 
 def nightly_nas(today: dt.datetime) -> None:
