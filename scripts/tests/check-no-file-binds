@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""No service may bind-mount a single file from this repo.
+
+A single-file bind pins the file's inode. The deploy sync replaces files (new
+inodes), so the container keeps reading the old file, or an unreadable one
+(`-?????????`, seen with homelab-backup in #98). Mount the directory read-only
+instead (`.:/config:ro`, `./prometheus:/etc/prometheus-config:ro`) and point the
+app at the file inside it.
+"""
+import pathlib
+import re
+import sys
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+SHORT = re.compile(r"^\s*-\s*[\"']?(\.\.?(?:/[^:\"']*)?):", re.M)
+LONG = re.compile(r"^\s*source:\s*[\"']?(\.\.?(?:/[^\s\"']*)?)", re.M)
+errors = []
+for compose in sorted(REPO.glob("services/*/docker-compose*.y*ml")):
+    text = compose.read_text()
+    for source in SHORT.findall(text) + LONG.findall(text):
+        path = (compose.parent / source).resolve()
+        if path.is_file():
+            errors.append(f"{compose.relative_to(REPO)}: '{source}' is a single-file bind mount; mount its directory read-only instead")
+for error in errors:
+    print(f"ERROR: {error}", file=sys.stderr)
+print("No single-file bind mounts" if not errors else "")
+sys.exit(1 if errors else 0)

@@ -6,12 +6,14 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      # Directory mount: see check-no-file-binds.
+      PROBE_TARGETS_PATH: /src/targets.txt
     command:
       - python
-      - /app/probe.py
+      - /src/probe.py
     volumes:
-      - ./probe.py:/app/probe.py:ro
-      - ./targets.txt:/app/targets.txt:ro
+      - .:/src:ro
       - ./data:/app/data
     logging:
       driver: local

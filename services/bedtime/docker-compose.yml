@@ -6,10 +6,14 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      # Directory mount: a single-file bind pins the inode, so a deploy sync that
+      # replaces the file leaves the container reading a stale or unreadable one.
+      CONFIG_PATH: /config/config.yaml
     ports:
       - "${HOST_BIND_ADDR:-127.0.0.1}:${SERVICE_PORT:-8104}:${SERVICE_PORT:-8104}"
     volumes:
-      - ./config.yaml:/app/config.yaml:ro
+      - .:/config:ro
       - ./data:/app/data
     logging:
       driver: local
