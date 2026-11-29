@@ -64,9 +64,11 @@ the owner adds the `destructive-change-approved-by-joe` label (homelab-functions
 days unless the topic sets `retention.ms`, S3 `deploy-gate/` and `db-backups/`
 365 days. Shortening a retention is major tier.
 
-**Backups.** Every store with data you cannot regenerate needs a backup that
-leaves the host and a restore that has been tried. Today most stores have
-neither; see [the backup proposal](proposals/storage-backups.md).
+**Backups.** Every store with data you cannot regenerate is declared in its
+service's `ops.yaml` (`storage:` with `sqlite:<path>` or
+`postgres:<container>:<database>:<user>`). `homelab-backup` backs each one up
+nightly, uploads it to S3 `db-backups/`, and runs a restore drill every month.
+See `services/homelab-backup/README.md`.
 
 **Secrets.** Database passwords and connection strings go through
 `set-service-secrets` and the host private overlay. Bind database ports to
