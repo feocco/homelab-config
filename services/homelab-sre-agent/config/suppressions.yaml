@@ -1,0 +1,23 @@
+# Known-noise suppressions for homelab-sre-agent.
+#
+# Use this only for noise the app's own code cannot fix (third-party images,
+# expected dependency blips). Prefer a log-level change in the app's repo.
+#
+# Every entry needs:
+#   id       short slug, unique
+#   service  service name from services.yaml
+#   match    regular expression matched against the raw log line
+#   reason   why this is noise, with a link to the incident or PR
+#   expires  ISO date, at most 90 days out. Past it, the agent ignores the
+#            entry and scripts/tests/check-sre-suppressions fails until it is
+#            renewed or removed.
+#   owner    who renews it (incident-worker or a person)
+#
+# Example:
+#   - id: caddy-tls-handshake-eof
+#     service: caddy
+#     match: "http: TLS handshake error from .*: EOF"
+#     reason: Port scanners closing connections; no client impact (see the incident trail)
+#     expires: 2027-02-01
+#     owner: incident-worker
+suppressions: []

@@ -40,3 +40,4 @@ secrets:
 storage:
   - sqlite:data/notifications.sqlite3
   - sqlite:data/pebble-events.sqlite3
+  - files:data/pebble-audio

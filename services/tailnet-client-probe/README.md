@@ -44,7 +44,7 @@ fails CI when it drifts. Regenerate with:
 ## Run once by hand
 
 ```sh
-docker compose run --rm tailnet-client-probe python /app/probe.py --once
+docker compose run --rm tailnet-client-probe python /src/probe.py --once
 ```
 
 ## Limits
