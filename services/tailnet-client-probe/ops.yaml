@@ -13,3 +13,5 @@ dashboard_description: Checks homelab sites the way a Tailscale phone reaches th
 dashboard_icon: mdi-cellphone-check
 secrets:
   - HOMELAB_FUNCTIONS_TOKEN
+storage:
+  - files:data

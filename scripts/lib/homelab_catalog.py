@@ -252,7 +252,7 @@ def display_name(service: str) -> str:
 def build_catalog(base_dir: pathlib.Path) -> dict[str, Any]:
     manifests = service_manifests(base_dir)
     monitored = parse_prometheus_services(base_dir / "services/homelab-monitor/prometheus/prometheus.yml")
-    sre = parse_sre(base_dir / "services/homelab-sre-agent/services.yaml")
+    sre = parse_sre(base_dir / "services/homelab-sre-agent/config/services.yaml")
     rows: list[dict[str, Any]] = []
 
     for host in host_names(base_dir):

@@ -1,0 +1,16 @@
+service: homelab-backup-nas
+kind: app
+host: nasfeo
+source_repo: feocco/homelab-config
+image: python:3.14-slim
+public_image: true
+container: homelab-backup-nas
+monitoring: false
+sre: false
+route_exempt_reason: batch job with no HTTP interface
+dashboard_name: Homelab Backup (NAS)
+dashboard_group: Infrastructure
+dashboard_description: Primary backup copy with GFS retention; weekly encrypted archive to S3
+dashboard_icon: mdi-nas
+redeploy_on:
+  - ^services/homelab-backup/(backup.py|stores-nas.json|requirements-nas.txt)$

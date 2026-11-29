@@ -147,5 +147,5 @@ Stop the old container manually after verifying the new host.
 
 ## SRE Metadata
 
-Update `services/homelab-sre-agent/services.yaml` when adding or renaming a
+Update `services/homelab-sre-agent/config/services.yaml` when adding or renaming a
 repo-managed service. Enable `sre` / `autofix` only deliberately.

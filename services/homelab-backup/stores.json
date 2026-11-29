@@ -10,6 +10,13 @@
       "user": "authentik"
     },
     {
+      "service": "authentik",
+      "name": "media",
+      "kind": "files",
+      "path": "/stores/authentik/data/media",
+      "source": "data/media"
+    },
+    {
       "service": "fleet-catchup",
       "name": "fleet-catchup",
       "kind": "sqlite",
@@ -60,6 +67,20 @@
       "user": "mealie"
     },
     {
+      "service": "mealie",
+      "name": "recipes",
+      "kind": "files",
+      "path": "/stores/mealie/data/app/recipes",
+      "source": "data/app/recipes"
+    },
+    {
+      "service": "mealie",
+      "name": "users",
+      "kind": "files",
+      "path": "/stores/mealie/data/app/users",
+      "source": "data/app/users"
+    },
+    {
       "service": "mealie-planner",
       "name": "planner",
       "kind": "sqlite",
@@ -73,6 +94,20 @@
       "container": "pirate-radio-postgres",
       "database": "pirate_radio",
       "user": "pirate_radio"
+    },
+    {
+      "service": "pirate-radio",
+      "name": "library",
+      "kind": "files",
+      "path": "/stores/pirate-radio/data/library",
+      "source": "data/library"
+    },
+    {
+      "service": "pirate-radio",
+      "name": "state",
+      "kind": "files",
+      "path": "/stores/pirate-radio/data/state.json",
+      "source": "data/state.json"
     },
     {
       "service": "streaming-sessions",

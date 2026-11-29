@@ -1,0 +1,19 @@
+{
+  "_generated_by": "scripts/generate-backup-inventory; do not edit",
+  "stores": [
+    {
+      "service": "homelab-smoke-signal",
+      "name": "data",
+      "kind": "files",
+      "path": "/stores/homelab-smoke-signal/data",
+      "source": "data"
+    },
+    {
+      "service": "tailnet-client-probe",
+      "name": "data",
+      "kind": "files",
+      "path": "/stores/tailnet-client-probe/data",
+      "source": "data"
+    }
+  ]
+}

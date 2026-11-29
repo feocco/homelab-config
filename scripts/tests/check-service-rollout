@@ -243,7 +243,7 @@ monitor_health.write_text(monitor_health.read_text().replace(
     "  check_promql 'homelab_docker_container_start_time_seconds{name=\"validator-demo\"}'\n",
 ))
 
-sre = base / "services/homelab-sre-agent/services.yaml"
+sre = base / "services/homelab-sre-agent/config/services.yaml"
 sre.write_text(sre.read_text().rstrip() + """
 
   validator-demo:
@@ -815,7 +815,7 @@ assert_fails "${prom_out}" "${validator_tmp}/missing-prometheus/scripts/validate
 assert_contains "${prom_out}" 'Prometheus blackbox target is missing'
 
 cp -R "${validator_fixture}" "${validator_tmp}/missing-sre"
-python3 - "${validator_tmp}/missing-sre/services/homelab-sre-agent/services.yaml" <<'PY'
+python3 - "${validator_tmp}/missing-sre/services/homelab-sre-agent/config/services.yaml" <<'PY'
 import pathlib
 import re
 import sys
