@@ -1,4 +1,24 @@
 services:
+  # The image runs as uid 1000 (watcher). A bind-mounted state dir created by
+  # root on the NAS is not writable by that user, so this one-shot step hands it
+  # over before the watcher starts. OrbStack mounts ignore chown, hence the echo.
+  homelab-log-watcher-state-owner:
+    image: ghcr.io/feocco/homelab-log-watcher:latest
+    platform: ${SERVICE_PLATFORM:-linux/amd64}
+    container_name: homelab-log-watcher-state-owner
+    user: "0:0"
+    entrypoint: ["sh", "-c", "chown -R watcher:watcher /app/state || echo 'state dir ownership unchanged on this mount'"]
+    network_mode: none
+    restart: "no"
+    volumes:
+      - ./data:/app/state
+    logging:
+      driver: local
+      options:
+        max-size: "1m"
+        max-file: "1"
+        compress: "false"
+
   homelab-log-watcher:
     image: ghcr.io/feocco/homelab-log-watcher:latest
     platform: ${SERVICE_PLATFORM:-linux/amd64}
@@ -6,6 +26,12 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    depends_on:
+      homelab-log-watcher-state-owner:
+        condition: service_completed_successfully
+    # The read-only socket keeps its host group; homelab-deploy measures it.
+    group_add:
+      - "${DOCKER_SOCKET_GID:-999}"
     ports:
       - "${HOST_BIND_ADDR:-127.0.0.1}:${SERVICE_PORT:-8093}:${SERVICE_PORT:-8093}"
     volumes:

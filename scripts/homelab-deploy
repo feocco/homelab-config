@@ -501,6 +501,15 @@ prepare_service() {
     --output "${service_dir}/config"
 }
 
+# Prints the group id of the Docker socket as a container sees it. On the Mac
+# mini that is OrbStack's VM socket, not the macOS path, so ask a container.
+docker_socket_gid() {
+  local image="$1"
+  docker run --rm --user 0:0 --network none --entrypoint stat \
+    -v /var/run/docker.sock:/var/run/docker.sock:ro \
+    "${image}" -c %g /var/run/docker.sock
+}
+
 joe_owned_compose_services() {
   local compose_file="$1"
 
@@ -590,6 +599,15 @@ deploy_service() {
       else
         echo "Skipping explicit image pull for ${service}; no ghcr.io/feocco/* runtime images declared."
       fi
+    fi
+    if grep -q 'DOCKER_SOCKET_GID' docker-compose.yml && [[ -z "${DOCKER_SOCKET_GID:-}" ]]; then
+      socket_image="$(awk '/^    image:[[:space:]]*ghcr[.]io\/feocco\//{print $2; exit}' docker-compose.yml)"
+      if ! DOCKER_SOCKET_GID="$(docker_socket_gid "${socket_image}")" || [[ ! "${DOCKER_SOCKET_GID}" =~ ^[0-9]+$ ]]; then
+        echo "Could not read the Docker socket group for ${service}; refusing to start a watcher that cannot read it." >&2
+        exit 1
+      fi
+      export DOCKER_SOCKET_GID
+      echo "Docker socket group for ${service}: ${DOCKER_SOCKET_GID}"
     fi
     up_args=(up -d --remove-orphans)
     if [[ "${FORCE_RECREATE}" == "true" ]]; then
