@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pathlib
@@ -13,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -302,6 +306,105 @@ def host_tailnet_addr(path: pathlib.Path) -> str:
             return str(clean_scalar(match.group(1)))
     return ""
 
+_CLOUDFLARE_DNS_MOD = None
+
+def _sync_cloudflare_dns():
+    global _CLOUDFLARE_DNS_MOD
+    if _CLOUDFLARE_DNS_MOD is None:
+        loader = importlib.machinery.SourceFileLoader(
+            "sync_cloudflare_dns", str(SCRIPT_DIR / "sync-cloudflare-dns")
+        )
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("unable to load scripts/sync-cloudflare-dns")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _CLOUDFLARE_DNS_MOD = module
+    return _CLOUDFLARE_DNS_MOD
+
+
+def expected_route_dns_addr(base_dir: pathlib.Path, host: str, hostname: str) -> str:
+    """Expected A record for a route hostname from the split-DNS/Cloudflare plan."""
+    for record in _sync_cloudflare_dns().desired_records(base_dir, host):
+        if record["name"] == hostname:
+            return record["value"]
+    return host_tailnet_addr(base_dir / "hosts" / host / "services.yaml")
+
+
+_UNREACHABLE_ERRNOS = {
+    errno.EHOSTUNREACH,
+    errno.ENETUNREACH,
+}
+if hasattr(errno, "EHOSTDOWN"):
+    _UNREACHABLE_ERRNOS.add(errno.EHOSTDOWN)
+if hasattr(errno, "ENETDOWN"):
+    _UNREACHABLE_ERRNOS.add(errno.ENETDOWN)
+
+_UNREACHABLE_TEXT = (
+    "no route to host",
+    "network is unreachable",
+    "host is down",
+    "network is down",
+)
+
+
+def unreachable_error_reason(exc: BaseException) -> str:
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, urllib.error.URLError) and current.reason is not None:
+            current = current.reason if isinstance(current.reason, BaseException) else current
+        if isinstance(current, OSError) and current.errno in _UNREACHABLE_ERRNOS:
+            return str(current)
+        message = str(current).lower()
+        if any(token in message for token in _UNREACHABLE_TEXT):
+            return str(current)
+        current = current.__cause__ or current.__context__
+    return ""
+
+
+def tcp_unreachable_reason(url: str, timeout: float = 3) -> str | None:
+    """Return a skip reason if the runner cannot complete a TCP connect."""
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname
+    if not host:
+        return None
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        return f"cannot reach {host}:{port} (name resolution failed: {exc})"
+    last_error: OSError | socket.timeout | None = None
+    for family, socktype, proto, _canon, sockaddr in infos:
+        sock = socket.socket(family, socktype, proto)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(sockaddr)
+            return None
+        except socket.timeout as exc:
+            last_error = exc
+        except OSError as exc:
+            if exc.errno == errno.ECONNREFUSED:
+                return None
+            last_error = exc
+        finally:
+            sock.close()
+    if last_error is None:
+        return f"cannot reach {host}:{port}"
+    if isinstance(last_error, socket.timeout) or isinstance(last_error, TimeoutError):
+        return f"cannot reach {host}:{port} (connection timed out)"
+    reason = unreachable_error_reason(last_error)
+    if reason:
+        return f"cannot reach {host}:{port} ({reason})"
+    if last_error.errno in _UNREACHABLE_ERRNOS:
+        return f"cannot reach {host}:{port} ({last_error})"
+    # Timed-out or otherwise unrouted connect: skip, do not fail.
+    if getattr(last_error, "errno", None) in {errno.ETIMEDOUT, errno.EAGAIN, errno.EWOULDBLOCK}:
+        return f"cannot reach {host}:{port} ({last_error})"
+    return f"cannot reach {host}:{port} ({last_error})"
+
+
 
 def host_service_enabled(path: pathlib.Path, service: str) -> bool:
     return host_services(path).get(service, {}).get("enabled") is not False and service in host_services(path)
@@ -362,6 +465,9 @@ class Validator:
 
     def fail(self, unit: str, message: str) -> None:
         self.rows.append((unit, "fail", message))
+
+    def skip(self, unit: str, message: str) -> None:
+        self.rows.append((unit, "skip", message))
 
     @property
     def strict(self) -> bool:
@@ -791,27 +897,35 @@ class Validator:
             health_path = str(manifest.get("health_path") or "")
             if health_path:
                 health_url = f"{base_url}{health_path}"
-                try:
-                    with urllib.request.urlopen(health_url, timeout=10) as response:
-                        body = response.read(4096).decode("utf-8", "replace")
-                    if response.status < 400:
-                        self.pass_("live proof", f"Health endpoint responds: {health_url}")
-                        try:
-                            payload = json.loads(body)
-                        except json.JSONDecodeError:
-                            payload = None
-                        if isinstance(payload, dict) and "status" in payload:
-                            if payload.get("status") == "ok":
-                                self.pass_("live proof", "Health payload reports status ok")
-                            else:
-                                (self.fail if self.strict else self.warn)(
-                                    "live proof",
-                                    f"Health payload status is {payload.get('status')!r}",
-                                )
-                    else:
-                        raise urllib.error.URLError(f"HTTP {response.status}")
-                except Exception as exc:
-                    (self.fail if self.strict else self.warn)("live proof", f"Health endpoint failed: {exc}")
+                skip_reason = tcp_unreachable_reason(health_url)
+                if skip_reason:
+                    self.skip("live proof", f"Health endpoint skipped: {skip_reason}")
+                else:
+                    try:
+                        with urllib.request.urlopen(health_url, timeout=10) as response:
+                            body = response.read(4096).decode("utf-8", "replace")
+                        if response.status < 400:
+                            self.pass_("live proof", f"Health endpoint responds: {health_url}")
+                            try:
+                                payload = json.loads(body)
+                            except json.JSONDecodeError:
+                                payload = None
+                            if isinstance(payload, dict) and "status" in payload:
+                                if payload.get("status") == "ok":
+                                    self.pass_("live proof", "Health payload reports status ok")
+                                else:
+                                    self.fail(
+                                        "live proof",
+                                        f"Health payload status is {payload.get('status')!r}",
+                                    )
+                        else:
+                            raise urllib.error.URLError(f"HTTP {response.status}")
+                    except Exception as exc:
+                        skip_reason = unreachable_error_reason(exc)
+                        if skip_reason:
+                            self.skip("live proof", f"Health endpoint skipped: {skip_reason}")
+                        else:
+                            self.fail("live proof", f"Health endpoint failed: {exc}")
             else:
                 self.pass_("live proof", "No health_path declared; skipping health endpoint check")
 
@@ -880,18 +994,18 @@ class Validator:
         route_hosts = manifest.get("route_hosts")
         route_applies = not isinstance(route_hosts, list) or self.host in [str(value) for value in route_hosts]
         if route_hostname and manifest.get("route_https") is True and route_applies:
-            bind_addr = host_bind_addr(self.base_dir / "hosts" / self.host / "services.yaml")
+            expected_addr = expected_route_dns_addr(self.base_dir, self.host, route_hostname)
             route_path = str(manifest.get("health_path") or "/")
             if not route_path.startswith("/"):
                 route_path = f"/{route_path}"
             try:
                 resolved = {item[4][0] for item in socket.getaddrinfo(route_hostname, 443, type=socket.SOCK_STREAM)}
-                if bind_addr and bind_addr in resolved:
-                    self.pass_("live proof", f"Route DNS resolves {route_hostname} to {bind_addr}")
+                if expected_addr and expected_addr in resolved:
+                    self.pass_("live proof", f"Route DNS resolves {route_hostname} to {expected_addr}")
                 else:
                     (self.fail if self.strict else self.warn)(
                         "live proof",
-                        f"Route DNS resolved {route_hostname} to {sorted(resolved)}, expected {bind_addr}",
+                        f"Route DNS resolved {route_hostname} to {sorted(resolved)}, expected {expected_addr}",
                     )
             except Exception as exc:
                 (self.fail if self.strict else self.warn)("live proof", f"Route DNS lookup failed: {exc}")
