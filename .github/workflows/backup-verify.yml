@@ -1,0 +1,109 @@
+name: Backup verify
+
+# Verification only (charter: adding verification is normal tier). Checks the
+# homelab-backup-nas S3 writer from inside its container on nasfeo, with the
+# key already in that container's env, so no secret reaches this workflow:
+#   policy-edges     plan section 6 PUT/GET and the 403/412 policy edges
+#                    (scripts/backup-s3-verify, piped into the container)
+#   offsite-monthly  backup.py offsite --monthly (a real encrypted upload)
+#   drill-s3         backup.py drill --source s3 (restore drill from S3)
+# Output is check names, status codes and pass/fail. The bucket name, its
+# account number and the key id are masked, and also replaced in the output.
+# Dispatch only, main only. It changes no deploy, gate or host state.
+
+on:
+  workflow_dispatch:
+    inputs:
+      checks:
+        description: Which checks to run
+        required: true
+        type: choice
+        default: policy-edges
+        options:
+          - policy-edges
+          - offsite-monthly
+          - drill-s3
+          - all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backup-verify-nasfeo
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify S3 writer (nasfeo)
+    if: github.repository == 'feocco/homelab-config' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, nasfeo]
+    timeout-minutes: 90
+    env:
+      CONTAINER: homelab-backup-nas
+      CHECKS: ${{ inputs.checks }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Mask identifiers
+        run: |
+          set -euo pipefail
+          bucket="$(docker exec "${CONTAINER}" printenv BACKUP_S3_BUCKET || true)"
+          key_id="$(docker exec "${CONTAINER}" printenv AWS_ACCESS_KEY_ID || true)"
+          if [ -z "${bucket}" ] || [ -z "${key_id}" ]; then
+            echo "::error::S3 settings are not in the ${CONTAINER} container env"
+            exit 1
+          fi
+          echo "::add-mask::${bucket}"
+          echo "::add-mask::${key_id}"
+          account="$(printf '%s' "${bucket}" | grep -oE '[0-9]{12}' | head -n1 || true)"
+          if [ -n "${account}" ]; then
+            echo "::add-mask::${account}"
+          fi
+          {
+            echo "VERIFY_BUCKET=${bucket}"
+            echo "VERIFY_ACCOUNT=${account}"
+          } >> "${GITHUB_ENV}"
+
+      - name: Policy edges (plan section 6)
+        if: env.CHECKS == 'policy-edges' || env.CHECKS == 'all'
+        run: |
+          set -euo pipefail
+          redact() {
+            while IFS= read -r line; do
+              line="${line//${VERIFY_BUCKET}/<bucket>}"
+              [ -n "${VERIFY_ACCOUNT}" ] && line="${line//${VERIFY_ACCOUNT}/<account>}"
+              printf '%s\n' "${line}"
+            done
+          }
+          docker exec -i "${CONTAINER}" python - < scripts/backup-s3-verify 2>&1 | redact | tee -a "${GITHUB_STEP_SUMMARY}"
+
+      - name: Offsite upload (offsite --monthly)
+        if: env.CHECKS == 'offsite-monthly' || env.CHECKS == 'all'
+        run: |
+          set -euo pipefail
+          redact() {
+            while IFS= read -r line; do
+              line="${line//${VERIFY_BUCKET}/<bucket>}"
+              [ -n "${VERIFY_ACCOUNT}" ] && line="${line//${VERIFY_ACCOUNT}/<account>}"
+              printf '%s\n' "${line}"
+            done
+          }
+          docker exec "${CONTAINER}" env PYTHONPATH=/opt/pydeps python /src/backup.py offsite --monthly 2>&1 | redact
+          echo "offsite --monthly: PASS" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Restore drill from S3 (drill --source s3)
+        if: env.CHECKS == 'drill-s3' || env.CHECKS == 'all'
+        run: |
+          set -euo pipefail
+          redact() {
+            while IFS= read -r line; do
+              line="${line//${VERIFY_BUCKET}/<bucket>}"
+              [ -n "${VERIFY_ACCOUNT}" ] && line="${line//${VERIFY_ACCOUNT}/<account>}"
+              printf '%s\n' "${line}"
+            done
+          }
+          docker exec "${CONTAINER}" env PYTHONPATH=/opt/pydeps python /src/backup.py drill --source s3 2>&1 | redact
+          echo "drill --source s3: PASS" >> "${GITHUB_STEP_SUMMARY}"
