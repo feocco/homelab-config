@@ -450,16 +450,25 @@ AUTHENTIK_IDENTITY_HEADERS = (
 )
 
 
+# Sent on every route that carries Authentik credentials (forward auth and the
+# IdP itself), so a browser or bot never falls back to plain HTTP. No
+# includeSubDomains or preload: those would pin every *.home name at once.
+HSTS_HEADER = 'header Strict-Transport-Security "max-age=31536000"'
+
+
 def authentik_forward_auth_block(target_port: Any, bypass_paths: list[str]) -> str:
     """Caddy directives for the Authentik embedded outpost (forward auth).
 
     Client-supplied identity headers are always stripped first, so the app only
     ever sees X-Authentik-* values that Authentik itself returned. Bypass paths
     (bearer-token APIs and health checks) skip forward auth but still lose the
-    identity headers.
+    identity headers. After forward auth succeeds, the caller's Authorization
+    header (a service account's app password) is dropped so the app never
+    receives it; bypass paths keep it because their apps check bearer tokens.
     """
     upstream = f"reverse_proxy host.docker.internal:{target_port}"
-    lines = [f"\trequest_header -{header}" for header in AUTHENTIK_IDENTITY_HEADERS]
+    lines = [f"\t{HSTS_HEADER}"]
+    lines += [f"\trequest_header -{header}" for header in AUTHENTIK_IDENTITY_HEADERS]
     if bypass_paths:
         lines += [
             f"\t@idp_bypass path {' '.join(bypass_paths)}",
@@ -477,6 +486,7 @@ def authentik_forward_auth_block(target_port: Any, bypass_paths: list[str]) -> s
         f"\t\t\tcopy_headers {' '.join(AUTHENTIK_IDENTITY_HEADERS)}",
         "\t\t\ttrusted_proxies private_ranges",
         "\t\t}",
+        "\t\trequest_header -Authorization",
         f"\t\t{upstream}",
         "\t}",
     ]
@@ -507,6 +517,8 @@ def caddy_config(base_dir: pathlib.Path, host: str | None = None) -> str:
             route_action = f"\tredir {redirect_to.rstrip('/')}{{uri}} 308"
         elif entry.get("auth") == "authentik_forward_auth":
             route_action = authentik_forward_auth_block(target_port, entry.get("auth_bypass_paths") or [])
+        elif entry.get("auth") == "idp":
+            route_action = f"\t{HSTS_HEADER}\n\treverse_proxy host.docker.internal:{target_port}"
         else:
             route_action = f"\treverse_proxy host.docker.internal:{target_port}"
         lines.extend(

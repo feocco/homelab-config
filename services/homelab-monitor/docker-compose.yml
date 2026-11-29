@@ -6,12 +6,12 @@ services:
     env_file:
       - .env
     command:
-      - --config.file=/etc/prometheus/prometheus.yml
+      - --config.file=/etc/prometheus-config/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION_TIME:-30d}
       - --web.enable-lifecycle
     volumes:
-      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus:/etc/prometheus-config:ro
       - prometheus_data:/prometheus
     logging:
       driver: local
@@ -56,9 +56,9 @@ services:
     container_name: homelab-monitor-blackbox-exporter
     restart: unless-stopped
     command:
-      - --config.file=/etc/blackbox_exporter/config.yml
+      - --config.file=/etc/blackbox-config/blackbox.yml
     volumes:
-      - ./blackbox/blackbox.yml:/etc/blackbox_exporter/config.yml:ro
+      - ./blackbox:/etc/blackbox-config:ro
     logging:
       driver: local
       options:
@@ -78,9 +78,9 @@ services:
       DOCKER_HOST: unix:///var/run/docker.sock
     command:
       - python
-      - /app/docker_stats_exporter.py
+      - /app/exporters/docker_stats_exporter.py
     volumes:
-      - ./exporters/docker_stats_exporter.py:/app/docker_stats_exporter.py:ro
+      - ./exporters:/app/exporters:ro
       - /var/run/docker.sock:/var/run/docker.sock:ro
     logging:
       driver: local
@@ -105,9 +105,9 @@ services:
       OPENAI_USAGE_COMPLETIONS_ENABLED: ${OPENAI_USAGE_COMPLETIONS_ENABLED:-true}
     command:
       - python
-      - /app/openai_cost_exporter.py
+      - /app/exporters/openai_cost_exporter.py
     volumes:
-      - ./exporters/openai_cost_exporter.py:/app/openai_cost_exporter.py:ro
+      - ./exporters:/app/exporters:ro
     logging:
       driver: local
       options:

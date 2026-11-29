@@ -145,12 +145,15 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-idp-isolation offline
   run_check check-redeploy-image offline
   run_check check-deploy-guards offline
+  run_check check-deploy-sha-guard offline
   run_check check-workflow-policy offline
   run_check check-deploy-service-choices offline
   run_check check-tailnet-client-probe offline
   run_check check-blackbox-targets offline
   run_check check-homelab-backup offline
   run_check check-nas-bind-dirs offline
+  run_check check-no-file-binds offline
+  run_check check-sre-suppressions offline
 fi
 
 if [[ "${SCOPE}" != "offline" ]]; then

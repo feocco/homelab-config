@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# deploy-sha-guard keeps a host from moving backwards (eng-gates#6): an older
+# run waiting behind a newer one must skip, and the changed-service base must
+# cover commits whose run was skipped or replaced in the queue.
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+GUARD="${REPO_DIR}/scripts/deploy-sha-guard"
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
+unset GITHUB_OUTPUT
+
+repo="${work}/repo"
+git init -q -b main "${repo}"
+commit() {
+  git -C "${repo}" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m "$1"
+  git -C "${repo}" rev-parse HEAD
+}
+a="$(commit a)"
+b="$(commit b)"
+c="$(commit c)"
+git -C "${repo}" checkout -q -b canary "${b}"
+d="$(commit canary)"
+git -C "${repo}" checkout -q main
+marker="${work}/host/.deployed-sha"
+
+expect() {
+  local name="$1" want_deploy="$2" want_base="$3" sha="$4" before="$5" out
+  out="$("${GUARD}" check --repo "${repo}" --marker "${marker}" --sha "${sha}" --before "${before}")"
+  if ! grep -qx "deploy=${want_deploy}" <<<"${out}" || ! grep -qx "base=${want_base}" <<<"${out}"; then
+    echo "FAIL ${name}: want deploy=${want_deploy} base=${want_base}, got:" >&2
+    echo "${out}" >&2
+    exit 1
+  fi
+  echo "ok ${name}"
+}
+
+# First deploy on a host: no marker yet, use the push's before SHA.
+expect "no marker deploys" true "${a}" "${b}" "${a}"
+
+"${GUARD}" record --marker "${marker}" --sha "${b}"
+[[ "$(head -n 1 "${marker}")" == "${b}" ]] || { echo "FAIL record did not write ${b}" >&2; exit 1; }
+[[ -z "$(find "${work}/host" -name '.deployed-sha.*')" ]] || { echo "FAIL record left a temp file" >&2; exit 1; }
+
+# The race in eng-gates#6: the run for A starts after B is deployed.
+expect "older run skips" false "" "${a}" "0000000000000000000000000000000000000000"
+skip_log="$("${GUARD}" check --repo "${repo}" --marker "${marker}" --sha "${a}" --before "")"
+grep -q "SKIP: ${a:0:12} is older than the deployed ${b:0:12}" <<<"${skip_log}" \
+  || { echo "FAIL skip log: ${skip_log}" >&2; exit 1; }
+
+# Same commit again (workflow_dispatch redeploy, force_recreate) still runs.
+expect "same commit redeploys" true "${a}" "${b}" "${a}"
+
+# Newer run: diff from what the host has, not the push's before SHA, so a
+# queued run that was replaced (B..C changes) is not lost.
+expect "newer run diffs from deployed" true "${b}" "${c}" "${c}"
+
+# Canary branch diverged from the deployed commit: deploy, fall back to before.
+expect "diverged canary deploys" true "${b}" "${d}" "${b}"
+
+# A marker the checkout cannot resolve never blocks a deploy.
+echo "ffffffffffffffffffffffffffffffffffffffff" > "${marker}"
+expect "unknown marker deploys" true "${a}" "${c}" "${a}"
+echo "garbage" > "${marker}"
+expect "malformed marker deploys" true "${a}" "${c}" "${a}"
+
+# GITHUB_OUTPUT receives the same keys the workflow reads.
+"${GUARD}" record --marker "${marker}" --sha "${c}"
+GITHUB_OUTPUT="${work}/out" "${GUARD}" check --repo "${repo}" --marker "${marker}" --sha "${b}" --before "" >/dev/null
+grep -qx "deploy=false" "${work}/out" || { echo "FAIL GITHUB_OUTPUT" >&2; cat "${work}/out" >&2; exit 1; }
+
+if "${GUARD}" check --marker "${marker}" --sha "not-a-sha" >/dev/null 2>&1; then
+  echo "FAIL a short or invalid --sha must be rejected" >&2
+  exit 1
+fi
+
+# The workflow must wire the guard into both host jobs: per-host concurrency
+# that never cancels a running deploy, the check before any host step, every
+# later step gated on it, the guard's base for --changed, and the record last.
+python3 - "${REPO_DIR}/.github/workflows/deploy.yml" <<'PY'
+import sys
+import yaml
+
+workflow = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+gate = "steps.guard.outputs.deploy == 'true'"
+markers = {
+    "deploy-nasfeo": ("nasfeo", "/volume1/docker/homelab-config/.deployed-sha"),
+    "deploy-macmini": ("macmini", "${HOME}/homelab-config-runtime/.deployed-sha"),
+}
+errors = []
+for name, (host, marker) in markers.items():
+    job = workflow["jobs"][name]
+    concurrency = job.get("concurrency") or {}
+    if concurrency.get("group") != f"homelab-deploy-{host}":
+        errors.append(f"{name}: concurrency group must be homelab-deploy-{host}")
+    if concurrency.get("cancel-in-progress") is not False:
+        errors.append(f"{name}: cancel-in-progress must be false (never cancel a running deploy)")
+    steps = job["steps"]
+    if not steps[0].get("uses", "").startswith("actions/checkout@"):
+        errors.append(f"{name}: first step must be the checkout")
+    guard = steps[1]
+    if guard.get("id") != "guard" or "deploy-sha-guard check" not in guard.get("run", "") or marker not in guard["run"]:
+        errors.append(f"{name}: second step must run deploy-sha-guard check on {marker}")
+    for step in steps[2:]:
+        if not str(step.get("if", "")).count(gate):
+            errors.append(f"{name}: step {step.get('name')!r} is not gated on the guard")
+        if "BEFORE_SHA" in (step.get("env") or {}) and step["env"]["BEFORE_SHA"] != "${{ steps.guard.outputs.base }}":
+            errors.append(f"{name}: step {step.get('name')!r} must take BEFORE_SHA from the guard")
+    last = steps[-1]
+    if "deploy-sha-guard record" not in last.get("run", "") or marker not in last["run"]:
+        errors.append(f"{name}: last step must record the deployed commit in {marker}")
+if errors:
+    print("\n".join(errors), file=sys.stderr)
+    sys.exit(1)
+print("ok deploy.yml wiring")
+PY

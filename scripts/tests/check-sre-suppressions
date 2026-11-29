@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Fails when an SRE suppression has no expiry, no reason, an expiry more than
+90 days out, an expiry in the past, a bad regex, or an unknown service."""
+
+from __future__ import annotations
+
+import re
+import sys
+from datetime import date
+from pathlib import Path
+
+import yaml
+
+REPO_DIR = Path(__file__).resolve().parents[2]
+CONFIG_DIR = REPO_DIR / "services" / "homelab-sre-agent" / "config"
+REQUIRED = ("id", "service", "match", "reason", "expires", "owner")
+MAX_DAYS = 90
+
+
+def problems(data: object, services: set[str], today: date) -> list[str]:
+    if not isinstance(data, dict) or not isinstance(data.get("suppressions"), list):
+        return ["suppressions.yaml must have a top-level `suppressions:` list"]
+    found: list[str] = []
+    seen: set[str] = set()
+    for index, entry in enumerate(data["suppressions"]):
+        label = f"suppressions[{index}]"
+        if not isinstance(entry, dict):
+            found.append(f"{label}: must be a mapping")
+            continue
+        label = str(entry.get("id") or label)
+        missing = [key for key in REQUIRED if not entry.get(key)]
+        if missing:
+            found.append(f"{label}: missing {', '.join(missing)}")
+            continue
+        if label in seen:
+            found.append(f"{label}: duplicate id")
+        seen.add(label)
+        if entry["service"] not in services:
+            found.append(f"{label}: unknown service {entry['service']!r}")
+        expires = entry["expires"]
+        if isinstance(expires, str):
+            try:
+                expires = date.fromisoformat(expires)
+            except ValueError:
+                expires = None
+        if not isinstance(expires, date):
+            found.append(f"{label}: expires must be an ISO date")
+        elif expires < today:
+            found.append(f"{label}: expired on {expires.isoformat()}; renew it with a reason or remove it")
+        elif (expires - today).days > MAX_DAYS:
+            found.append(f"{label}: expires more than {MAX_DAYS} days out")
+        try:
+            re.compile(str(entry["match"]))
+        except re.error as exc:
+            found.append(f"{label}: match is not a valid regular expression ({exc})")
+    return found
+
+
+def self_test() -> None:
+    today = date(2026, 5, 9)
+    good = {"id": "a", "service": "caddy", "match": "EOF", "reason": "scanner", "expires": "2026-06-01", "owner": "x"}
+    assert problems({"suppressions": [good]}, {"caddy"}, today) == []
+    assert "missing expires" in problems({"suppressions": [{**good, "expires": None}]}, {"caddy"}, today)[0]
+    assert "missing reason" in problems({"suppressions": [{**good, "reason": ""}]}, {"caddy"}, today)[0]
+    assert "expired" in problems({"suppressions": [{**good, "expires": "2026-05-01"}]}, {"caddy"}, today)[0]
+    assert "90 days" in problems({"suppressions": [{**good, "expires": "2027-01-01"}]}, {"caddy"}, today)[0]
+    assert "unknown service" in problems({"suppressions": [good]}, {"bedtime"}, today)[0]
+    assert "regular expression" in problems({"suppressions": [{**good, "match": "("}]}, {"caddy"}, today)[0]
+
+
+def main() -> int:
+    self_test()
+    catalog = yaml.safe_load((CONFIG_DIR / "services.yaml").read_text(encoding="utf-8")) or {}
+    services = set((catalog.get("services") or {}).keys())
+    data = yaml.safe_load((CONFIG_DIR / "suppressions.yaml").read_text(encoding="utf-8"))
+    found = problems(data, services, date.today())
+    for problem in found:
+        print(f"FAIL {problem}", file=sys.stderr)
+    if found:
+        return 1
+    print(f"SRE suppressions passed ({len(data['suppressions'])} active)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

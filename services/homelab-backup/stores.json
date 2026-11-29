@@ -45,6 +45,13 @@
       "source": "data/pebble-events.sqlite3"
     },
     {
+      "service": "homelab-functions",
+      "name": "pebble-audio",
+      "kind": "files",
+      "path": "/stores/homelab-functions/data/pebble-audio",
+      "source": "data/pebble-audio"
+    },
+    {
       "service": "homelab-sre-agent",
       "name": "sre-agent",
       "kind": "sqlite",
