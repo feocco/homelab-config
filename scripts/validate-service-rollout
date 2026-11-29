@@ -18,8 +18,12 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, time, timedelta
-from zoneinfo import ZoneInfo
+from datetime import datetime, time, timedelta, tzinfo
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # Python < 3.9; NAS runner image is Python 3.8
+    ZoneInfo = None  # type: ignore[misc, assignment]
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR / "lib"))
@@ -60,7 +64,7 @@ def parse_env(path: pathlib.Path) -> dict[str, str]:
             continue
         key, value = line.split("=", 1)
         if key.startswith("export "):
-            key = key.removeprefix("export ")
+            key = key[len("export "):]
         values[key] = value
     return values
 
@@ -409,7 +413,38 @@ def tcp_unreachable_reason(url: str, timeout: float = 3) -> str | None:
 
 
 
-HOMELAB_TZ = ZoneInfo("America/New_York")
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> datetime:
+    """Return the n-th weekday (Mon=0 .. Sun=6) of month as a naive midnight datetime."""
+    first = datetime(year, month, 1)
+    day = 1 + (weekday - first.weekday()) % 7 + (n - 1) * 7
+    return datetime(year, month, day)
+
+
+class _AmericaNewYork(tzinfo):
+    """US Eastern Time with post-2006 DST rules, used when zoneinfo is unavailable."""
+
+    def tzname(self, dt: datetime | None) -> str:
+        return "EDT" if self.dst(dt) else "EST"
+
+    def utcoffset(self, dt: datetime | None) -> timedelta:
+        return timedelta(hours=-5) + self.dst(dt)
+
+    def dst(self, dt: datetime | None) -> timedelta:
+        if dt is None:
+            return timedelta(0)
+        naive = dt.replace(tzinfo=None)
+        start = _nth_weekday(naive.year, 3, 6, 2).replace(hour=2)
+        # 02:00 EDT on the first Sunday in November is 01:00 EST.
+        end = _nth_weekday(naive.year, 11, 6, 1).replace(hour=1)
+        if start <= naive < end:
+            return timedelta(hours=1)
+        return timedelta(0)
+
+
+if ZoneInfo is not None:
+    HOMELAB_TZ = ZoneInfo("America/New_York")
+else:
+    HOMELAB_TZ = _AmericaNewYork()
 VALID_ROLLOUT_STATES = {"pending"}
 
 
