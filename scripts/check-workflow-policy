@@ -315,12 +315,34 @@ def has_repository_guard(job: dict[str, Any], repository: str) -> bool:
     return depth == 0 and not quote
 
 
+def checkout_persists_credentials(step: dict[str, Any]) -> bool:
+    """True unless an actions/checkout step sets persist-credentials: false."""
+    uses = step.get("uses")
+    if not isinstance(uses, str) or not uses.split("@", 1)[0] == "actions/checkout":
+        return False
+    with_block = step.get("with")
+    value = with_block.get("persist-credentials") if isinstance(with_block, dict) else None
+    return not (value is False or (isinstance(value, str) and value.strip().lower() == "false"))
+
+
 def validate(
-    workflows_dir: Path, repository: str, deploy_workflows: set[str]
+    workflows_dir: Path,
+    repository: str,
+    deploy_workflows: set[str],
+    no_persisted_credentials: set[str] | None = None,
 ) -> list[Finding]:
+    no_persisted_credentials = no_persisted_credentials or set()
     workflows, findings = load_workflows(workflows_dir)
     roots = reachable_events(workflows)
     workflow_paths = {workflow.relative_path for workflow in workflows}
+    for strict_path in sorted(no_persisted_credentials - workflow_paths):
+        findings.append(
+            Finding(
+                strict_path,
+                "persist-credentials",
+                "configured no-persisted-credentials workflow does not exist",
+            )
+        )
     for deploy_path in sorted(deploy_workflows - workflow_paths):
         findings.append(
             Finding(
@@ -402,6 +424,24 @@ def validate(
             protected_labels, unresolved_runner = runner_selection(job)
             sensitive_runner = bool(protected_labels) or unresolved_runner
 
+            # Listed workflows (credential jobs on self-hosted runners) must not
+            # leave the job's GitHub token in the runner's git config.
+            if (
+                sensitive_runner
+                and workflow.relative_path in no_persisted_credentials
+                and isinstance(steps, list)
+            ):
+                for step_number, step in enumerate(steps, start=1):
+                    if isinstance(step, dict) and checkout_persists_credentials(step):
+                        findings.append(
+                            Finding(
+                                workflow.relative_path,
+                                "persist-credentials",
+                                f"job {job_id!r} step {step_number} checks out on a "
+                                "self-hosted runner without persist-credentials: false",
+                            )
+                        )
+
             if sensitive_runner and untrusted_roots:
                 runner_reason = (
                     f"protected runner label(s) {', '.join(sorted(protected_labels))}"
@@ -460,6 +500,15 @@ def parse_args() -> argparse.Namespace:
         default=[],
         help="repo-relative deploy workflow path; repeat for multiple workflows",
     )
+    parser.add_argument(
+        "--no-persisted-credentials",
+        action="append",
+        default=[],
+        help=(
+            "repo-relative workflow whose self-hosted jobs must check out with "
+            "persist-credentials: false; repeat for multiple workflows"
+        ),
+    )
     return parser.parse_args()
 
 
@@ -469,8 +518,9 @@ def main() -> int:
         print(f"workflow directory not found: {args.workflows_dir}", file=sys.stderr)
         return 2
     deploy_workflows = {path.removeprefix("./") for path in args.deploy_workflow}
+    strict = {path.removeprefix("./") for path in args.no_persisted_credentials}
     findings = validate(
-        args.workflows_dir.resolve(), args.repository, deploy_workflows
+        args.workflows_dir.resolve(), args.repository, deploy_workflows, strict
     )
     for finding in findings:
         print(f"{finding.path}: [{finding.rule}] {finding.message}", file=sys.stderr)

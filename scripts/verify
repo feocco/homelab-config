@@ -199,7 +199,8 @@ job_workflow_policy() {
       scripts/check-workflow-policy \
         --repository feocco/homelab-config \
         --deploy-workflow .github/workflows/deploy.yml \
-        --deploy-workflow .github/workflows/authentik-service-accounts.yml &&
+        --deploy-workflow .github/workflows/authentik-service-accounts.yml \
+        --no-persisted-credentials .github/workflows/authentik-service-accounts.yml &&
       scripts/tests/check-workflow-policy &&
       scripts/tests/check-route-auth &&
       scripts/tests/check-idp-isolation
