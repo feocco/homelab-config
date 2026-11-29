@@ -130,6 +130,7 @@ There is one account per consumer, named `sa-<consumer>`.
   (it would admit every user), and on a hand-written blueprint that puts a
   service account in a group. On the host, `list` exits non-zero when any
   service account is in a group other than its own or in a superuser group,
+  or when it or its group holds any RBAC role,
   so a membership added by hand in the UI is caught.
 - Blueprint 50 also adds a deny stage to `default-authentication-flow` that
   runs only for service accounts, so they cannot get an interactive session
@@ -137,9 +138,13 @@ There is one account per consumer, named `sa-<consumer>`.
 - Credentials are app passwords: expiring, 90 days, rotated at day 60, with a
   short grace window for the previous one. `rotate` first applies blueprint 50
   (a deploy does not restart Authentik, so a new blueprint would otherwise wait
-  for the hourly discovery) and prunes the account's expired app passwords. No Authentik admin API token
-  exists; writes happen only through `ak shell` in the
-  `authentik-service-accounts` workflow on the macmini runner.
+  for the hourly discovery) and prunes the account's expired app passwords.
+  Applying blueprint 50 also re-applies blueprint 40 (its required
+  `metaapplyblueprint` entry), and 40's outpost entry replaces the embedded
+  outpost's provider list, so a forward-auth provider added by hand in the UI
+  is undone by a rotation. No Authentik admin API token exists; writes happen
+  only through `ak shell` in the `authentik-service-accounts` workflow on the
+  macmini runner.
 
 Lifecycle, from the bot box:
 

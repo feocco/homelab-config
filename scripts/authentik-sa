@@ -376,6 +376,19 @@ def sa_user():
         raise SystemExit(f"{name} is not a service account; refusing")
     return user
 
+def roles_of(obj):
+    names = []
+    rel = getattr(obj, "roles", None)
+    if rel is not None and hasattr(rel, "all"):
+        names += [r.name for r in rel.all()]
+    try:
+        legacy = getattr(obj, "role", None)  # older one-to-one group role
+    except Exception:
+        legacy = None
+    if legacy is not None and hasattr(legacy, "name"):
+        names.append(legacy.name)
+    return names
+
 if action == "list":
     violations = []
     for user in User.objects.filter(type="service_account"):
@@ -385,14 +398,18 @@ if action == "list":
             for t in Token.objects.filter(user=user)
         ]
         groups = list(user.groups.all())
-        # A service account may only be in its own group, and never a superuser group.
+        # A service account may only be in its own group, never a superuser group,
+        # and neither it nor its group may hold an RBAC role (a role can grant
+        # admin permissions without is_superuser).
         bad = sorted(g.name for g in groups if g.name != user.username or getattr(g, "is_superuser", False))
+        bad += sorted(f"role {r} on {where}" for where, obj in [("user", user)] + [(f"group {g.name}", g) for g in groups]
+                      for r in roles_of(obj))
         if bad:
             violations.append(f"{user.username}: in {', '.join(bad)}")
         emit(user=user.username, active=user.is_active, groups=sorted(g.name for g in groups), tokens=tokens,
              violations=bad)
     if violations:
-        raise SystemExit("service accounts with extra or privileged groups: " + "; ".join(violations))
+        raise SystemExit("service accounts with extra groups, privileged groups or roles: " + "; ".join(violations))
 elif action == "rotate":
     user = sa_user()
     key = os.environ.get("SA_KEY", "")
@@ -461,6 +478,9 @@ def cmd_host_apply(args) -> int:
     if args.action == "rotate":
         # A deploy does not restart Authentik, so a changed blueprint 50 would
         # otherwise wait for the hourly discovery. Apply it (idempotent) first.
+        # Known side effect: blueprint 50's required metaapplyblueprint entry
+        # also re-applies blueprint 40, whose outpost entry replaces the embedded
+        # outpost's provider list, so a provider added by hand in the UI is undone.
         applied = subprocess.run(["docker", "exec", WORKER, "ak", "apply_blueprint", BLUEPRINT_IN_CONTAINER])
         if applied.returncode != 0:
             raise Fail("applying blueprint 50 failed; not issuing a credential")
