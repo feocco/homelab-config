@@ -23,6 +23,14 @@ Set them from a gitignored `services/fleet-catchup/.env` with
 Do not pass `--dispatch`. A missing or empty value skips this service's
 `.env` and the deploy refuses to start it.
 
+Caddy reaches the app at `host.docker.internal:8787` through the published
+loopback port, not through a shared Compose network. There is no shared
+external network convention on the Mac mini. Forward-auth services also must
+not use `network_mode` (ADR 0002). This service therefore keeps its own
+project-default network, but pins the subnet to `10.87.1.0/24` so Docker does
+not auto-allocate from the exhausted default address pools. New services that
+hit the same pool limit should take the next free `/24` in `10.87.0.0/16`.
+
 Deploy checks:
 
 ```bash
