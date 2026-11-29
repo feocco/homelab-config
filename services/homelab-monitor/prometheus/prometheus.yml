@@ -134,6 +134,16 @@ scrape_configs:
           service: pirate-radio
           host: macmini
       - targets:
+          - http://host.docker.internal:8110/health
+        labels:
+          service: streaming-sessions
+          host: macmini
+      - targets:
+          - http://host.docker.internal:8107/health
+        labels:
+          service: home-ops
+          host: macmini
+      - targets:
           - http://host.docker.internal:3000/api/health
         labels:
           service: grafana
@@ -152,6 +162,16 @@ scrape_configs:
           - http://192.168.1.191:5000/
         labels:
           service: synology-dsm
+          host: nasfeo
+      - targets:
+          - http://192.168.1.191:8095/health
+        labels:
+          service: homelab-smoke-signal
+          host: nasfeo
+      - targets:
+          - http://192.168.1.191:8093/health
+        labels:
+          service: homelab-log-watcher
           host: nasfeo
       - targets:
           - http://192.168.1.159:8123/
