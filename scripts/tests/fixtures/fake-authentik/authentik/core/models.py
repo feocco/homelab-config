@@ -30,16 +30,18 @@ class TokenIntents:
 
 
 class _Group:
-    def __init__(self, name):
+    def __init__(self, name, is_superuser=False):
         self.name = name
+        self.is_superuser = is_superuser
 
 
 class _Groups:
-    def __init__(self, names):
+    def __init__(self, names, superuser=()):
         self._names = names
+        self._superuser = set(superuser)
 
     def all(self):
-        return [_Group(n) for n in self._names]
+        return [_Group(n, n in self._superuser) for n in self._names]
 
 
 class _Query(list):
@@ -79,7 +81,7 @@ class User:
         self.username = row["username"]
         self.type = row["type"]
         self.is_active = row["is_active"]
-        self.groups = _Groups(row.get("groups", []))
+        self.groups = _Groups(row.get("groups", []), row.get("superuser_groups", []))
 
     class objects:
         @staticmethod
