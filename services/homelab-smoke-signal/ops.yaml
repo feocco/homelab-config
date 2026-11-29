@@ -20,3 +20,5 @@ secrets:
   - HA_URL
   - HA_LONG_LIVED_TOKEN
   - HA_NOTIFY_JOE_SERVICE
+storage:
+  - files:data

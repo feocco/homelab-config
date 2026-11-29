@@ -2,13 +2,18 @@ service: homelab-backup
 kind: app
 host: macmini
 source_repo: feocco/homelab-config
-image: python:3.12-slim
+image: python:3.14-slim
 public_image: true
 container: homelab-backup
+http_port: 8108
+port_env: BACKUP_HTTP_PORT
+health_path: /health
+live_base_url: http://maclabs-mac-mini.taildf3445.ts.net:8108
+tailnet: true
 monitoring: false
 sre: false
-route_exempt_reason: batch job with no HTTP interface
+route_exempt_reason: token-protected pull API for homelab-backup-nas over the tailnet; no browser UI
 dashboard_name: Homelab Backup
 dashboard_group: Infrastructure
-dashboard_description: Nightly database backups to S3 with a monthly restore drill
+dashboard_description: Nightly database and file backups, pulled to the NAS
 dashboard_icon: mdi-database-arrow-up

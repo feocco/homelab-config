@@ -1,0 +1,34 @@
+services:
+  homelab-backup-nas:
+    image: python:3.14-slim
+    platform: ${SERVICE_PLATFORM:-linux/amd64}
+    container_name: homelab-backup-nas
+    restart: unless-stopped
+    env_file:
+      - .env
+    command:
+      - sh
+      - -c
+      - >-
+        pip install --quiet --no-cache-dir --disable-pip-version-check
+        --require-hashes --only-binary=:all: --no-deps --target /opt/pydeps
+        -r /app/requirements-nas.txt
+        && exec env PYTHONPATH=/opt/pydeps python /app/backup.py serve
+    volumes:
+      # Same code as the Mac mini container, run with BACKUP_ROLE=nas.
+      - ../homelab-backup/backup.py:/app/backup.py:ro
+      - ../homelab-backup/stores-nas.json:/app/stores.json:ro
+      - ./requirements-nas.txt:/app/requirements-nas.txt:ro
+      # Primary backup copy: GFS-pruned (BACKUP_GFS daily,weekly,monthly).
+      - ./data:/app/data
+      # Monthly restore drills start a scratch Postgres with no network.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # NAS files: stores (generated list checked by scripts/generate-backup-inventory --check).
+      - ../homelab-smoke-signal/data:/stores/homelab-smoke-signal/data:ro
+      - ../tailnet-client-probe/data:/stores/tailnet-client-probe/data:ro
+    logging:
+      driver: local
+      options:
+        max-size: "5m"
+        max-file: "1"
+        compress: "false"

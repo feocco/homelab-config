@@ -38,3 +38,5 @@ secrets:
 # or postgres:<container>:<database>:<user>. See docs/storage-guide.md.
 storage:
   - postgres:mealie-postgres:mealie:mealie
+  - files:data/app/recipes
+  - files:data/app/users

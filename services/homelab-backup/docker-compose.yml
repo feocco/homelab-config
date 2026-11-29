@@ -1,8 +1,11 @@
 services:
   homelab-backup:
-    image: python:3.12-slim
+    image: python:3.14-slim
     container_name: homelab-backup
     restart: unless-stopped
+    ports:
+      # Pull API for homelab-backup-nas (bearer token); tailnet via tailscale serve.
+      - "${HOST_BIND_ADDR:-127.0.0.1}:${BACKUP_HTTP_PORT:-8108}:${BACKUP_HTTP_PORT:-8108}"
     env_file:
       - .env
     command:
@@ -27,6 +30,12 @@ services:
       - ../mealie-planner/data:/stores/mealie-planner/data
       - ../streaming-sessions/data:/stores/streaming-sessions/data
       - ../waiting/data:/stores/waiting/data
+      # files: stores, archived weekly (BACKUP_FILES_WEEKDAY).
+      - ../authentik/data/media:/stores/authentik/data/media:ro
+      - ../mealie/data/app/recipes:/stores/mealie/data/app/recipes:ro
+      - ../mealie/data/app/users:/stores/mealie/data/app/users:ro
+      - ../pirate-radio/data/library:/stores/pirate-radio/data/library:ro
+      - ../pirate-radio/data/state.json:/stores/pirate-radio/data/state.json:ro
     logging:
       driver: local
       options:

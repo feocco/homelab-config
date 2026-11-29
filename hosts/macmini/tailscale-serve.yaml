@@ -51,6 +51,10 @@ services:
     enabled: true
     http_port: 8102
     target: http://127.0.0.1:8102
+  homelab-backup:
+    enabled: true
+    http_port: 8108
+    target: http://127.0.0.1:8108
 
   honeymoon-planner:
     enabled: true

@@ -53,3 +53,7 @@ services:
   bedtime:
     path: services/bedtime
     enabled: false
+
+  homelab-backup-nas:
+    path: services/homelab-backup-nas
+    enabled: true

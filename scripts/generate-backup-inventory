@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""Generate services/homelab-backup/stores.json from `storage:` in ops.yaml.
+"""Generate the backup inventories from `storage:` in ops.yaml.
+
+services/homelab-backup/stores.json      Mac mini stores (homelab-backup)
+services/homelab-backup/stores-nas.json  NAS stores (homelab-backup-nas)
 
 Entry format (flat, like every ops.yaml field):
   sqlite:<path relative to the service dir>      e.g. sqlite:data/notifications.sqlite3
   postgres:<container>:<database>:<user>         e.g. postgres:mealie-postgres:mealie:mealie
+  files:<path relative to the service dir>[:nas-only]
+                                                 e.g. files:data/app/recipes
+      A file or directory archived weekly (Mac mini) or nightly (NAS).
+      `nas-only` keeps it out of the S3 archive (large, regenerable data).
 
---check fails when stores.json is stale, an entry is malformed, two stores
-share a name, or a SQLite store's directory is not mounted into the
-homelab-backup container at /stores/<service>/<dir>.
+--check fails when an inventory is stale, an entry is malformed, two stores
+share a name, a service on another host declares storage, or a store's path
+is not mounted into its backup container at /stores/<service>/<path>.
 """
 from __future__ import annotations
 
@@ -21,11 +28,25 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "lib"))
 from homelab_catalog import service_manifests  # noqa: E402
 
 BACKUP_DIR = pathlib.Path("services/homelab-backup")
+NAS_DIR = pathlib.Path("services/homelab-backup-nas")
+TARGETS = {"macmini": ("stores.json", BACKUP_DIR), "nasfeo": ("stores-nas.json", NAS_DIR)}
 NAME_RE = re.compile(r"[^a-z0-9]+")
+
+
+def safe_relative(path: str) -> bool:
+    return bool(path) and not path.startswith("/") and ".." not in path.split("/")
 
 
 def parse_entry(service: str, entry: str) -> dict:
     kind, _, rest = str(entry).partition(":")
+    if kind == "files":
+        path, _, flag = rest.partition(":")
+        if safe_relative(path) and flag in ("", "nas-only"):
+            stem = pathlib.PurePosixPath(path).name.split(".")[0]
+            store = {"service": service, "name": NAME_RE.sub("-", stem.lower()).strip("-"), "kind": "files", "path": f"/stores/{service}/{path}", "source": path}
+            if flag:
+                store["offsite"] = False
+            return store
     if kind == "sqlite" and rest and not rest.startswith(("/", "..")) and ".." not in rest.split("/"):
         stem = pathlib.PurePosixPath(rest).name.split(".")[0]
         return {"service": service, "name": NAME_RE.sub("-", stem.lower()).strip("-"), "kind": "sqlite", "path": f"/stores/{service}/{rest}", "source": rest}
@@ -36,18 +57,30 @@ def parse_entry(service: str, entry: str) -> dict:
     raise ValueError(f"{service}: bad storage entry {entry!r}")
 
 
-def build(base: pathlib.Path) -> dict:
-    stores = []
+def build(base: pathlib.Path) -> dict[str, dict]:
+    by_host: dict[str, list[dict]] = {host: [] for host in TARGETS}
     for service, manifest in sorted(service_manifests(base).items()):
-        for entry in manifest.get("storage", []) or []:
-            stores.append(parse_entry(service, entry))
-    seen = set()
-    for store in stores:
-        key = (store["service"], store["name"])
-        if key in seen:
-            raise ValueError(f"duplicate store name {key}")
-        seen.add(key)
-    return {"_generated_by": "scripts/generate-backup-inventory; do not edit", "stores": stores}
+        entries = manifest.get("storage", []) or []
+        if not entries:
+            continue
+        host = manifest.get("host")
+        if host not in TARGETS:
+            raise ValueError(f"{service}: storage is only backed up on {', '.join(TARGETS)} (host is {host!r})")
+        for entry in entries:
+            store = parse_entry(service, entry)
+            if host == "nasfeo" and store["kind"] != "files":
+                raise ValueError(f"{service}: NAS stores support files: entries only")
+            by_host[host].append(store)
+    inventories = {}
+    for host, stores in by_host.items():
+        seen = set()
+        for store in stores:
+            key = (store["service"], store["name"])
+            if key in seen:
+                raise ValueError(f"duplicate store name {key}")
+            seen.add(key)
+        inventories[host] = {"_generated_by": "scripts/generate-backup-inventory; do not edit", "stores": stores}
+    return inventories
 
 
 def required_mounts(inventory: dict) -> set[str]:
@@ -56,7 +89,21 @@ def required_mounts(inventory: dict) -> set[str]:
         if store["kind"] == "sqlite":
             directory = str(pathlib.PurePosixPath(store["source"]).parent)
             mounts.add(f"../{store['service']}/{directory}:/stores/{store['service']}/{directory}")
+        elif store["kind"] == "files":
+            mounts.add(f"../{store['service']}/{store['source']}:/stores/{store['service']}/{store['source']}")
     return mounts
+
+
+def mounted(mount: str, compose: str) -> bool:
+    """A mount is satisfied by itself or by a mount of a parent directory."""
+    host, container = mount.split(":", 1)
+    for line in compose.splitlines():
+        line = line.strip().removeprefix("- ").strip()
+        parts = line.split(":")
+        if len(parts) >= 2 and parts[0].startswith("../"):
+            if (host == parts[0] or host.startswith(parts[0] + "/")) and container == parts[1] + host[len(parts[0]):]:
+                return True
+    return False
 
 
 def render(inventory: dict) -> str:
@@ -70,26 +117,30 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     base = pathlib.Path(args.base_dir)
     try:
-        inventory = build(base)
+        inventories = build(base)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    target = base / BACKUP_DIR / "stores.json"
-    if not args.check:
-        target.write_text(render(inventory))
-        print(f"Wrote {target} ({len(inventory['stores'])} stores)")
-        return 0
     errors = []
-    if not target.exists() or target.read_text() != render(inventory):
-        errors.append(f"{target} is stale; run scripts/generate-backup-inventory")
-    compose = (base / BACKUP_DIR / "docker-compose.yml").read_text()
-    for mount in sorted(required_mounts(inventory)):
-        if mount not in compose:
-            errors.append(f"homelab-backup compose is missing the volume `{mount}`")
+    for host, (filename, directory) in TARGETS.items():
+        inventory = inventories[host]
+        target = base / BACKUP_DIR / filename
+        if not args.check:
+            target.write_text(render(inventory))
+            print(f"Wrote {target} ({len(inventory['stores'])} stores)")
+            continue
+        if not target.exists() or target.read_text() != render(inventory):
+            errors.append(f"{target} is stale; run scripts/generate-backup-inventory")
+        compose = (base / directory / "docker-compose.yml").read_text()
+        for mount in sorted(required_mounts(inventory)):
+            if not mounted(mount, compose):
+                errors.append(f"{directory.name} compose is missing the volume `{mount}`")
+    if not args.check:
+        return 0
     for error in errors:
         print(f"ERROR: {error}", file=sys.stderr)
     if not errors:
-        print(f"Backup inventory OK ({len(inventory['stores'])} stores)")
+        print("Backup inventory OK (" + ", ".join(f"{h}: {len(i['stores'])} stores" for h, i in inventories.items()) + ")")
     return 1 if errors else 0
 
 
