@@ -102,13 +102,18 @@ them with `--from-file` (the template's `[<host>/shared]` section).
 To rotate a shared key such as `HOMELAB_FUNCTIONS_PROXY_SECRET`, generate the
 new value on the bot box into its secrets file (mode 600), deliver a
 `[<host>/shared]` template over ssh stdin into a `mktemp -d` directory under
-`umask 077`, and run `scripts/install-private-config --from-file <file> --force`.
-Check without printing the value: the overlay is mode 600, has exactly one line
-for the key, and the sha256 of the value matches the box copy. Then dispatch
-deploys for every consumer (for the proxy secret, `caddy` and
+`umask 077` with `trap 'rm -rf "$d"' EXIT` set first, and run
+`scripts/install-private-config --from-file <file> --force`. Check without
+printing the value: the overlay is mode 600, has exactly one line for the key,
+and the sha256 of the value alone (not the whole file) matches the box copy.
+Then dispatch deploys for every consumer (for the proxy secret, `caddy` and
 `homelab-functions`) and confirm both rendered `.env` files are mode 600 and
-hash the same. Until both have redeployed the values differ and `/listen`
-answers 401; bearer `/v1` calls are unaffected.
+that the sha256 of the key's value in each matches the box copy. Until both
+have redeployed the values differ and `/listen` answers 401; bearer `/v1` calls
+are unaffected. Post-rotate proof, recorded in the audit entry: signed-in
+`/listen` returns 200, a forged identity sent straight to the app port returns
+401, and `grep -cFf` of the secret file over the caddy and homelab-functions
+logs returns 0.
 
 Seed the overlays once (harvests real values from the live `.env` files, no
 typing):
