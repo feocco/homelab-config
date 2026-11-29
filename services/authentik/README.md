@@ -114,6 +114,55 @@ application session solely to satisfy redirect validation.
 Do not add a proxy outpost or forward-auth path for an application that can use
 native OIDC.
 
+## Service accounts
+
+Bots and services that call a forward-auth app use their own Authentik
+service account, never a person's login and never an unauthenticated URL.
+There is one account per consumer, named `sa-<consumer>`.
+
+- `service-accounts.yaml` lists each account, the apps it may call, and where
+  its app password is stored. It holds no values.
+- `scripts/authentik-sa render` generates `blueprints/50-service-accounts.yaml`
+  (users of type `service_account`, one group per account, one policy binding
+  per app) and the account choices in
+  `.github/workflows/authentik-service-accounts.yml`. `scripts/authentik-sa
+  check` fails CI on drift, on an application with a provider but no binding
+  (it would admit every user), and on a service account in any other group.
+- Blueprint 50 also adds a deny stage to `default-authentication-flow` that
+  runs only for service accounts, so they cannot get an interactive session
+  at `auth.home.feocco.com`, with or without their app password.
+- Credentials are app passwords: expiring, 90 days, rotated at day 60, with a
+  short grace window for the previous one. No Authentik admin API token
+  exists; writes happen only through `ak shell` in the
+  `authentik-service-accounts` workflow on the macmini runner.
+
+Lifecycle, from the bot box:
+
+```bash
+scripts/authentik-sa rotate sa-grok-bot   # issue or rotate, write the box secret, smoke test
+scripts/authentik-sa smoke sa-grok-bot    # HTTPS only; refuses http://
+scripts/authentik-sa list                 # accounts, groups, token ids and expiry (no values)
+scripts/authentik-sa revoke sa-grok-bot   # delete every app password and session
+scripts/authentik-sa prune                # delete expired managed app passwords
+```
+
+`rotate` generates the value in-process, writes it to the
+`authentik-service-accounts` environment (main only) from stdin, and
+dispatches the workflow, which passes it to `docker exec -e SA_KEY` by name.
+Box consumers then read `/home/box/agent-data/secrets/authentik-sa/<name>.env`
+(600 inside a 700 root). For a box-only account the environment copy is
+deleted after the host applies it. Each action appends a line without
+values to the box audit log; Authentik Events record token changes and
+every login.
+
+Callers send HTTP Basic (`<name>:<app password>`) on every request and do not
+keep the outpost cookie, so a revoked password stops working within about 60
+seconds (the outpost's header cache). Caddy drops the `Authorization` header
+before the app sees it.
+
+Retire an account by setting `retired: true` and rendering: the account is
+deactivated and its bindings are removed. Revoke first.
+
 ## Backup, recovery, and upgrades
 
 Authentik's Postgres database is the durable source for accounts, credentials,

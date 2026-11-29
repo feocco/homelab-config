@@ -28,7 +28,8 @@ jobs:
         run: |
           scripts/check-workflow-policy \
             --repository feocco/homelab-config \
-            --deploy-workflow .github/workflows/deploy.yml
+            --deploy-workflow .github/workflows/deploy.yml \
+            --deploy-workflow .github/workflows/authentik-service-accounts.yml
           scripts/tests/check-workflow-policy
 
       - name: Enforce route auth policy (every web UI reuses the homelab IdP)
