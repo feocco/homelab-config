@@ -24,7 +24,6 @@ on:
           - authentik
           - bedtime
           - caddy
-          - dog-bowl-monitor
           - fleet-catchup
           - hass-janitor
           - hello-nas
