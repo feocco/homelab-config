@@ -49,6 +49,8 @@ Forward-auth rules:
   `tailscale-serve` port, or other containers via `host.docker.internal`),
   set `route_proxy_secret_env` in its `ops.yaml`. Caddy then adds
   `X-Homelab-Proxy-Auth` from its environment in the authenticated handle,
+  where the value comes from the host-shared private overlay
+  (`<host>/shared.env`, one copy that both Caddy and the app render),
   after `forward_auth`, and strips client copies at site level. The app
   compares it in constant time before trusting any `X-Authentik-*` header,
   and answers 401 when the secret is unset or wrong (HL-SEC-011).

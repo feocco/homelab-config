@@ -41,6 +41,9 @@ PRIVATE_KEYS=(
   "macmini|homelab-sre-agent|SRE_DIAGNOSTIC_S3_BUCKET|S3 bucket for SRE diagnostics (contains AWS account id)"
   "macmini|homelab-sre-agent|GITHUB_APP_ID|GitHub App id for the SRE agent"
   "macmini|homelab-sre-agent|GITHUB_APP_INSTALLATION_ID|GitHub App installation id for the SRE agent"
+  # Service "shared" writes <host>/shared.env: one value that render-service-env
+  # gives every service whose tracked config declares the key.
+  "macmini|shared|HOMELAB_FUNCTIONS_PROXY_SECRET|Caddy-to-homelab-functions proxy secret (HL-SEC-011), read by caddy and homelab-functions"
 )
 
 # Values that mean "not filled in" and must not be written as if real.
@@ -157,6 +160,12 @@ write_overlays() {
   for entry in "${PRIVATE_KEYS[@]}"; do
     IFS='|' read -r host service key desc <<< "${entry}"
     [[ "${host}" == "${HOST}" ]] || continue
+
+    if [[ "${MODE}" == "from-live" && "${service}" == "shared" ]]; then
+      # No single live .env owns a shared value; install it with --from-file.
+      echo "  skip    ${host}/${service} ${key} (shared: use --from-file)"
+      continue
+    fi
 
     if [[ "${MODE}" == "from-live" ]]; then
       local live_env="${deploy_base}/${service}/.env"

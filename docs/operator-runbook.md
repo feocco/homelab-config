@@ -88,9 +88,16 @@ $HOME/homelab-private-config/<host>/<service>.env
 `scripts/render-service-env` merges, first hit wins:
 
 1. private overlay
-2. host `.env.config`
-3. shared `.env.config`
-4. then appends Actions secrets
+2. host-shared private overlay `$HOME/homelab-private-config/<host>/shared.env`.
+   It holds one value for every service whose tracked config declares the key
+   (for example `HOMELAB_FUNCTIONS_PROXY_SECRET`, read by caddy and
+   homelab-functions), and it never adds keys a service doesn't declare.
+3. host `.env.config`
+4. shared `.env.config`
+5. then appends Actions secrets
+
+Shared overlay keys have no single live `.env` to harvest from, so install
+them with `--from-file` (the template's `[<host>/shared]` section).
 
 Seed the overlays once (harvests real values from the live `.env` files, no
 typing):
