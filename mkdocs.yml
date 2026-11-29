@@ -44,6 +44,7 @@ nav:
       - Authentication And Identity: docs/authentication.md
       - Observability: services/homelab-monitor/README.md
       - Gaps And Roadmap: docs/gaps-roadmap.md
+      - Verification Gaps: docs/verification-gaps.md
   - Operations:
       - Owner Runbook: docs/operator-runbook.md
       - Deployment Source Of Truth: docs/deployment-source-of-truth.md
