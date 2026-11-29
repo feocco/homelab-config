@@ -1060,7 +1060,7 @@ class Validator:
                 self.fail("monitoring/SRE", "Monitor-health script does not check manifest containers")
 
         if host_scoped_enabled(manifest, "sre", self.host):
-            if sre_has_service(self.base_dir / "services/homelab-sre-agent/services.yaml", self.service):
+            if sre_has_service(self.base_dir / "services/homelab-sre-agent/config/services.yaml", self.service):
                 self.pass_("monitoring/SRE", "SRE metadata is configured")
             else:
                 self.fail("monitoring/SRE", "SRE metadata is missing")

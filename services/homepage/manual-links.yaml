@@ -81,7 +81,7 @@ links:
     icon: mdi-key-variant
   - name: SRE Metadata
     group: Sources of Truth
-    href: https://github.com/feocco/homelab-config/blob/main/services/homelab-sre-agent/services.yaml
+    href: https://github.com/feocco/homelab-config/blob/main/services/homelab-sre-agent/config/services.yaml
     description: Service runbooks and incident ownership
     icon: grafana.png
   - name: OpenAI Cost / Usage
