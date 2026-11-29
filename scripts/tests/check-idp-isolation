@@ -117,6 +117,50 @@ for name in sorted(listed & declared):
             errors.append(f"{name}: Caddy does not strip client {header} before handlers")
     if "forward_auth" not in body:
         errors.append(f"{name}: Caddy block has no forward_auth")
+    if f"\t{homelab_catalog.HSTS_HEADER}\n" not in body:
+        errors.append(f"{name}: Caddy block does not send HSTS")
+    # The caller's Authorization header (a service account app password) must
+    # be dropped after forward auth and before the app, and only there.
+    authed = re.search(r"^\thandle \{\n(.*?)^\t\}", body, re.M | re.S)
+    authed_body = authed.group(1) if authed else ""
+    fa_end = authed_body.find("\t\t}\n")
+    strip_at = authed_body.find("\t\trequest_header -Authorization\n")
+    proxy_at = authed_body.find("\t\treverse_proxy ")
+    if not (0 <= fa_end < strip_at < proxy_at):
+        errors.append(f"{name}: Caddy must strip Authorization after forward_auth and before reverse_proxy")
+    if body.count("request_header -Authorization") != 1:
+        errors.append(f"{name}: Authorization must be stripped only in the authenticated handle")
+    # Bypass paths keep Authorization: their apps check their own bearer tokens.
+    manifest_text = (REPO / "services" / name / "ops.yaml").read_text()
+    if re.search(r"^route_auth_bypass_paths:", manifest_text, re.M):
+        bypass = re.search(r"^\thandle @idp_bypass \{\n(.*?)^\t\}", body, re.M | re.S)
+        if not bypass:
+            errors.append(f"{name}: declares bypass paths but Caddy has no @idp_bypass handle")
+        elif "Authorization" in bypass.group(1) or "forward_auth" in bypass.group(1):
+            errors.append(f"{name}: bypass handle must pass Authorization through untouched")
+
+# Both halves directly on the generator, with and without bypass paths.
+for bypass_paths in ([], ["/health", "/v1/*"]):
+    block = homelab_catalog.authentik_forward_auth_block(8000, bypass_paths)
+    authed = re.search(r"^\thandle \{\n(.*?)^\t\}", block + "\n", re.M | re.S).group(1)
+    if not re.search(r"forward_auth .*?\n\t\t\}\n\t\trequest_header -Authorization\n\t\treverse_proxy ", authed, re.S):
+        errors.append(f"generator (bypass={bypass_paths}): authenticated handle does not strip Authorization before the app")
+    if block.count("request_header -Authorization") != 1:
+        errors.append(f"generator (bypass={bypass_paths}): Authorization stripped outside the authenticated handle")
+    if bypass_paths:
+        bypass = re.search(r"^\thandle @idp_bypass \{\n(.*?)^\t\}", block + "\n", re.M | re.S)
+        if not bypass or "Authorization" in bypass.group(1):
+            errors.append("generator: bypass handle must keep Authorization")
+
+# The IdP itself must send HSTS too.
+for path in sorted((REPO / "services").glob("*/ops.yaml")):
+    text = path.read_text()
+    if not re.search(r"^route_auth:\s*idp\s*$", text, re.M):
+        continue
+    host = re.search(r"^route_hostname:\s*(\S+)", text, re.M).group(1)
+    block = re.search(rf"^{re.escape(host)} {{\n(.*?)^}}", caddyfile, re.M | re.S)
+    if not block or f"\t{homelab_catalog.HSTS_HEADER}\n" not in block.group(1):
+        errors.append(f"{path.parent.name}: IdP route {host} does not send HSTS")
 
 if errors:
     print("\n".join(errors), file=sys.stderr)

@@ -74,6 +74,14 @@ audited:
       why: Moves runtime state on a host
     - path: "scripts/install-private-config"
       why: Writes host private overlays
+    - path: "scripts/authentik-sa"
+      why: Issues, rotates and revokes Authentik service-account credentials
+    - path: "services/authentik/service-accounts.yaml"
+      why: Which machine identities exist and which apps each may call
+    - path: "services/authentik/blueprints/50-service-accounts.yaml"
+      why: Service-account users, groups, app bindings and the interactive-login deny stage
+    - path: ".github/workflows/authentik-service-accounts.yml"
+      why: Self-hosted credential job reading the authentik-service-accounts environment (also major as a workflow)
   actions:
     - DSM and macOS updates
     - Docker daemon config changes and Docker restarts

@@ -50,9 +50,9 @@ services:
       - "${HOST_BIND_ADDR:-127.0.0.1}:${KAFKA_JMX_EXPORTER_PORT:-19104}:5556"
     command:
       - "5556"
-      - /etc/jmx-exporter/kafka.yml
+      - /etc/jmx-exporter/jmx-exporter.yml
     volumes:
-      - ./jmx-exporter.yml:/etc/jmx-exporter/kafka.yml:ro
+      - ./jmx:/etc/jmx-exporter:ro
     depends_on:
       - streaming-sessions-kafka
     logging:

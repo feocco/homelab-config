@@ -1,0 +1,650 @@
+#!/usr/bin/env python3
+"""Manage Authentik service accounts: one machine identity per bot or service.
+
+Repo side (no credentials):
+  render [--check]        write blueprint 50 and the workflow account choices
+  check                   render --check plus least-privilege invariants
+Bot box side (needs gh; never prints a credential):
+  rotate <name>           new app password -> env secret -> host-apply -> box file
+  revoke <name>           delete every app password, the env secret and box file
+  list | prune            dispatch the host action and show its output
+  smoke <name>            call the account's smoke_url (HTTPS only) with Basic auth
+  fetch <name> <url>      the caller helper: HTTPS-only GET as the account, body to stdout
+Mac mini runner side (called by .github/workflows/authentik-service-accounts.yml):
+  host-apply --action list|rotate|revoke|prune [--account NAME] [--stamp STAMP]
+
+Values only ever travel through stdin, a 600 file in a 700 dir, or an
+environment variable passed to `docker exec -e NAME` by name.
+See services/authentik/README.md ("Service accounts").
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import json
+import os
+import pathlib
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+REPO_DIR = pathlib.Path(__file__).resolve().parent.parent
+MANIFEST = REPO_DIR / "services/authentik/service-accounts.yaml"
+BLUEPRINT_DIR = REPO_DIR / "services/authentik/blueprints"
+BLUEPRINT = BLUEPRINT_DIR / "50-service-accounts.yaml"
+WORKFLOW = REPO_DIR / ".github/workflows/authentik-service-accounts.yml"
+WORKFLOW_FILE = WORKFLOW.name
+GH_REPO = os.environ.get("AUTHENTIK_SA_GH_REPO", "feocco/homelab-config")
+GH_ENV = "authentik-service-accounts"
+SECRETS_ROOT = pathlib.Path(os.environ.get("AUTHENTIK_SA_SECRETS_ROOT", "/home/box/agent-data/secrets"))
+AUDIT_LOG = pathlib.Path(
+    os.environ.get("AUTHENTIK_SA_AUDIT_LOG", "/home/box/agent-data/homelab-research/audit/authentik-sa.jsonl")
+)
+CONTAINER = os.environ.get("AUTHENTIK_SERVER_CONTAINER", "authentik-server")
+NAME_RE = re.compile(r"^sa-[a-z0-9]+(-[a-z0-9]+)*$")
+STAMP_RE = re.compile(r"^\d{8}T\d{6}Z$")
+GRACE_RE = re.compile(r"^(hours|minutes)=(\d+)$")
+MANAGED = "managed by scripts/authentik-sa"
+BEGIN, END = "# BEGIN GENERATED ACCOUNTS", "# END GENERATED ACCOUNTS"
+
+
+class Fail(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- manifest
+
+def _scalar(raw: str):
+    raw = raw.strip()
+    if raw in ("true", "false"):
+        return raw == "true"
+    if re.fullmatch(r"\d+", raw):
+        return int(raw)
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "'\"":
+        return raw[1:-1]
+    return raw
+
+
+def parse_manifest(text: str) -> dict:
+    """Strict parser for the fixed service-accounts.yaml shape (stdlib only)."""
+    data: dict = {"defaults": {}, "accounts": []}
+    section = None
+    account = None
+    list_key = None
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        body = line.strip()
+        if indent == 0:
+            key, _, value = body.partition(":")
+            if key == "version":
+                data["version"] = _scalar(value)
+            elif key in ("defaults", "accounts") and not value.strip():
+                section, account, list_key = key, None, None
+            else:
+                raise Fail(f"manifest line {lineno}: unexpected top-level key {key!r}")
+        elif section == "defaults" and indent == 2:
+            key, _, value = body.partition(":")
+            data["defaults"][key.strip()] = _scalar(value)
+        elif section == "accounts" and indent == 2 and body.startswith("- "):
+            key, _, value = body[2:].partition(":")
+            account = {key.strip(): _scalar(value)}
+            data["accounts"].append(account)
+            list_key = None
+        elif section == "accounts" and indent == 4 and account is not None and not body.startswith("- "):
+            key, _, value = body.partition(":")
+            if value.strip():
+                account[key.strip()] = _scalar(value)
+                list_key = None
+            else:
+                list_key = key.strip()
+                account[list_key] = []
+        elif section == "accounts" and indent == 6 and body.startswith("- ") and list_key:
+            account[list_key].append(_scalar(body[2:]))
+        else:
+            raise Fail(f"manifest line {lineno}: cannot parse {body!r}")
+    if data.get("version") != 1:
+        raise Fail("manifest version must be 1")
+    return data
+
+
+def load_accounts(path: pathlib.Path = MANIFEST) -> list[dict]:
+    data = parse_manifest(path.read_text())
+    defaults = data["defaults"]
+    accounts = []
+    for raw in data["accounts"]:
+        acct = {**defaults, **raw}
+        acct.setdefault("retired", False)
+        acct.setdefault("apps", [])
+        acct.setdefault("stores", [])
+        accounts.append(acct)
+    return accounts
+
+
+def account(name: str, path: pathlib.Path = MANIFEST) -> dict:
+    for acct in load_accounts(path):
+        if acct["name"] == name:
+            return acct
+    raise Fail(f"unknown service account {name!r}; add it to {MANIFEST.relative_to(REPO_DIR)} first")
+
+
+def secret_name(name: str) -> str:
+    return "SA_" + name.removeprefix("sa-").upper().replace("-", "_")
+
+
+def grace_seconds(grace: str) -> int:
+    m = GRACE_RE.match(str(grace))
+    if not m:
+        raise Fail(f"grace must look like hours=N or minutes=N, got {grace!r}")
+    return int(m.group(2)) * (3600 if m.group(1) == "hours" else 60)
+
+
+# ---------------------------------------------------------------- render
+
+def render_blueprint(accounts: list[dict]) -> str:
+    out = [
+        "# GENERATED by scripts/authentik-sa render from services/authentik/service-accounts.yaml.",
+        "# Do not edit by hand; CI fails on drift.",
+        "#",
+        "# Service accounts (type service_account) for bots and services. Each one",
+        "# gets its own group, bound only to the applications it may call. App",
+        "# passwords are issued by scripts/authentik-sa host-apply, never here.",
+        "# The deny stage stops a service account from finishing an interactive",
+        "# login at auth.home.feocco.com, with or without its app password.",
+        "version: 1",
+        "metadata:",
+        "  name: Homelab service accounts",
+        "entries:",
+        "  - model: authentik_blueprints.metaapplyblueprint",
+        "    attrs:",
+        "      identifiers:",
+        "        name: Homelab owner-only forward auth",
+        "      required: true",
+        "  - id: sa-deny-interactive-policy",
+        "    model: authentik_policies_expression.expressionpolicy",
+        "    identifiers:",
+        "      name: service-accounts-deny-interactive-login",
+        "    attrs:",
+        "      expression: |",
+        "        # True (run the deny stage) only for service accounts.",
+        "        flow_plan = request.context.get(\"flow_plan\")",
+        "        user = flow_plan.context.get(\"pending_user\") if flow_plan else None",
+        "        return getattr(user, \"type\", None) == \"service_account\"",
+        "  - id: sa-deny-interactive-stage",
+        "    model: authentik_stages_deny.denystage",
+        "    identifiers:",
+        "      name: service-accounts-deny-interactive-login",
+        "    attrs:",
+        "      deny_message: Service accounts cannot sign in interactively.",
+        "  - id: sa-deny-interactive-binding",
+        "    model: authentik_flows.flowstagebinding",
+        "    identifiers:",
+        "      target: !Find [authentik_flows.flow, [slug, default-authentication-flow]]",
+        "      stage: !KeyOf sa-deny-interactive-stage",
+        "      order: 95",
+        "    attrs:",
+        "      evaluate_on_plan: false",
+        "      re_evaluate_policies: true",
+        "  - model: authentik_policies.policybinding",
+        "    identifiers:",
+        "      target: !KeyOf sa-deny-interactive-binding",
+        "      policy: !KeyOf sa-deny-interactive-policy",
+        "      order: 0",
+    ]
+    for acct in accounts:
+        name = acct["name"]
+        retired = bool(acct["retired"])
+        out += [
+            f"  - id: {name}-user",
+            "    model: authentik_core.user",
+            "    identifiers:",
+            f"      username: {name}",
+            "    attrs:",
+            f"      name: \"Service account: {acct['consumer']}\"",
+            "      type: service_account",
+            "      path: service-accounts",
+            f"      is_active: {'false' if retired else 'true'}",
+            f"  - id: {name}-group",
+            "    model: authentik_core.group",
+            "    identifiers:",
+            f"      name: {name}",
+            "    attrs:",
+            "      is_superuser: false",
+            "      users: []" if retired else "      users:",
+        ]
+        if not retired:
+            out.append(f"        - !KeyOf {name}-user")
+        for app in acct["apps"]:
+            out += [
+                "  - model: authentik_policies.policybinding",
+                f"    state: {'absent' if retired else 'present'}",
+                "    identifiers:",
+                f"      target: !Find [authentik_core.application, [slug, {app}]]",
+                f"      group: !KeyOf {name}-group",
+                "      order: 10",
+            ]
+    return "\n".join(out) + "\n"
+
+
+def render_workflow_block(accounts: list[dict], text: str) -> str:
+    """Account choices plus the one SA_KEY line that reads only the chosen secret."""
+    names = [a["name"] for a in accounts if not a["retired"]]
+    block = BEGIN + "\n" + "".join(f"          - {n}\n" for n in names) + "          " + END
+    pattern = re.compile(re.escape(BEGIN) + r".*?" + re.escape(END), re.S)
+    if not pattern.search(text) or not re.search(r"^          SA_KEY: .*$", text, re.M):
+        raise Fail(f"{WORKFLOW_FILE} is missing the generated account markers or the SA_KEY line")
+    text = pattern.sub(lambda _: block, text)
+    key_expr = " || ".join(f"(inputs.account == '{n}' && secrets.{secret_name(n)})" for n in names) or "''"
+    line = f"          SA_KEY: ${{{{ inputs.action == 'rotate' && ({key_expr}) || '' }}}}"
+    return re.sub(r"^          SA_KEY: .*$", lambda _: line, text, flags=re.M)
+
+
+def cmd_render(args) -> int:
+    accounts = load_accounts()
+    want_bp = render_blueprint(accounts)
+    want_wf = render_workflow_block(accounts, WORKFLOW.read_text())
+    drift = []
+    for path, want in ((BLUEPRINT, want_bp), (WORKFLOW, want_wf)):
+        have = path.read_text() if path.exists() else ""
+        if have != want:
+            if args.check:
+                drift.append(str(path.relative_to(REPO_DIR)))
+            else:
+                path.write_text(want)
+    if drift:
+        raise Fail("generated files are stale, run scripts/authentik-sa render: " + ", ".join(drift))
+    print("authentik-sa render: " + ("up to date" if args.check else "written"))
+    return 0
+
+
+# ---------------------------------------------------------------- check
+
+def blueprint_apps(blueprint_dir: pathlib.Path) -> dict[str, dict]:
+    """Applications in the hand-written blueprints: slug -> {id, provider, bound}."""
+    apps: dict[str, dict] = {}
+    texts = {p: p.read_text() for p in sorted(blueprint_dir.glob("*.yaml")) if p.name != BLUEPRINT.name}
+    for text in texts.values():
+        for entry in re.split(r"\n  - ", text):
+            if "model: authentik_core.application" not in entry:
+                continue
+            slug = re.search(r"slug:\s*(\S+)", entry)
+            ident = re.search(r"^id:\s*(\S+)", entry, re.M)
+            if slug:
+                apps[slug.group(1)] = {
+                    "id": ident.group(1) if ident else None,
+                    "provider": "provider:" in entry,
+                    "bound": False,
+                }
+    for text in texts.values():
+        for entry in re.split(r"\n  - ", text):
+            if "authentik_policies.policybinding" not in entry:
+                continue
+            for slug, info in apps.items():
+                if (info["id"] and f"!KeyOf {info['id']}" in entry) or f"[slug, {slug}]" in entry:
+                    if re.search(r"target:\s*" , entry) and (
+                        (info["id"] and re.search(rf"target:\s*!KeyOf {re.escape(info['id'])}\b", entry))
+                        or re.search(rf"target:\s*!Find \[authentik_core.application, \[slug, {re.escape(slug)}\]\]", entry)
+                    ):
+                        info["bound"] = True
+    return apps
+
+
+def check_invariants(accounts: list[dict], blueprint_dir: pathlib.Path) -> list[str]:
+    errors = []
+    apps = blueprint_apps(blueprint_dir)
+    seen = set()
+    for acct in accounts:
+        name = str(acct.get("name", ""))
+        if not NAME_RE.match(name):
+            errors.append(f"{name or '<missing>'}: name must match sa-<consumer>")
+        if name in seen:
+            errors.append(f"{name}: duplicate account")
+        seen.add(name)
+        if not acct.get("consumer"):
+            errors.append(f"{name}: consumer is required")
+        for app in acct.get("apps", []):
+            if app not in apps:
+                errors.append(f"{name}: app {app!r} is not an application in the blueprints")
+            elif not apps[app]["provider"]:
+                errors.append(f"{name}: app {app!r} has no provider to authenticate against")
+        for store in acct.get("stores", []):
+            if store not in ("box", "github_env"):
+                errors.append(f"{name}: unknown store {store!r}")
+        if not acct.get("retired") and not acct.get("stores"):
+            errors.append(f"{name}: at least one store is required")
+        smoke = acct.get("smoke_url")
+        if smoke and not str(smoke).startswith("https://"):
+            errors.append(f"{name}: smoke_url must be https://")
+        try:
+            grace_seconds(acct.get("grace", ""))
+        except Fail as exc:
+            errors.append(f"{name}: {exc}")
+        if int(acct.get("rotate_after_days", 0)) >= int(acct.get("lifetime_days", 0)):
+            errors.append(f"{name}: rotate_after_days must be shorter than lifetime_days")
+    # An application with a provider and no binding admits every user,
+    # which would include every service account.
+    for slug, info in sorted(apps.items()):
+        if info["provider"] and not info["bound"]:
+            errors.append(f"application {slug}: has a provider but no policy binding (would admit service accounts)")
+    # No hand-written blueprint may put a service account in a group.
+    for path in sorted(blueprint_dir.glob("*.yaml")):
+        if path.name == BLUEPRINT.name:
+            continue
+        if re.search(r"username,\s*sa-|\[authentik_core.user, \[username, sa-", path.read_text()):
+            errors.append(f"{path.name}: references a service account; only blueprint 50 may")
+    return errors
+
+
+def cmd_check(args) -> int:
+    cmd_render(argparse.Namespace(check=True))
+    errors = check_invariants(load_accounts(), BLUEPRINT_DIR)
+    if errors:
+        raise Fail("\n".join(errors))
+    print(f"authentik-sa check: ok ({len(load_accounts())} accounts)")
+    return 0
+
+
+# ---------------------------------------------------------------- host side
+
+HOST_CODE = r'''
+import datetime, json, os
+from django.utils import timezone
+from authentik.core.models import AuthenticatedSession, Token, TokenIntents, User
+
+action = os.environ["SA_ACTION"]
+name = os.environ.get("SA_NAME", "")
+managed = os.environ["SA_MANAGED"]
+now = timezone.now()
+
+def emit(**kw):
+    print("authentik-sa " + json.dumps(kw, sort_keys=True, default=str))
+
+def sa_user():
+    user = User.objects.filter(username=name).first()
+    if user is None:
+        raise SystemExit(f"service account {name} does not exist yet (blueprint 50 not applied?)")
+    if user.type != "service_account":
+        raise SystemExit(f"{name} is not a service account; refusing")
+    return user
+
+if action == "list":
+    for user in User.objects.filter(type="service_account"):
+        tokens = [
+            {"identifier": t.identifier, "intent": t.intent, "expires": t.expires, "expiring": t.expiring,
+             "managed": t.description == managed}
+            for t in Token.objects.filter(user=user)
+        ]
+        emit(user=user.username, active=user.is_active, groups=sorted(g.name for g in user.groups.all()), tokens=tokens)
+elif action == "rotate":
+    user = sa_user()
+    key = os.environ.get("SA_KEY", "")
+    if len(key) < 32:
+        raise SystemExit("SA_KEY missing or too short")
+    stamp = os.environ["SA_STAMP"]
+    identifier = f"{name}-{stamp}"
+    lifetime = datetime.timedelta(days=int(os.environ["SA_LIFETIME_DAYS"]))
+    grace = datetime.timedelta(seconds=int(os.environ["SA_GRACE_SECONDS"]))
+    existing = Token.objects.filter(identifier=identifier).first()
+    if existing is not None:
+        if existing.user_id != user.pk or existing.key != key:
+            raise SystemExit(f"{identifier} already exists with different contents; refusing")
+        emit(action="rotate", account=name, token=identifier, result="unchanged")
+    else:
+        Token.objects.create(
+            identifier=identifier, user=user, intent=TokenIntents.INTENT_APP_PASSWORD, key=key,
+            expiring=True, expires=now + lifetime, description=managed,
+        )
+        emit(action="rotate", account=name, token=identifier, expires=now + lifetime, result="created")
+    for old in Token.objects.filter(user=user, intent=TokenIntents.INTENT_APP_PASSWORD).exclude(identifier=identifier):
+        cutoff = now + grace
+        if not old.expiring or old.expires is None or old.expires > cutoff:
+            old.expiring = True
+            old.expires = cutoff
+            old.save()
+            emit(action="rotate", account=name, token=old.identifier, expires=cutoff, result="grace")
+elif action == "revoke":
+    user = sa_user()
+    for token in Token.objects.filter(user=user):
+        emit(action="revoke", account=name, token=token.identifier, result="deleted")
+        token.delete()
+    sessions = AuthenticatedSession.objects.filter(user=user)
+    emit(action="revoke", account=name, sessions=sessions.count(), result="sessions-deleted")
+    sessions.delete()
+elif action == "prune":
+    for token in Token.objects.filter(description=managed, expiring=True, expires__lt=now):
+        emit(action="prune", token=token.identifier, result="deleted")
+        token.delete()
+else:
+    raise SystemExit(f"unknown action {action}")
+'''
+
+
+def cmd_host_apply(args) -> int:
+    env = {"SA_ACTION": args.action, "SA_MANAGED": MANAGED}
+    if args.action in ("rotate", "revoke"):
+        acct = account(args.account)
+        if acct["retired"] and args.action == "rotate":
+            raise Fail(f"{args.account} is retired")
+        env["SA_NAME"] = acct["name"]
+    if args.action == "rotate":
+        if not STAMP_RE.match(args.stamp or ""):
+            raise Fail("rotate needs --stamp YYYYMMDDTHHMMSSZ")
+        if len(os.environ.get("SA_KEY", "")) < 32:
+            raise Fail("SA_KEY is not set in the job environment")
+        env.update(
+            SA_STAMP=args.stamp,
+            SA_LIFETIME_DAYS=str(int(acct["lifetime_days"])),
+            SA_GRACE_SECONDS=str(grace_seconds(acct["grace"])),
+            SA_KEY=os.environ["SA_KEY"],
+        )
+    # Every value goes by name (-e NAME), so none appears in argv or logs.
+    cmd = ["docker", "exec", "-i"]
+    for key in sorted(env):
+        cmd += ["-e", key]
+    cmd += [CONTAINER, "ak", "shell", "-c", HOST_CODE]
+    proc = subprocess.run(cmd, env={**os.environ, **env})
+    return proc.returncode
+
+
+# ---------------------------------------------------------------- box side
+
+def run(cmd: list[str], *, stdin: str | None = None, capture: bool = False) -> str:
+    proc = subprocess.run(cmd, input=stdin, text=True, capture_output=capture)
+    if proc.returncode != 0:
+        raise Fail(f"command failed ({proc.returncode}): {' '.join(cmd[:4])} ...")
+    return proc.stdout if capture else ""
+
+
+def box_file(name: str) -> pathlib.Path:
+    return SECRETS_ROOT / "authentik-sa" / f"{name}.env"
+
+
+def ensure_private_dir(path: pathlib.Path) -> None:
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path, 0o700)
+
+
+def write_box_secret(name: str, key: str) -> pathlib.Path:
+    ensure_private_dir(SECRETS_ROOT)
+    target_dir = box_file(name).parent
+    ensure_private_dir(target_dir)
+    fd, tmp = tempfile.mkstemp(dir=target_dir, prefix=f".{name}.")
+    with os.fdopen(fd, "w") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        handle.write(f"AUTHENTIK_SA_USERNAME={name}\nAUTHENTIK_SA_PASSWORD={key}\n")
+    os.replace(tmp, box_file(name))
+    return box_file(name)
+
+
+def read_box_secret(name: str) -> tuple[str, str]:
+    path = box_file(name)
+    if path.stat().st_mode & 0o077:
+        raise Fail(f"{path} is readable by others; refusing")
+    values = dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+    return values["AUTHENTIK_SA_USERNAME"], values["AUTHENTIK_SA_PASSWORD"]
+
+
+def audit(**entry) -> None:
+    AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
+    entry = {"time": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+             "actor": os.environ.get("AUTHENTIK_SA_ACTOR", "engineer-bot"), **entry}
+    with AUDIT_LOG.open("a") as handle:
+        handle.write(json.dumps(entry, sort_keys=True) + "\n")
+
+
+def dispatch(action: str, name: str = "", stamp: str = "") -> str:
+    started = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=5)
+    cmd = ["gh", "workflow", "run", WORKFLOW_FILE, "-R", GH_REPO, "--ref", "main", "-f", f"action={action}"]
+    if name:
+        cmd += ["-f", f"account={name}"]
+    if stamp:
+        cmd += ["-f", f"stamp={stamp}"]
+    run(cmd)
+    run_id = ""
+    for _ in range(30):
+        out = run(["gh", "run", "list", "-R", GH_REPO, "--workflow", WORKFLOW_FILE, "--event", "workflow_dispatch",
+                   "--json", "databaseId,createdAt", "-L", "5"], capture=True)
+        fresh = [r for r in json.loads(out or "[]")
+                 if dt.datetime.fromisoformat(r["createdAt"].replace("Z", "+00:00")) >= started]
+        if fresh:
+            run_id = str(fresh[0]["databaseId"])
+            break
+        time.sleep(2)
+    if not run_id:
+        raise Fail("dispatched run did not appear")
+    url = f"https://github.com/{GH_REPO}/actions/runs/{run_id}"
+    proc = subprocess.run(["gh", "run", "watch", run_id, "-R", GH_REPO, "--exit-status"], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise Fail(f"host-apply run failed: {url}")
+    return url
+
+
+def cmd_rotate(args) -> int:
+    acct = account(args.name)
+    if acct["retired"]:
+        raise Fail(f"{args.name} is retired")
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    key = secrets.token_urlsafe(48)
+    sname = secret_name(args.name)
+    run(["gh", "secret", "set", sname, "--env", GH_ENV, "-R", GH_REPO], stdin=key)
+    url = dispatch("rotate", args.name, stamp)
+    stored = []
+    if "box" in acct["stores"]:
+        write_box_secret(args.name, key)
+        stored.append("box")
+    if "github_env" in acct["stores"]:
+        stored.append("github_env")
+    else:
+        # Box-only account: the environment copy was only the channel to the host.
+        run(["gh", "secret", "delete", sname, "--env", GH_ENV, "-R", GH_REPO])
+    smoke = smoke_call(acct, args.name, key) if acct.get("smoke_url") else "skipped"
+    audit(action="rotate", account=args.name, token=f"{args.name}-{stamp}", run=url, stores=stored, smoke=smoke)
+    print(f"authentik-sa rotate: {args.name} token {args.name}-{stamp} ({url}); smoke {smoke}")
+    return 0 if smoke in ("ok", "skipped") else 1
+
+
+def cmd_revoke(args) -> int:
+    account(args.name)
+    url = dispatch("revoke", args.name)
+    subprocess.run(["gh", "secret", "delete", secret_name(args.name), "--env", GH_ENV, "-R", GH_REPO],
+                   capture_output=True, text=True)
+    box_file(args.name).unlink(missing_ok=True)
+    audit(action="revoke", account=args.name, run=url)
+    print(f"authentik-sa revoke: {args.name} ({url})")
+    return 0
+
+
+def cmd_simple(action: str):
+    def handler(args) -> int:
+        url = dispatch(action)
+        audit(action=action, run=url)
+        print(f"authentik-sa {action}: {url}")
+        return 0
+    return handler
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def authed_get(username: str, password: str, url: str) -> tuple[int, bytes]:
+    """GET url as the service account. HTTPS only, no redirects, no cookie jar."""
+    if not url.startswith("https://"):
+        raise Fail(f"refusing to send credentials to a non-HTTPS URL: {url.split('://')[0]}://...")
+    token = base64.b64encode(f"{username}:{password}".encode()).decode()
+    req = urllib.request.Request(url, headers={"Authorization": f"Basic {token}"})
+    # No cookie jar: every call is checked by Authentik, so revocation applies in ~60 s.
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(req, timeout=20) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, b""
+
+
+def smoke_call(acct: dict, username: str, password: str, url: str | None = None) -> str:
+    status, _ = authed_get(username, password, url or str(acct.get("smoke_url", "")))
+    return "ok" if status == 200 else f"status {status}"
+
+
+def cmd_smoke(args) -> int:
+    acct = account(args.name)
+    username, password = read_box_secret(args.name)
+    result = smoke_call(acct, username, password, args.url)
+    print(f"authentik-sa smoke: {args.name} {result}")
+    return 0 if result == "ok" else 1
+
+
+def cmd_fetch(args) -> int:
+    """The caller helper: bots load the credential through this, never `curl -u`."""
+    account(args.name)
+    username, password = read_box_secret(args.name)
+    status, body = authed_get(username, password, args.url)
+    if status != 200:
+        print(f"authentik-sa fetch: {args.name} status {status}", file=sys.stderr)
+        return 1
+    if args.output:
+        pathlib.Path(args.output).write_bytes(body)
+    else:
+        sys.stdout.buffer.write(body)
+    return 0
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="authentik-sa", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("render"); p.add_argument("--check", action="store_true"); p.set_defaults(fn=cmd_render)
+    sub.add_parser("check").set_defaults(fn=cmd_check)
+    p = sub.add_parser("rotate"); p.add_argument("name"); p.set_defaults(fn=cmd_rotate)
+    p = sub.add_parser("revoke"); p.add_argument("name"); p.set_defaults(fn=cmd_revoke)
+    sub.add_parser("list").set_defaults(fn=cmd_simple("list"))
+    sub.add_parser("prune").set_defaults(fn=cmd_simple("prune"))
+    p = sub.add_parser("smoke"); p.add_argument("name"); p.add_argument("--url"); p.set_defaults(fn=cmd_smoke)
+    p = sub.add_parser("fetch"); p.add_argument("name"); p.add_argument("url"); p.add_argument("--output")
+    p.set_defaults(fn=cmd_fetch)
+    p = sub.add_parser("host-apply")
+    p.add_argument("--action", required=True, choices=["list", "rotate", "revoke", "prune"])
+    p.add_argument("--account", default="")
+    p.add_argument("--stamp", default="")
+    p.set_defaults(fn=cmd_host_apply)
+    args = parser.parse_args(argv)
+    try:
+        return args.fn(args)
+    except Fail as exc:
+        print(f"authentik-sa: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

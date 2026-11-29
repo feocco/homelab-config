@@ -47,6 +47,10 @@ services:
     path: services/homelab-sre-agent
     enabled: true
 
+  homelab-incident-worker:
+    path: services/homelab-incident-worker
+    enabled: true
+
   homelab-monitor:
     path: services/homelab-monitor
     enabled: true

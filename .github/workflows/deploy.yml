@@ -34,6 +34,7 @@ on:
           - homelab-backup-nas
           - homelab-docs
           - homelab-functions
+          - homelab-incident-worker
           - homelab-log-watcher
           - homelab-monitor
           - homelab-smoke-signal
@@ -98,6 +99,12 @@ jobs:
     name: Deploy nasfeo
     needs: preflight
     runs-on: [self-hosted, nasfeo]
+    # One deploy at a time per host. A newer run waiting in the queue replaces
+    # an older waiting one (the guard's base SHA still deploys its changes); a
+    # running deploy, push or workflow_dispatch, is never cancelled mid-compose.
+    concurrency:
+      group: homelab-deploy-nasfeo
+      cancel-in-progress: false
     # Never run untrusted/fork work on self-hosted runners. Keep this repo-only
     # guard even if PR triggers are added later by mistake.
     if: github.repository == 'feocco/homelab-config' && success() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.host == 'nasfeo' || inputs.host == 'all')))
@@ -107,7 +114,19 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Check deployed commit
+        id: guard
+        # Before anything touches the host: skip this run if the host already
+        # has a newer commit (out-of-order runs used to roll files back).
+        env:
+          RUN_SHA: ${{ github.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          ./scripts/deploy-sha-guard check --marker "/volume1/docker/homelab-config/.deployed-sha" \
+            --sha "${RUN_SHA}" --before "${PUSH_BEFORE_SHA}"
+
       - name: Sync checkout to runtime path
+        if: steps.guard.outputs.deploy == 'true'
         run: |
           mkdir -p /volume1/docker/homelab-config
           tar \
@@ -122,13 +141,14 @@ jobs:
           ./scripts/migrate-host-runtime-layout /volume1/docker/homelab-config
 
       - name: Render service environments
+        if: steps.guard.outputs.deploy == 'true'
         env:
           # BEGIN GENERATED SERVICE SECRETS
           HOMELAB_BACKUP_NAS__AWS_ACCESS_KEY_ID: ${{ secrets.HOMELAB_BACKUP_NAS__AWS_ACCESS_KEY_ID }}
           HOMELAB_BACKUP_NAS__AWS_SECRET_ACCESS_KEY: ${{ secrets.HOMELAB_BACKUP_NAS__AWS_SECRET_ACCESS_KEY }}
           HOMELAB_BACKUP_NAS__BACKUP_AGE_IDENTITY: ${{ secrets.HOMELAB_BACKUP_NAS__BACKUP_AGE_IDENTITY }}
           HOMELAB_BACKUP_NAS__BACKUP_PULL_TOKEN: ${{ secrets.HOMELAB_BACKUP_NAS__BACKUP_PULL_TOKEN }}
-          HOMELAB_BACKUP_NAS__BACKUP_S3_BUCKET: ${{ secrets.HOMELAB_BACKUP_NAS__BACKUP_S3_BUCKET }}
+          HOMELAB_BACKUP_NAS__BACKUP_S3_BUCKET: ${{ vars.HOMELAB_BACKUP_NAS__BACKUP_S3_BUCKET }}
           HOMELAB_BACKUP_NAS__HOMELAB_FUNCTIONS_TOKEN: ${{ secrets.HOMELAB_BACKUP_NAS__HOMELAB_FUNCTIONS_TOKEN }}
           HOMELAB_LOG_WATCHER__HOMELAB_FUNCTIONS_TOKEN: ${{ secrets.HOMELAB_LOG_WATCHER__HOMELAB_FUNCTIONS_TOKEN }}
           HOMELAB_LOG_WATCHER__LOG_WATCHER_ACTION_TOKEN: ${{ secrets.HOMELAB_LOG_WATCHER__LOG_WATCHER_ACTION_TOKEN }}
@@ -145,6 +165,7 @@ jobs:
             --deploy-base-dir /volume1/docker/homelab-config
 
       - name: Log in to Docker Hub
+        if: steps.guard.outputs.deploy == 'true'
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -160,6 +181,7 @@ jobs:
           fi
 
       - name: Log in to GHCR
+        if: steps.guard.outputs.deploy == 'true'
         env:
           GHCR_USERNAME: ${{ github.repository_owner }}
           GHCR_TOKEN: ${{ secrets.GHCR_READ_TOKEN || secrets.GITHUB_TOKEN }}
@@ -169,9 +191,9 @@ jobs:
           fi
 
       - name: Deploy changed services
-        if: github.event_name == 'push'
+        if: steps.guard.outputs.deploy == 'true' && (github.event_name == 'push')
         env:
-          BEFORE_SHA: ${{ github.event.before }}
+          BEFORE_SHA: ${{ steps.guard.outputs.base }}
           AFTER_SHA: ${{ github.sha }}
         run: |
           ./scripts/homelab-deploy --host nasfeo --changed \
@@ -179,7 +201,7 @@ jobs:
             --deploy-base-dir /volume1/docker/homelab-config
 
       - name: Deploy requested service
-        if: github.event_name == 'workflow_dispatch' && inputs.service != 'all'
+        if: steps.guard.outputs.deploy == 'true' && (github.event_name == 'workflow_dispatch' && inputs.service != 'all')
         env:
           SERVICE_INPUT: ${{ inputs.service }}
           FORCE_RECREATE_INPUT: ${{ inputs.force_recreate }}
@@ -201,7 +223,7 @@ jobs:
           ./scripts/homelab-deploy --host nasfeo "${SERVICE_INPUT}" "${args[@]}" --deploy-base-dir /volume1/docker/homelab-config
 
       - name: Deploy all services
-        if: github.event_name == 'workflow_dispatch' && inputs.service == 'all'
+        if: steps.guard.outputs.deploy == 'true' && (github.event_name == 'workflow_dispatch' && inputs.service == 'all')
         env:
           FORCE_RECREATE_INPUT: ${{ inputs.force_recreate }}
           CANARY_INPUT: ${{ inputs.canary }}
@@ -215,10 +237,23 @@ jobs:
           fi
           ./scripts/homelab-deploy --host nasfeo --all "${args[@]}" --deploy-base-dir /volume1/docker/homelab-config
 
+      - name: Record deployed commit
+        if: success() && steps.guard.outputs.deploy == 'true'
+        env:
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          ./scripts/deploy-sha-guard record --marker "/volume1/docker/homelab-config/.deployed-sha" --sha "${RUN_SHA}"
+
   deploy-macmini:
     name: Deploy macmini
     needs: preflight
     runs-on: [self-hosted, macmini]
+    # One deploy at a time per host. A newer run waiting in the queue replaces
+    # an older waiting one (the guard's base SHA still deploys its changes); a
+    # running deploy, push or workflow_dispatch, is never cancelled mid-compose.
+    concurrency:
+      group: homelab-deploy-macmini
+      cancel-in-progress: false
     if: github.repository == 'feocco/homelab-config' && success() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.host == 'macmini' || inputs.host == 'all')))
     steps:
       - name: Checkout
@@ -226,11 +261,24 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Check deployed commit
+        id: guard
+        # Before anything touches the host: skip this run if the host already
+        # has a newer commit (out-of-order runs used to roll files back).
+        env:
+          RUN_SHA: ${{ github.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          ./scripts/deploy-sha-guard check --marker "${HOME}/homelab-config-runtime/.deployed-sha" \
+            --sha "${RUN_SHA}" --before "${PUSH_BEFORE_SHA}"
+
       - name: Ensure native node exporter
+        if: steps.guard.outputs.deploy == 'true'
         run: |
           ./scripts/ensure-macmini-node-exporter
 
       - name: Sync checkout to runtime path
+        if: steps.guard.outputs.deploy == 'true'
         run: |
           MACMINI_RUNTIME_DIR="${HOME}/homelab-config-runtime"
           mkdir -p "${MACMINI_RUNTIME_DIR}"
@@ -246,6 +294,7 @@ jobs:
           ./scripts/migrate-host-runtime-layout "${MACMINI_RUNTIME_DIR}"
 
       - name: Render service environments
+        if: steps.guard.outputs.deploy == 'true'
         env:
           # BEGIN GENERATED SERVICE SECRETS
           AUTHENTIK__AUTHENTIK_BOOTSTRAP_PASSWORD_HASH: ${{ secrets.AUTHENTIK__AUTHENTIK_BOOTSTRAP_PASSWORD_HASH }}
@@ -281,6 +330,8 @@ jobs:
           HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN: ${{ secrets.HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN }}
           HOMELAB_FUNCTIONS__PEBBLE_RING_TOKEN: ${{ secrets.HOMELAB_FUNCTIONS__PEBBLE_RING_TOKEN }}
           HOMELAB_FUNCTIONS__XAI_API_KEY: ${{ secrets.HOMELAB_FUNCTIONS__XAI_API_KEY }}
+          HOMELAB_INCIDENT_WORKER__CURSOR_API_KEY: ${{ secrets.HOMELAB_INCIDENT_WORKER__CURSOR_API_KEY }}
+          HOMELAB_INCIDENT_WORKER__SRE_WORKER_TOKEN: ${{ secrets.HOMELAB_INCIDENT_WORKER__SRE_WORKER_TOKEN }}
           HOMELAB_LOG_WATCHER__HOMELAB_FUNCTIONS_TOKEN: ${{ secrets.HOMELAB_LOG_WATCHER__HOMELAB_FUNCTIONS_TOKEN }}
           HOMELAB_LOG_WATCHER__LOG_WATCHER_ACTION_TOKEN: ${{ secrets.HOMELAB_LOG_WATCHER__LOG_WATCHER_ACTION_TOKEN }}
           HOMELAB_LOG_WATCHER__LOG_WATCHER_INCIDENT_WEBHOOK_TOKEN: ${{ secrets.HOMELAB_LOG_WATCHER__LOG_WATCHER_INCIDENT_WEBHOOK_TOKEN }}
@@ -341,6 +392,7 @@ jobs:
             --deploy-base-dir "${MACMINI_RUNTIME_DIR}"
 
       - name: Use noninteractive Docker config
+        if: steps.guard.outputs.deploy == 'true'
         run: |
           DOCKER_CONFIG_DIR="${RUNNER_TEMP:-/tmp}/docker-config"
           mkdir -p "${DOCKER_CONFIG_DIR}"
@@ -348,6 +400,7 @@ jobs:
           echo "DOCKER_CONFIG=${DOCKER_CONFIG_DIR}" >> "${GITHUB_ENV}"
 
       - name: Log in to Docker Hub
+        if: steps.guard.outputs.deploy == 'true'
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -363,6 +416,7 @@ jobs:
           fi
 
       - name: Log in to GHCR
+        if: steps.guard.outputs.deploy == 'true'
         env:
           GHCR_USERNAME: ${{ github.repository_owner }}
           GHCR_TOKEN: ${{ secrets.GHCR_READ_TOKEN || secrets.GITHUB_TOKEN }}
@@ -372,12 +426,12 @@ jobs:
           fi
 
       - name: Load Caddy image metadata
-        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.service == 'caddy' || inputs.service == 'all'))
+        if: steps.guard.outputs.deploy == 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.service == 'caddy' || inputs.service == 'all')))
         run: |
           ./scripts/caddy-image-env >> "${GITHUB_ENV}"
 
       - name: Build local Caddy image
-        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.service == 'caddy' || inputs.service == 'all'))
+        if: steps.guard.outputs.deploy == 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.service == 'caddy' || inputs.service == 'all')))
         run: |
           docker build \
             --build-arg CADDY_VERSION="${CADDY_VERSION}" \
@@ -387,9 +441,9 @@ jobs:
             caddy list-modules | grep -qx 'dns.providers.cloudflare'
 
       - name: Deploy changed services
-        if: github.event_name == 'push'
+        if: steps.guard.outputs.deploy == 'true' && (github.event_name == 'push')
         env:
-          BEFORE_SHA: ${{ github.event.before }}
+          BEFORE_SHA: ${{ steps.guard.outputs.base }}
           AFTER_SHA: ${{ github.sha }}
         run: |
           RUNNER_HOME="${HOME}"
@@ -402,7 +456,7 @@ jobs:
             --deploy-base-dir "${MACMINI_RUNTIME_DIR}"
 
       - name: Deploy requested service
-        if: github.event_name == 'workflow_dispatch' && inputs.service != 'all'
+        if: steps.guard.outputs.deploy == 'true' && (github.event_name == 'workflow_dispatch' && inputs.service != 'all')
         env:
           SERVICE_INPUT: ${{ inputs.service }}
           FORCE_RECREATE_INPUT: ${{ inputs.force_recreate }}
@@ -429,7 +483,7 @@ jobs:
           ./scripts/homelab-deploy --host macmini "${SERVICE_INPUT}" "${args[@]}" --deploy-base-dir "${MACMINI_RUNTIME_DIR}"
 
       - name: Verify Caddy listener
-        if: github.event_name == 'workflow_dispatch' && inputs.host == 'macmini' && inputs.service == 'caddy'
+        if: steps.guard.outputs.deploy == 'true' && (github.event_name == 'workflow_dispatch' && inputs.host == 'macmini' && inputs.service == 'caddy')
         run: |
           docker ps -a --filter name=caddy
           docker inspect caddy --format '{{.State.Status}} {{.State.ExitCode}} {{.State.Error}}'
@@ -450,7 +504,7 @@ jobs:
           exit 1
 
       - name: Deploy all services
-        if: github.event_name == 'workflow_dispatch' && inputs.service == 'all'
+        if: steps.guard.outputs.deploy == 'true' && (github.event_name == 'workflow_dispatch' && inputs.service == 'all')
         env:
           FORCE_RECREATE_INPUT: ${{ inputs.force_recreate }}
           CANARY_INPUT: ${{ inputs.canary }}
@@ -470,9 +524,10 @@ jobs:
           ./scripts/homelab-deploy --host macmini --all "${args[@]}" --deploy-base-dir "${MACMINI_RUNTIME_DIR}"
 
       - name: Apply Tailscale Serve config
+        if: steps.guard.outputs.deploy == 'true'
         env:
           AFTER_SHA: ${{ github.sha }}
-          BEFORE_SHA: ${{ github.event.before }}
+          BEFORE_SHA: ${{ steps.guard.outputs.base }}
           EVENT_NAME: ${{ github.event_name }}
           SERVICE_INPUT: ${{ inputs.service }}
         run: |
@@ -487,3 +542,10 @@ jobs:
             exit 0
           fi
           ./scripts/apply-tailscale-serve --host macmini --base-dir "${{ github.workspace }}"
+
+      - name: Record deployed commit
+        if: success() && steps.guard.outputs.deploy == 'true'
+        env:
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          ./scripts/deploy-sha-guard record --marker "${HOME}/homelab-config-runtime/.deployed-sha" --sha "${RUN_SHA}"

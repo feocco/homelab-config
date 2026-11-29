@@ -454,23 +454,30 @@ AUTHENTIK_IDENTITY_HEADERS = (
 PROXY_AUTH_HEADER = "X-Homelab-Proxy-Auth"
 
 
+# Sent on every route that carries Authentik credentials (forward auth and the
+# IdP itself), so a browser or bot never falls back to plain HTTP. No
+# includeSubDomains or preload: those would pin every *.home name at once.
+HSTS_HEADER = 'header Strict-Transport-Security "max-age=31536000"'
+
+
 def authentik_forward_auth_block(target_port: Any, bypass_paths: list[str], proxy_secret_env: str = "") -> str:
     """Caddy directives for the Authentik embedded outpost (forward auth).
 
     Client-supplied identity headers are always stripped first, so the app only
     ever sees X-Authentik-* values that Authentik itself returned. Bypass paths
     (bearer-token APIs and health checks) skip forward auth but still lose the
-    identity headers.
+    identity headers. After forward auth succeeds, the caller's Authorization
+    header (a service account's app password) is dropped so the app never
+    receives it; bypass paths keep it because their apps check bearer tokens.
 
     Client copies of the proxy-auth header are stripped too. With
     proxy_secret_env set, only the authenticated handle adds it, from Caddy's
     environment, after forward_auth succeeds (request_header runs after
-    forward_auth in Caddy's directive order). That handle also drops the
-    client's Authorization header, so Basic credentials reach Authentik but
-    never the app. The bypass handle keeps Authorization for bearer callers.
+    forward_auth in Caddy's directive order).
     """
     upstream = f"reverse_proxy host.docker.internal:{target_port}"
-    lines = [f"\trequest_header -{header}" for header in (*AUTHENTIK_IDENTITY_HEADERS, PROXY_AUTH_HEADER)]
+    lines = [f"\t{HSTS_HEADER}"]
+    lines += [f"\trequest_header -{header}" for header in (*AUTHENTIK_IDENTITY_HEADERS, PROXY_AUTH_HEADER)]
     if bypass_paths:
         lines += [
             f"\t@idp_bypass path {' '.join(bypass_paths)}",
@@ -546,6 +553,8 @@ def caddy_config(base_dir: pathlib.Path, host: str | None = None) -> str:
                 entry.get("auth_bypass_paths") or [],
                 str(entry.get("proxy_secret_env") or ""),
             )
+        elif entry.get("auth") == "idp":
+            route_action = f"\t{HSTS_HEADER}\n\treverse_proxy host.docker.internal:{target_port}"
         else:
             route_action = f"\treverse_proxy host.docker.internal:{target_port}"
         lines.extend(
