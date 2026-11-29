@@ -72,8 +72,8 @@ All optional:
 
 - `HOMELAB_BACKUP__BACKUP_PULL_TOKEN` and `HOMELAB_BACKUP_NAS__BACKUP_PULL_TOKEN`:
   the same random value. Without it the pull API refuses everything.
-- `HOMELAB_BACKUP_NAS__AWS_ACCESS_KEY_ID`, `__AWS_SECRET_ACCESS_KEY`,
-  `__BACKUP_S3_BUCKET`: a writer that may only put and get under `db-backups/`.
+- `HOMELAB_BACKUP_NAS__AWS_ACCESS_KEY_ID` and `__AWS_SECRET_ACCESS_KEY`:
+  a writer that may only put and get under `db-backups/`. The bucket name is the Actions **variable** `HOMELAB_BACKUP_NAS__BACKUP_S3_BUCKET` (`optional_vars`), not a secret.
 - `HOMELAB_BACKUP_NAS__BACKUP_AGE_IDENTITY` (private key, read only by the
   quarterly S3 drill). The public key, `BACKUP_AGE_RECIPIENT`, is in
   `services/homelab-backup-nas/.env.config`.
