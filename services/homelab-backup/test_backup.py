@@ -243,6 +243,21 @@ class PullToNas(Fixture):
     def test_offsite_skips_cleanly_without_settings(self):
         self.assertEqual(self.nas.offsite()["offsite"]["skipped"], "not configured")
 
+    def test_nightly_without_aws_never_alerts(self):
+        reports = []
+        self.nas.report = lambda kind, summary: reports.append((kind, summary))
+        sunday_first = self.nas.dt.datetime(2026, 1, 4)  # a Sunday in an S3-drill month
+        os.environ["BACKUP_DRILL_DAY"] = "4"
+        try:
+            self.nas.nightly_nas(sunday_first)
+        finally:
+            os.environ.pop("BACKUP_DRILL_DAY")
+        kinds = [k for k, _ in reports]
+        self.assertEqual(kinds, ["pull", "nas-local", "offsite", "drill-nas"])
+        for kind, summary in reports:
+            failed = [sid for sid, r in summary.items() if not r.get("ok") and not r.get("skipped")]
+            self.assertEqual(failed, [], (kind, summary))
+
 
 class Helpers(unittest.TestCase):
     def setUp(self):

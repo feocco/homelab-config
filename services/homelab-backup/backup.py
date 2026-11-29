@@ -831,6 +831,9 @@ def nightly_nas(today: dt.datetime) -> None:
     if today.day == int(os.environ.get("BACKUP_DRILL_DAY", "1")):
         report("drill-nas", run_drill(source="local"))
         if today.month in {int(m) for m in os.environ.get("BACKUP_S3_DRILL_MONTHS", "1,4,7,10").split(",")}:
+            if not (s3_config() and os.environ.get("BACKUP_AGE_IDENTITY") and load_state().get("last_offsite")):
+                log("drill-s3 skipped: S3 not configured or no offsite upload yet")
+                return
             try:
                 report("drill-s3", run_drill(source="s3"))
             except Exception as exc:
