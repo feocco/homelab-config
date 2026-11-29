@@ -9,6 +9,8 @@ Tier: <!-- normal, audited or major (see .github/risk-paths.yml). Audited needs 
 
 Changelog: <!-- One line: what changed, why, and what Joe gets. -->
 
+Local CI: <!-- scripts/ci-local passed on <tree-hash>, or n/a: CI-only change -->
+
 ## Summary
 <!-- What and why, in two or three lines. -->
 
