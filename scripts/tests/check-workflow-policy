@@ -310,14 +310,14 @@ if accepted_bypasses:
     )
 
 offline_workflow = (REPO_DIR / ".github" / "workflows" / "deploy-tooling.yml").read_text()
-ci_local_text = (REPO_DIR / "scripts" / "ci-local").read_text()
-if "scripts/ci-local deploy-tooling" not in offline_workflow:
+verify_text = (REPO_DIR / "scripts" / "verify").read_text()
+if "scripts/verify --job deploy-tooling" not in offline_workflow:
     raise AssertionError(
-        "GitHub-hosted Deploy Tooling must run scripts/ci-local deploy-tooling"
+        "GitHub-hosted Deploy Tooling must run scripts/verify deploy-tooling"
     )
-if "test-deploy-tooling --offline" not in ci_local_text:
+if "test-deploy-tooling --offline" not in verify_text:
     raise AssertionError(
-        "scripts/ci-local deploy-tooling must run scripts/test-deploy-tooling --offline"
+        "scripts/verify deploy-tooling must run scripts/test-deploy-tooling --offline"
     )
 if "self-hosted" in offline_workflow:
     raise AssertionError("offline Deploy Tooling must stay on GitHub-hosted runners")
@@ -381,18 +381,18 @@ if not action_refs or any(
     raise AssertionError("Workflow Policy actions must be pinned to full commit SHAs")
 if "runs-on: ubuntu-latest" not in gate_text or "runs-on: self-hosted" in gate_text:
     raise AssertionError("Workflow Policy must use GitHub-hosted runners only")
-if "scripts/ci-local workflow-policy" not in gate_text:
-    raise AssertionError("Workflow Policy must run scripts/ci-local workflow-policy")
-if "--deploy-workflow .github/workflows/deploy.yml" not in ci_local_text:
+if "scripts/verify --job workflow-policy" not in gate_text:
+    raise AssertionError("Workflow Policy must run scripts/verify workflow-policy")
+if "--deploy-workflow .github/workflows/deploy.yml" not in verify_text:
     raise AssertionError(
-        "scripts/ci-local workflow-policy must explicitly identify deploy.yml"
+        "scripts/verify workflow-policy must explicitly identify deploy.yml"
     )
 if (
     "python3 -m pip install --require-hashes "
     "-r scripts/requirements-workflow-policy.txt"
-) not in ci_local_text:
+) not in verify_text:
     raise AssertionError(
-        "scripts/ci-local must install PyYAML with --require-hashes"
+        "scripts/verify must install PyYAML with --require-hashes"
     )
 
 requirements_text = (

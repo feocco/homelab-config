@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Fixture checks for scripts/verify, the repo's pre-PR and CI entrypoint."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+VERIFY = ROOT / "scripts" / "verify"
+ALL_JOBS = ["pr-evidence", "auth-guard", "workflow-policy", "deploy-tooling", "public-content", "drift-guard"]
+CI_ONLY = {"auth-guard"}
+
+
+def run(*args: str, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([str(VERIFY), *args], cwd=ROOT, text=True, capture_output=True, timeout=timeout, check=False)
+
+
+def main() -> int:
+    listed = run("--list", timeout=30)
+    if listed.returncode != 0 or listed.stdout.split() != ALL_JOBS:
+        raise AssertionError(f"--list returned {listed.stdout!r} {listed.stderr!r}")
+    for args in (("--job", "nope"), ("nope",), ("--job",), ("--job", "pr-evidence", "extra")):
+        result = run(*args, timeout=30)
+        if result.returncode != 2:
+            raise AssertionError(f"scripts/verify {' '.join(args)} exited {result.returncode}, expected 2")
+    text = VERIFY.read_text(encoding="utf-8")
+    match = re.search(r"^RUN_JOBS=\(\n(.*?)\n\)", text, re.S | re.M)
+    if not match:
+        raise AssertionError("RUN_JOBS block not found")
+    local = match.group(1).split()
+    if set(local) != set(ALL_JOBS) - CI_ONLY:
+        raise AssertionError(f"local jobs are {local}; expected every job except {sorted(CI_ONLY)}")
+    if local[0] != "drift-guard":
+        raise AssertionError("drift-guard runs first so a workflow that stopped calling verify fails fast")
+    self_test = run("--self-test")
+    if self_test.returncode != 0:
+        raise AssertionError(self_test.stdout + self_test.stderr)
+    print("verify fixture checks passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except AssertionError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        sys.exit(1)

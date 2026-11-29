@@ -21,13 +21,11 @@ jobs:
         with:
           python-version: "3.14"
 
-      # Clean env: this step sets no variables. scripts/ci-local re-execs
-      # itself with env -i, then runs the policy checks.
       - name: Run workflow-policy
-        run: scripts/ci-local workflow-policy
+        run: scripts/verify --job workflow-policy
 
   drift-guard:
-    name: Local CI drift guard
+    name: Verify drift guard
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -39,4 +37,4 @@ jobs:
           python-version: "3.14"
 
       - name: Run drift-guard
-        run: scripts/ci-local drift-guard
+        run: scripts/verify --job drift-guard

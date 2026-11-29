@@ -1,40 +1,5 @@
 #!/usr/bin/env bash
-# Local entrypoint for the PR checks an agent can run before push.
-#
-#   scripts/ci-local              run every local job
-#   scripts/ci-local --list       print job names
-#   scripts/ci-local <job>        run one job
-#   scripts/ci-local --self-test  drift, dirty-tree, and cache-location checks
-#   scripts/ci-local --install    wire .githooks/pre-push into git's hook path
-#
-# Jobs: pr-evidence (fixture suite, plus the PR body when GitHub Actions
-# provides a pull_request event), auth-guard, workflow-policy, deploy-tooling
-# (scripts/test-deploy-tooling --offline), public-content, and drift-guard.
-#
-# A dirty tree is refused. There is no flag to skip that.
-#
-# Clean environment: unless CI_LOCAL_CLEAN=1, this script re-execs itself
-# with `env -i` and an allowlist. Caller-supplied BASE, APPROVED, PYTHONPATH,
-# and similar variables do not reach the checks. GitHub Actions event files
-# are read directly when a job needs the pull request base or labels. The
-# Cursor hook strips those event variables before it runs this script, so a
-# local push cannot forge an approval label. Actions invokes this script
-# itself and still sees the real event.
-#
-# Cache: after a pass, a record is written under
-# ${XDG_CACHE_HOME:-$HOME/.cache}/homelab-ci-local/results/<tree>/<jobs>.
-# The key is the git tree hash of a clean HEAD plus the job set. The record
-# is written only by this script, only after every requested job exits 0.
-# Hooks and .githooks/pre-push always execute this script. They do not read
-# a stamp file in the repo, and this script does not either.
-#
-# GitHub Actions (GITHUB_ACTIONS=true) ignores the cache and always runs
-# the jobs.
-#
-# Residual risk: any process running as the same user can write a cache
-# entry for a tree hash it did not actually run. A dirty tree cannot hit
-# the cache. A forged entry does not affect GitHub-hosted CI, which ignores
-# the cache. Do not add a repo-local stamp file for hooks to trust.
+
 
 set -euo pipefail
 
@@ -48,11 +13,9 @@ LIST_JOBS=(
   public-content
   drift-guard
 )
-# Drift first so a workflow that stopped calling this script fails fast.
 RUN_JOBS=(
   drift-guard
   pr-evidence
-  auth-guard
   workflow-policy
   public-content
   deploy-tooling
@@ -60,144 +23,34 @@ RUN_JOBS=(
 
 usage() {
   cat <<'EOF'
-Usage: scripts/ci-local [--list|--self-test|--install|<job>]
+Usage: scripts/verify [--list | --self-test | --job NAME | NAME]
 
-  (no args)     Run every local job. Refuses a dirty tree.
+  (no args)     Run every local job: drift-guard, pr-evidence, workflow-policy,
+                public-content, deploy-tooling. Refuses a dirty tree.
+  --job NAME    Run one job. Each required CI job's only run step is
+                `scripts/verify --job NAME`.
   --list        Print job names, one per line.
-  --self-test   Check the drift scanner, dirty-tree detection, and that the
-                cache is not a repo-local stamp.
-  --install     Wire .githooks/pre-push into the hook path git will run.
-                Does not change core.hooksPath. When that path is Cursor's
-                dispatcher, link pre-push to the dispatcher and install the
-                repo hook where the dispatcher chains. This is a git pre-push
-                hook only. It does not run for gh pr create or ManagePullRequest.
-  <job>         Run one of: pr-evidence, auth-guard, workflow-policy,
-                deploy-tooling, public-content, drift-guard.
+  --self-test   Check that the drift guard catches planted workflow drift.
 
-The result cache lives outside the repo and is keyed by the clean tree
-hash. GitHub Actions does not use it. A same-user process can forge a
-cache entry; that is the residual risk. There is no repo stamp file.
+auth-guard runs in CI only: it needs the PR base and Joe's label, so a local
+run would block a PR that is waiting for him.
+
+The eng-gates pre-PR hook (.cursor/hooks/pre-pr-gate) runs this script before
+git push and gh pr create and caches passes by tree hash. The opt-in git
+fallback is scripts/install-hooks.
 EOF
 }
 
-resolved_path() {
-  local source="$1" dir link
-  while [[ -L "${source}" ]]; do
-    dir="$(cd "$(dirname "${source}")" && pwd)"
-    link="$(readlink "${source}")"
-    if [[ "${link}" != /* ]]; then
-      source="${dir}/${link}"
-    else
-      source="${link}"
-    fi
-  done
-  if [[ -d "${source}" ]]; then
-    (cd "${source}" && pwd)
-    return 0
-  fi
-  dir="$(cd "$(dirname "${source}")" && pwd)"
-  printf '%s/%s\n' "${dir}" "$(basename "${source}")"
-}
-
-abs_hooks_dir() {
-  local configured="$1" abs
-  if [[ -z "${configured}" ]]; then
-    abs="$(git -C "${ROOT}" rev-parse --git-path hooks)"
-  else
-    abs="${configured}"
-  fi
-  if [[ "${abs}" != /* ]]; then
-    abs="${ROOT}/${abs}"
-  fi
-  printf '%s\n' "${abs}"
-}
-
-install_link() {
-  local dest="$1" target="$2"
-  mkdir -p "$(dirname "${dest}")"
-  if [[ -L "${dest}" ]]; then
-    if [[ "$(resolved_path "${dest}")" == "$(resolved_path "${target}")" ]]; then
-      return 0
-    fi
-    echo "ci-local: ${dest} points elsewhere; not replacing it" >&2
-    exit 1
-  fi
-  if [[ -e "${dest}" ]]; then
-    echo "ci-local: ${dest} exists and is not the repo pre-push hook" >&2
-    exit 1
-  fi
-  ln -s "${target}" "${dest}"
-}
-
-install_pre_push() {
-  local repo_hook="${ROOT}/.githooks/pre-push"
-  local configured="" hooks_dir="" original=""
-  if [[ ! -x "${repo_hook}" ]]; then
-    echo "ci-local: missing executable ${repo_hook}" >&2
-    exit 1
-  fi
-  configured="$(git -C "${ROOT}" config --get core.hooksPath || true)"
-  hooks_dir="$(abs_hooks_dir "${configured}")"
-  if [[ "$(resolved_path "${hooks_dir}")" == "${ROOT}/.githooks" ]]; then
-    echo "ci-local: pre-push already runs from core.hooksPath .githooks"
-    return 0
-  fi
-  if [[ -x "${hooks_dir}/.dispatcher" && -f "${hooks_dir}/.cursor-original-hooks-path" ]]; then
-    original="$(tr -d '\r\n' < "${hooks_dir}/.cursor-original-hooks-path")"
-    if [[ -z "${original}" || ! -d "${original}" ]]; then
-      echo "ci-local: cursor hooks path has no original hooks directory" >&2
-      exit 1
-    fi
-    install_link "${original}/pre-push" "${repo_hook}"
-    if [[ ! -e "${hooks_dir}/pre-push" && ! -L "${hooks_dir}/pre-push" ]]; then
-      ln -s .dispatcher "${hooks_dir}/pre-push"
-    elif [[ -L "${hooks_dir}/pre-push" && "$(readlink "${hooks_dir}/pre-push")" == ".dispatcher" ]]; then
-      :
-    else
-      echo "ci-local: ${hooks_dir}/pre-push is not the cursor dispatcher; not replacing it" >&2
-      exit 1
-    fi
-    echo "ci-local: installed pre-push via the cursor hooks dispatcher"
-    echo "ci-local: core.hooksPath was not changed"
-    return 0
-  fi
-  install_link "${hooks_dir}/pre-push" "${repo_hook}"
-  echo "ci-local: installed pre-push in ${hooks_dir}"
-  echo "ci-local: core.hooksPath was not changed"
-}
-
-pre_push_active() {
-  local configured="" hooks_dir="" original="" repo_hook="${ROOT}/.githooks/pre-push"
-  configured="$(git -C "${ROOT}" config --get core.hooksPath || true)"
-  hooks_dir="$(abs_hooks_dir "${configured}")"
-  if [[ -d "${hooks_dir}" && "$(resolved_path "${hooks_dir}")" == "${ROOT}/.githooks" ]]; then
-    return 0
-  fi
-  if [[ -L "${hooks_dir}/pre-push" && "$(readlink "${hooks_dir}/pre-push")" == ".dispatcher" && -f "${hooks_dir}/.cursor-original-hooks-path" ]]; then
-    original="$(tr -d '\r\n' < "${hooks_dir}/.cursor-original-hooks-path")"
-    if [[ -L "${original}/pre-push" && "$(resolved_path "${original}/pre-push")" == "${repo_hook}" ]]; then
-      return 0
-    fi
-    return 1
-  fi
-  if [[ -e "${hooks_dir}/pre-push" || -L "${hooks_dir}/pre-push" ]]; then
-    if [[ "$(resolved_path "${hooks_dir}/pre-push")" == "${repo_hook}" ]]; then
-      return 0
-    fi
-  fi
-  return 1
-}
-
 reexec_clean() {
-  if [[ "${CI_LOCAL_CLEAN:-}" == "1" ]]; then
+  if [[ "${VERIFY_CLEAN:-}" == "1" ]]; then
     return 0
   fi
   if [[ -z "${HOME:-}" || -z "${PATH:-}" ]]; then
-    echo "ci-local: HOME and PATH are required" >&2
+    echo "verify: HOME and PATH are required" >&2
     exit 1
   fi
   local -a env_args=(
-    "CI_LOCAL_CLEAN=1"
+    "VERIFY_CLEAN=1"
     "PATH=${PATH}"
     "HOME=${HOME}"
     "LC_ALL=C"
@@ -212,8 +65,7 @@ reexec_clean() {
     CI RUNNER_TEMP RUNNER_OS RUNNER_TOOL_CACHE \
     XDG_CACHE_HOME \
     SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE REQUESTS_CA_BUNDLE \
-    HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy \
-    CI_LOCAL_LOCK_HELD
+    HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy
   do
     if [[ -n "${!key:-}" ]]; then
       env_args+=("${key}=${!key}")
@@ -230,7 +82,7 @@ require_clean_tree() {
   local status
   status="$(tree_status "${ROOT}")" || exit 1
   if [[ -n "${status}" ]]; then
-    echo "ci-local: refusing a dirty tree. Commit or stash changes, then retry." >&2
+    echo "verify: refusing a dirty tree. Commit or stash changes, then retry." >&2
     echo "${status}" >&2
     exit 1
   fi
@@ -240,7 +92,7 @@ ensure_pyyaml() {
   if python3 -c 'import yaml' >/dev/null 2>&1; then
     return 0
   fi
-  echo "ci-local: installing pinned PyYAML" >&2
+  echo "verify: installing pinned PyYAML" >&2
   mkdir -p "${CACHE_ROOT}"
   if (
     cd "${ROOT}" &&
@@ -263,11 +115,11 @@ job_pr_evidence() {
     return 0
   fi
   if [[ "${GITHUB_EVENT_NAME:-}" != "pull_request" ]]; then
-    echo "ci-local: pr-evidence: GITHUB_ACTIONS is set but the event is not pull_request" >&2
+    echo "verify: pr-evidence: GITHUB_ACTIONS is set but the event is not pull_request" >&2
     return 1
   fi
   if [[ -z "${GITHUB_EVENT_PATH:-}" || ! -f "${GITHUB_EVENT_PATH}" ]]; then
-    echo "ci-local: pr-evidence: pull_request event file is missing" >&2
+    echo "verify: pr-evidence: pull_request event file is missing" >&2
     return 1
   fi
   (cd "${ROOT}" && python3 scripts/check-pr-evidence) || return 1
@@ -279,7 +131,7 @@ job_auth_guard() {
   local base="" approved="no" parsed=""
   if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
     if [[ -z "${GITHUB_EVENT_PATH:-}" || ! -f "${GITHUB_EVENT_PATH}" ]]; then
-      echo "ci-local: auth-guard: event file is missing" >&2
+      echo "verify: auth-guard: event file is missing" >&2
       return 1
     fi
     parsed="$(python3 - <<'PY'
@@ -301,14 +153,14 @@ sys.stdout.write(base + "\n")
 sys.stdout.write("yes\n" if "auth-change-approved-by-joe" in labels else "no\n")
 PY
 )" || {
-      echo "ci-local: auth-guard: could not read the pull request base from the event" >&2
+      echo "verify: auth-guard: could not read the pull request base from the event" >&2
       return 1
     }
     base="${parsed%%$'\n'*}"
     approved="${parsed##*$'\n'}"
   else
     if ! git -C "${ROOT}" rev-parse --verify --quiet origin/main >/dev/null; then
-      echo "ci-local: auth-guard: origin/main is not available; fetch it and retry" >&2
+      echo "verify: auth-guard: origin/main is not available; fetch it and retry" >&2
       return 1
     fi
     base="origin/main"
@@ -326,7 +178,8 @@ job_workflow_policy() {
     cd "${ROOT}" &&
       scripts/check-workflow-policy \
         --repository feocco/homelab-config \
-        --deploy-workflow .github/workflows/deploy.yml &&
+        --deploy-workflow .github/workflows/deploy.yml \
+        --deploy-workflow .github/workflows/authentik-service-accounts.yml &&
       scripts/tests/check-workflow-policy &&
       scripts/tests/check-route-auth &&
       scripts/tests/check-idp-isolation
@@ -365,7 +218,7 @@ print(event.get("before") or "")')" || return 1
     printf '%s\n' "origin/main"
     return
   fi
-  echo "ci-local: public-content: origin/main is not available; fetch it and retry" >&2
+  echo "verify: public-content: origin/main is not available; fetch it and retry" >&2
   return 1
 }
 
@@ -378,7 +231,7 @@ ensure_gitleaks() {
     return 0
   fi
   if [[ "$(uname -s)" != "Linux" || "$(uname -m)" != "x86_64" ]]; then
-    echo "ci-local: gitleaks ${version} is pinned for linux/x86_64 (this host is $(uname -s)/$(uname -m))" >&2
+    echo "verify: gitleaks ${version} is pinned for linux/x86_64 (this host is $(uname -s)/$(uname -m))" >&2
     return 1
   fi
   local tmp
@@ -423,7 +276,7 @@ EXPECTED = {
     },
     ".github/workflows/workflow-policy.yml": {
         "validate": ("workflow-policy", "Validate workflow policy"),
-        "drift-guard": ("drift-guard", "Local CI drift guard"),
+        "drift-guard": ("drift-guard", "Verify drift guard"),
     },
     ".github/workflows/deploy-tooling.yml": {
         "validate": ("deploy-tooling", "Validate deploy tooling"),
@@ -454,7 +307,7 @@ def scan(root: Path) -> list[str]:
             findings.append(f"{relative} has no jobs mapping")
             continue
         for job_id, (local_job, display) in jobs.items():
-            expected_run = f"scripts/ci-local {local_job}"
+            expected_run = f"scripts/verify --job {local_job}"
             job = workflow_jobs.get(job_id)
             if not isinstance(job, dict):
                 findings.append(f"{relative} is missing job {job_id}")
@@ -499,21 +352,6 @@ def require_finding(root: Path, needle: str, label: str) -> str | None:
 
 
 def self_test(root: Path) -> int:
-    script = (root / "scripts" / "ci-local").read_text(encoding="utf-8")
-    stamp = ".ci-local-" + "passed"
-    marker = "CI_" + "PASSED"
-    if stamp in script or marker in script:
-        print("self-test: cache must not be a repo-local stamp", file=sys.stderr)
-        return 1
-    if '${XDG_CACHE_HOME:-${HOME}/.cache}/homelab-ci-local' not in script:
-        print("self-test: cache directory is not outside the repo", file=sys.stderr)
-        return 1
-    if "Residual risk" not in script:
-        print("self-test: document the cache residual risk", file=sys.stderr)
-        return 1
-    if "GITHUB_ACTIONS" not in script:
-        print("self-test: GitHub Actions must ignore the cache", file=sys.stderr)
-        return 1
     findings = scan(root)
     if findings:
         print("self-test: real workflows failed the drift scan:", file=sys.stderr)
@@ -521,7 +359,7 @@ def self_test(root: Path) -> int:
         return 1
     gates_rel = ".github/workflows/gates.yml"
     original = (root / gates_rel).read_text(encoding="utf-8")
-    run_line = "        run: scripts/ci-local pr-evidence\n"
+    run_line = "        run: scripts/verify --job pr-evidence\n"
     if original.count(run_line) != 1:
         print("self-test: expected one pr-evidence run line to mutate", file=sys.stderr)
         return 1
@@ -529,7 +367,7 @@ def self_test(root: Path) -> int:
         (
             "suffix",
             "&& true",
-            original.replace(run_line, "        run: scripts/ci-local pr-evidence && true\n", 1),
+            original.replace(run_line, "        run: scripts/verify --job pr-evidence && true\n", 1),
         ),
         (
             "extra step",
@@ -565,7 +403,7 @@ def self_test(root: Path) -> int:
             if error:
                 print(error, file=sys.stderr)
                 return 1
-    print("ci-local drift self-test passed")
+    print("verify drift self-test passed")
     return 0
 
 
@@ -575,10 +413,10 @@ def main() -> int:
     if mode == "scan":
         findings = scan(root)
         if findings:
-            print("ci-local drift-guard failed:", file=sys.stderr)
+            print("verify drift-guard failed:", file=sys.stderr)
             print("\n".join(findings), file=sys.stderr)
             return 1
-        print("ci-local drift-guard passed")
+        print("verify drift-guard passed")
         return 0
     if mode == "self-test":
         return self_test(root)
@@ -602,8 +440,8 @@ self_test() {
   local tmp status
   tmp="$(mktemp -d)"
   git -C "${tmp}" init -q
-  git -C "${tmp}" config user.email "ci-local@example.com"
-  git -C "${tmp}" config user.name "ci-local"
+  git -C "${tmp}" config user.email "verify@example.com"
+  git -C "${tmp}" config user.name "verify"
   echo a > "${tmp}/a"
   git -C "${tmp}" add a
   git -C "${tmp}" commit -qm init
@@ -620,7 +458,7 @@ self_test() {
     echo "self-test: dirty temp repo reported clean" >&2
     return 1
   fi
-  echo "ci-local self-test passed"
+  echo "verify self-test passed"
 }
 
 known_job() {
@@ -636,7 +474,7 @@ known_job() {
 run_jobs() {
   local job
   for job in "$@"; do
-    echo "ci-local: run ${job}" >&2
+    echo "verify: run ${job}" >&2
     case "${job}" in
       pr-evidence) job_pr_evidence || return 1 ;;
       auth-guard) job_auth_guard || return 1 ;;
@@ -645,53 +483,24 @@ run_jobs() {
       public-content) job_public_content || return 1 ;;
       drift-guard) job_drift_guard || return 1 ;;
       *)
-        echo "ci-local: unknown job ${job}" >&2
+        echo "verify: unknown job ${job}" >&2
         return 2
         ;;
     esac
-    echo "ci-local: ${job} passed" >&2
+    echo "verify: ${job} passed" >&2
   done
 }
 
-cache_file_for() {
-  local tree="$1" id="$2"
-  printf '%s\n' "${CACHE_ROOT}/results/${tree}/${id}"
-}
-
-cache_id_for() {
-  if [[ "$#" -eq "${#RUN_JOBS[@]}" ]]; then
-    printf 'all\n'
-  else
-    printf '%s\n' "$1"
-  fi
-}
-
-cache_enabled() {
-  [[ "${GITHUB_ACTIONS:-}" != "true" ]]
-}
-
-cache_hit() {
-  local path="$1" tree="$2" id="$3" line
-  [[ -f "${path}" ]] || return 1
-  line="$(cat "${path}")"
-  [[ "${line}" == "version=1"$'\n'"tree=${tree}"$'\n'"jobs=${id}"$'\n'"result=pass" ]]
-}
-
-write_cache() {
-  local path="$1" tree="$2" id="$3" tmp
-  mkdir -p "$(dirname "${path}")"
-  tmp="$(mktemp "${path}.XXXXXX")"
-  printf 'version=1\ntree=%s\njobs=%s\nresult=pass\n' "${tree}" "${id}" > "${tmp}"
-  mv "${tmp}" "${path}"
-}
-
 main() {
-  if [[ "${1:-}" == "--install" ]]; then
-    install_pre_push
-    exit 0
-  fi
   reexec_clean "$@"
-  CACHE_ROOT="${XDG_CACHE_HOME:-${HOME}/.cache}/homelab-ci-local"
+  CACHE_ROOT="${XDG_CACHE_HOME:-${HOME}/.cache}/homelab-verify"
+  if [[ "${1:-}" == "--job" ]]; then
+    if [[ "$#" -ne 2 ]]; then
+      echo "verify: --job takes one job name" >&2
+      exit 2
+    fi
+    shift
+  fi
   case "${1:-}" in
     -h|--help)
       usage
@@ -708,18 +517,18 @@ main() {
     "")
       ;;
     -*)
-      echo "ci-local: unknown option ${1}" >&2
+      echo "verify: unknown option ${1}" >&2
       usage >&2
       exit 2
       ;;
     *)
       if ! known_job "$1"; then
-        echo "ci-local: unknown job $1" >&2
+        echo "verify: unknown job $1" >&2
         usage >&2
         exit 2
       fi
       if [[ "$#" -ne 1 ]]; then
-        echo "ci-local: pass one job or none" >&2
+        echo "verify: pass one job or none" >&2
         exit 2
       fi
       ;;
@@ -732,40 +541,14 @@ main() {
   else
     jobs=("$1")
   fi
-  local tree id path
+  local tree
   tree="$(git -C "${ROOT}" rev-parse 'HEAD^{tree}')" || exit 1
-  id="$(cache_id_for "${jobs[@]}")"
-  path="$(cache_file_for "${tree}" "${id}")"
-  mkdir -p "${CACHE_ROOT}"
-  if [[ "${CI_LOCAL_LOCK_HELD:-}" != "1" ]]; then
-    exec 9>"${CACHE_ROOT}/run.lock"
-    flock 9
-    export CI_LOCAL_LOCK_HELD=1
-  fi
-  if cache_enabled && cache_hit "${path}" "${tree}" "${id}"; then
-    echo "ci-local: cache hit ${tree} ${id}" >&2
-    echo "ci-local: passed on ${tree}"
-    exit 0
-  fi
-  echo "ci-local: tree ${tree}" >&2
+  echo "verify: tree ${tree}" >&2
   if ! run_jobs "${jobs[@]}"; then
-    echo "ci-local: failed on ${tree}" >&2
+    echo "verify: failed on ${tree}" >&2
     exit 1
   fi
-  if cache_enabled; then
-    write_cache "${path}" "${tree}" "${id}"
-  fi
-  local hooks_path=""
-  hooks_path="$(git -C "${ROOT}" config --get core.hooksPath || true)"
-  case "${hooks_path}" in
-    .githooks|*/.githooks) ;;
-    *)
-      if [[ "${GITHUB_ACTIONS:-}" != "true" ]] && ! pre_push_active; then
-        echo "ci-local: note: git pre-push is inactive until you run: scripts/ci-local --install" >&2
-      fi
-      ;;
-  esac
-  echo "ci-local: passed on ${tree}"
+  echo "verify: passed on ${tree}"
 }
 
 main "$@"

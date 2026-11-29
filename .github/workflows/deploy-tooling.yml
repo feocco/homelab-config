@@ -1,8 +1,6 @@
 name: Deploy Tooling
 
 # Offline suite only. Live tailnet checks are deploy-tooling-live.yml.
-# The only run step delegates to scripts/ci-local, which re-execs in a
-# scrubbed environment and runs the offline deploy-tooling suite.
 on:
   pull_request:
   push:
@@ -25,4 +23,4 @@ jobs:
           python-version: "3.14"
 
       - name: Run deploy-tooling
-        run: scripts/ci-local deploy-tooling
+        run: scripts/verify --job deploy-tooling

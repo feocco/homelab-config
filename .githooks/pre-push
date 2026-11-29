@@ -1,38 +1,11 @@
 #!/usr/bin/env bash
-# Reject a push unless scripts/ci-local passes.
-# Enable once per clone: scripts/ci-local --install
-# or: git config core.hooksPath .githooks
-# This hook does not run for ManagePullRequest or gh pr create.
 set -euo pipefail
-
-# git may invoke this file through a symlink (.git/hooks or a dispatcher).
-SOURCE="${BASH_SOURCE[0]}"
-while [[ -L "${SOURCE}" ]]; do
-  DIR="$(cd "$(dirname "${SOURCE}")" && pwd)"
-  LINK="$(readlink "${SOURCE}")"
-  if [[ "${LINK}" != /* ]]; then
-    SOURCE="${DIR}/${LINK}"
-  else
-    SOURCE="${LINK}"
-  fi
+source="${BASH_SOURCE[0]}"
+while [[ -L "${source}" ]]; do
+  dir="$(cd "$(dirname "${source}")" && pwd)"
+  link="$(readlink "${source}")"
+  [[ "${link}" == /* ]] && source="${link}" || source="${dir}/${link}"
 done
-ROOT="$(cd "$(dirname "${SOURCE}")/.." && pwd)"
-
-saw=0
-delete_only=1
-while read -r local_ref local_sha remote_ref remote_sha; do
-  if [[ -z "${local_ref}" ]]; then
-    continue
-  fi
-  saw=1
-  if [[ "${local_sha}" != 0000000000000000000000000000000000000000 ]]; then
-    delete_only=0
-  fi
-done
-
-if [[ "${saw}" -eq 1 && "${delete_only}" -eq 1 ]]; then
-  echo "pre-push: branch delete only; skipping ci-local" >&2
-  exit 0
-fi
-
-exec "${ROOT}/scripts/ci-local"
+root="$(cd "$(dirname "${source}")/.." && pwd)"
+cd "${root}"
+exec python3 "${root}/.cursor/hooks/pre-pr-gate" --pre-push

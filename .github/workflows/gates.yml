@@ -2,8 +2,6 @@ name: Gates
 
 # Vendored from feocco/eng-gates: a public repo cannot call a reusable
 # workflow in a private repo. Keep scripts/check-pr-evidence in sync.
-# The only run step in each job is scripts/ci-local. That script re-execs
-# in a scrubbed environment and runs the checks this file used to inline.
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened, ready_for_review, labeled, unlabeled]
@@ -19,7 +17,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
       - name: Run pr-evidence
-        run: scripts/ci-local pr-evidence
+        run: scripts/verify --job pr-evidence
 
   auth-guard:
     name: Auth guard
@@ -34,4 +32,4 @@ jobs:
         with:
           python-version: "3.14"
       - name: Run auth-guard
-        run: scripts/ci-local auth-guard
+        run: scripts/verify --job auth-guard

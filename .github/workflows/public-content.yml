@@ -2,9 +2,6 @@ name: Public Content
 
 # This repo is public. Fail fast when a change adds a secret, a public IP, a
 # personal email or name, or a new internet-facing hostname.
-# The only run step delegates to scripts/ci-local, which selects the same git
-# range this job used to compute, runs the pinned gitleaks release, and runs
-# the public-content checks. The step sets no extra environment.
 on:
   pull_request:
   push:
@@ -25,4 +22,4 @@ jobs:
           fetch-depth: 0
 
       - name: Run public-content
-        run: scripts/ci-local public-content
+        run: scripts/verify --job public-content
