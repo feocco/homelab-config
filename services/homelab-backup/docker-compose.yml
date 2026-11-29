@@ -8,13 +8,16 @@ services:
       - "${HOST_BIND_ADDR:-127.0.0.1}:${BACKUP_HTTP_PORT:-8108}:${BACKUP_HTTP_PORT:-8108}"
     env_file:
       - .env
+    environment:
+      BACKUP_STORES_FILE: /src/stores.json
     command:
       - python
-      - /app/backup.py
+      - /src/backup.py
       - serve
     volumes:
-      - ./backup.py:/app/backup.py:ro
-      - ./stores.json:/app/stores.json:ro
+      # Mount the directory, not single files: the deploy sync re-extracts files
+      # (new inodes), which leaves single-file bind mounts stale or unreadable.
+      - .:/src:ro
       - ./data:/app/data
       # Postgres dumps run `docker exec <db> pg_dump` and restore drills start
       # a scratch Postgres with no network, both through the Docker API.
