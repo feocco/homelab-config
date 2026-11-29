@@ -234,12 +234,14 @@ def preflight_gate_errors(deploy_text: str) -> list[str]:
         errors.append("deploy.yml must keep its self-hosted deploy jobs")
     for name, job in sorted(deploy_jobs.items()):
         needs = job.get("needs") or []
-        if "preflight" not in ([needs] if isinstance(needs, str) else list(needs)):
-            errors.append(f"deploy.yml {name} must need the preflight job")
+        needed = [needs] if isinstance(needs, str) else list(needs)
+        for required in ("preflight", "require-main"):
+            if required not in needed:
+                errors.append(f"deploy.yml {name} must need the {required} job")
         if STATUS_OVERRIDE.search(str(job.get("if", ""))):
             errors.append(
                 f"deploy.yml {name} must not use always(), failure(), or cancelled(); "
-                "it would deploy after a failed preflight"
+                "it would deploy after a failed preflight or require-main"
             )
     return errors
 
@@ -270,8 +272,14 @@ PREFLIGHT_BYPASSES = (
     (
         "deploy-nasfeo no longer needs preflight",
         "deploy-nasfeo",
-        "    needs: preflight\n",
-        "",
+        "    needs: [preflight, require-main]\n",
+        "    needs: [require-main]\n",
+    ),
+    (
+        "deploy-macmini no longer needs require-main",
+        "deploy-macmini",
+        "    needs: [preflight, require-main]\n",
+        "    needs: [preflight]\n",
     ),
     (
         "the preflight job sets continue-on-error",
@@ -310,9 +318,14 @@ if accepted_bypasses:
     )
 
 offline_workflow = (REPO_DIR / ".github" / "workflows" / "deploy-tooling.yml").read_text()
-if "test-deploy-tooling --offline" not in offline_workflow:
+verify_text = (REPO_DIR / "scripts" / "verify").read_text()
+if "scripts/verify --job deploy-tooling" not in offline_workflow:
     raise AssertionError(
-        "GitHub-hosted Deploy Tooling must run scripts/test-deploy-tooling --offline"
+        "GitHub-hosted Deploy Tooling must run scripts/verify deploy-tooling"
+    )
+if "test-deploy-tooling --offline" not in verify_text:
+    raise AssertionError(
+        "scripts/verify deploy-tooling must run scripts/test-deploy-tooling --offline"
     )
 if "self-hosted" in offline_workflow:
     raise AssertionError("offline Deploy Tooling must stay on GitHub-hosted runners")
@@ -376,13 +389,19 @@ if not action_refs or any(
     raise AssertionError("Workflow Policy actions must be pinned to full commit SHAs")
 if "runs-on: ubuntu-latest" not in gate_text or "runs-on: self-hosted" in gate_text:
     raise AssertionError("Workflow Policy must use GitHub-hosted runners only")
-if "--deploy-workflow .github/workflows/deploy.yml" not in gate_text:
-    raise AssertionError("Workflow Policy must explicitly identify deploy.yml")
+if "scripts/verify --job workflow-policy" not in gate_text:
+    raise AssertionError("Workflow Policy must run scripts/verify workflow-policy")
+if "--deploy-workflow .github/workflows/deploy.yml" not in verify_text:
+    raise AssertionError(
+        "scripts/verify workflow-policy must explicitly identify deploy.yml"
+    )
 if (
-    "python -m pip install --require-hashes "
+    "python3 -m pip install --require-hashes "
     "-r scripts/requirements-workflow-policy.txt"
-) not in gate_text:
-    raise AssertionError("Workflow Policy must install PyYAML with --require-hashes")
+) not in verify_text:
+    raise AssertionError(
+        "scripts/verify must install PyYAML with --require-hashes"
+    )
 
 requirements_text = (
     REPO_DIR / "scripts" / "requirements-workflow-policy.txt"
@@ -445,8 +464,9 @@ for case, (with_block, should_pass) in cases.items():
         if "[persist-credentials]" in unlisted.stdout + unlisted.stderr:
             raise AssertionError("persist-credentials rule must apply only to listed workflows")
 
-if "--no-persisted-credentials .github/workflows/authentik-service-accounts.yml" not in gate_text:
-    raise AssertionError("Workflow Policy must hold authentik-service-accounts.yml to persist-credentials: false")
+verify_text = (REPO_DIR / "scripts" / "verify").read_text()
+if "--no-persisted-credentials .github/workflows/authentik-service-accounts.yml" not in verify_text:
+    raise AssertionError("scripts/verify workflow-policy must hold authentik-service-accounts.yml to persist-credentials: false")
 real = subprocess.run(
     [sys.executable, str(VALIDATOR), "--workflows-dir", str(REPO_DIR / ".github" / "workflows"),
      "--repository", "feocco/homelab-config",

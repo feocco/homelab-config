@@ -56,6 +56,7 @@ Forward-auth rules:
 ## Services using forward auth
 
 - `fleet-catchup`
+- `homelab-functions`
 - `honeymoon-planner`
 - `waiting`
 

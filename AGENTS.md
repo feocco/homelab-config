@@ -49,6 +49,28 @@
 - Do not hand-write changelog entries. Put one `Changelog:` line in the PR;
   the generator in `feocco/homelab-changelog` builds the changelog from it.
 
+## Pre-PR checks
+
+- `scripts/verify` runs the checks CI runs. With no arguments it runs every
+  local job: drift-guard, pr-evidence fixtures, workflow-policy,
+  public-content, and deploy-tooling (`scripts/test-deploy-tooling
+  --offline`). `--job NAME` runs one, `--list` prints them. It refuses a
+  dirty tree. auth-guard runs in CI only, because it needs the PR base and
+  Joe's label.
+- Each required CI job's only `run` step is `scripts/verify --job NAME`, so
+  CI and local cannot drift. `scripts/verify --job drift-guard` fails if
+  that stops being true or a required check is renamed.
+- `.cursor/hooks.json` and `.cursor/hooks/pre-pr-gate` come from
+  `feocco/eng-gates`, pinned in `.cursor/hooks/eng-gates.lock`. Do not edit
+  them here; change eng-gates and sync. The `Hook pin` job fails on drift.
+  Before `git push` or `gh pr create` in a Cursor session, the hook runs
+  `scripts/verify` on the committed tree (cached by tree hash) and, for
+  `gh pr create`, `scripts/check-pr-evidence --body-file`. Write the PR body
+  to a file and pass `--body-file`. Required GitHub checks stay the real
+  gate.
+- `scripts/install-hooks` opts a clone into the same gate as a git pre-push
+  hook, including through Cursor's git hook dispatcher.
+
 ## Agent Workflows
 
 - Before service discovery, deploy planning, or source-of-truth questions, run
