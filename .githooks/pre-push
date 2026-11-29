@@ -1,9 +1,22 @@
 #!/usr/bin/env bash
 # Reject a push unless scripts/ci-local passes.
-# Enable once per clone: git config core.hooksPath .githooks
+# Enable once per clone: scripts/ci-local --install
+# or: git config core.hooksPath .githooks
+# This hook does not run for ManagePullRequest or gh pr create.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# git may invoke this file through a symlink (.git/hooks or a dispatcher).
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "${SOURCE}" ]]; do
+  DIR="$(cd "$(dirname "${SOURCE}")" && pwd)"
+  LINK="$(readlink "${SOURCE}")"
+  if [[ "${LINK}" != /* ]]; then
+    SOURCE="${DIR}/${LINK}"
+  else
+    SOURCE="${LINK}"
+  fi
+done
+ROOT="$(cd "$(dirname "${SOURCE}")/.." && pwd)"
 
 saw=0
 delete_only=1

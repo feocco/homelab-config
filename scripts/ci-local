@@ -5,6 +5,7 @@
 #   scripts/ci-local --list       print job names
 #   scripts/ci-local <job>        run one job
 #   scripts/ci-local --self-test  drift, dirty-tree, and cache-location checks
+#   scripts/ci-local --install    wire .githooks/pre-push into git's hook path
 #
 # Jobs: pr-evidence (fixture suite, plus the PR body when GitHub Actions
 # provides a pull_request event), auth-guard, workflow-policy, deploy-tooling
@@ -59,12 +60,17 @@ RUN_JOBS=(
 
 usage() {
   cat <<'EOF'
-Usage: scripts/ci-local [--list|--self-test|<job>]
+Usage: scripts/ci-local [--list|--self-test|--install|<job>]
 
   (no args)     Run every local job. Refuses a dirty tree.
   --list        Print job names, one per line.
   --self-test   Check the drift scanner, dirty-tree detection, and that the
                 cache is not a repo-local stamp.
+  --install     Wire .githooks/pre-push into the hook path git will run.
+                Does not change core.hooksPath. When that path is Cursor's
+                dispatcher, link pre-push to the dispatcher and install the
+                repo hook where the dispatcher chains. This is a git pre-push
+                hook only. It does not run for gh pr create or ManagePullRequest.
   <job>         Run one of: pr-evidence, auth-guard, workflow-policy,
                 deploy-tooling, public-content, drift-guard.
 
@@ -72,6 +78,114 @@ The result cache lives outside the repo and is keyed by the clean tree
 hash. GitHub Actions does not use it. A same-user process can forge a
 cache entry; that is the residual risk. There is no repo stamp file.
 EOF
+}
+
+resolved_path() {
+  local source="$1" dir link
+  while [[ -L "${source}" ]]; do
+    dir="$(cd "$(dirname "${source}")" && pwd)"
+    link="$(readlink "${source}")"
+    if [[ "${link}" != /* ]]; then
+      source="${dir}/${link}"
+    else
+      source="${link}"
+    fi
+  done
+  if [[ -d "${source}" ]]; then
+    (cd "${source}" && pwd)
+    return 0
+  fi
+  dir="$(cd "$(dirname "${source}")" && pwd)"
+  printf '%s/%s\n' "${dir}" "$(basename "${source}")"
+}
+
+abs_hooks_dir() {
+  local configured="$1" abs
+  if [[ -z "${configured}" ]]; then
+    abs="$(git -C "${ROOT}" rev-parse --git-path hooks)"
+  else
+    abs="${configured}"
+  fi
+  if [[ "${abs}" != /* ]]; then
+    abs="${ROOT}/${abs}"
+  fi
+  printf '%s\n' "${abs}"
+}
+
+install_link() {
+  local dest="$1" target="$2"
+  mkdir -p "$(dirname "${dest}")"
+  if [[ -L "${dest}" ]]; then
+    if [[ "$(resolved_path "${dest}")" == "$(resolved_path "${target}")" ]]; then
+      return 0
+    fi
+    echo "ci-local: ${dest} points elsewhere; not replacing it" >&2
+    exit 1
+  fi
+  if [[ -e "${dest}" ]]; then
+    echo "ci-local: ${dest} exists and is not the repo pre-push hook" >&2
+    exit 1
+  fi
+  ln -s "${target}" "${dest}"
+}
+
+install_pre_push() {
+  local repo_hook="${ROOT}/.githooks/pre-push"
+  local configured="" hooks_dir="" original=""
+  if [[ ! -x "${repo_hook}" ]]; then
+    echo "ci-local: missing executable ${repo_hook}" >&2
+    exit 1
+  fi
+  configured="$(git -C "${ROOT}" config --get core.hooksPath || true)"
+  hooks_dir="$(abs_hooks_dir "${configured}")"
+  if [[ "$(resolved_path "${hooks_dir}")" == "${ROOT}/.githooks" ]]; then
+    echo "ci-local: pre-push already runs from core.hooksPath .githooks"
+    return 0
+  fi
+  if [[ -x "${hooks_dir}/.dispatcher" && -f "${hooks_dir}/.cursor-original-hooks-path" ]]; then
+    original="$(tr -d '\r\n' < "${hooks_dir}/.cursor-original-hooks-path")"
+    if [[ -z "${original}" || ! -d "${original}" ]]; then
+      echo "ci-local: cursor hooks path has no original hooks directory" >&2
+      exit 1
+    fi
+    install_link "${original}/pre-push" "${repo_hook}"
+    if [[ ! -e "${hooks_dir}/pre-push" && ! -L "${hooks_dir}/pre-push" ]]; then
+      ln -s .dispatcher "${hooks_dir}/pre-push"
+    elif [[ -L "${hooks_dir}/pre-push" && "$(readlink "${hooks_dir}/pre-push")" == ".dispatcher" ]]; then
+      :
+    else
+      echo "ci-local: ${hooks_dir}/pre-push is not the cursor dispatcher; not replacing it" >&2
+      exit 1
+    fi
+    echo "ci-local: installed pre-push via the cursor hooks dispatcher"
+    echo "ci-local: core.hooksPath was not changed"
+    return 0
+  fi
+  install_link "${hooks_dir}/pre-push" "${repo_hook}"
+  echo "ci-local: installed pre-push in ${hooks_dir}"
+  echo "ci-local: core.hooksPath was not changed"
+}
+
+pre_push_active() {
+  local configured="" hooks_dir="" original="" repo_hook="${ROOT}/.githooks/pre-push"
+  configured="$(git -C "${ROOT}" config --get core.hooksPath || true)"
+  hooks_dir="$(abs_hooks_dir "${configured}")"
+  if [[ -d "${hooks_dir}" && "$(resolved_path "${hooks_dir}")" == "${ROOT}/.githooks" ]]; then
+    return 0
+  fi
+  if [[ -L "${hooks_dir}/pre-push" && "$(readlink "${hooks_dir}/pre-push")" == ".dispatcher" && -f "${hooks_dir}/.cursor-original-hooks-path" ]]; then
+    original="$(tr -d '\r\n' < "${hooks_dir}/.cursor-original-hooks-path")"
+    if [[ -L "${original}/pre-push" && "$(resolved_path "${original}/pre-push")" == "${repo_hook}" ]]; then
+      return 0
+    fi
+    return 1
+  fi
+  if [[ -e "${hooks_dir}/pre-push" || -L "${hooks_dir}/pre-push" ]]; then
+    if [[ "$(resolved_path "${hooks_dir}/pre-push")" == "${repo_hook}" ]]; then
+      return 0
+    fi
+  fi
+  return 1
 }
 
 reexec_clean() {
@@ -572,6 +686,10 @@ write_cache() {
 }
 
 main() {
+  if [[ "${1:-}" == "--install" ]]; then
+    install_pre_push
+    exit 0
+  fi
   reexec_clean "$@"
   CACHE_ROOT="${XDG_CACHE_HOME:-${HOME}/.cache}/homelab-ci-local"
   case "${1:-}" in
@@ -642,8 +760,8 @@ main() {
   case "${hooks_path}" in
     .githooks|*/.githooks) ;;
     *)
-      if [[ "${GITHUB_ACTIONS:-}" != "true" ]]; then
-        echo "ci-local: note: git pre-push is inactive until you run: git config core.hooksPath .githooks" >&2
+      if [[ "${GITHUB_ACTIONS:-}" != "true" ]] && ! pre_push_active; then
+        echo "ci-local: note: git pre-push is inactive until you run: scripts/ci-local --install" >&2
       fi
       ;;
   esac
