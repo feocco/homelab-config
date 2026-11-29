@@ -31,8 +31,6 @@ FORCE="false"
 PRIVATE_KEYS=(
   "macmini|caddy|CADDY_ACME_EMAIL|Let's Encrypt / ACME registration email"
   "macmini|authentik|AUTHENTIK_BOOTSTRAP_EMAIL|Initial Authentik admin email"
-  "macmini|authentik|HOMELAB_OWNER_EMAIL|Email of the Authentik user in the homelab-owners group"
-  "macmini|mealie-planner|HOUSEHOLD_LOCATION|City, ST used for weather-aware meal planning"
   "macmini|mealie|DEFAULT_EMAIL|Initial Mealie admin email"
   "macmini|homelab-functions|HA_NOTIFY_JOE_SERVICE|Home Assistant notify.* entity for Joe's phone"
   "macmini|homelab-functions|HA_NOTIFY_JESS_SERVICE|Home Assistant notify.* entity for Jess's phone"
