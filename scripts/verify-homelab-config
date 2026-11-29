@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import sys
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Callable
+
+REPO = Path(__file__).resolve().parents[1]
+AUTHENTIK_HOST = "auth.home.feocco.com"
+AUTHENTIK_AUTHS = {"authentik_forward_auth", "authentik_oidc"}
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+PROBE_PATH = "/"
+
+
+@dataclass(frozen=True)
+class Route:
+    service: str
+    hostname: str
+    auth: str
+    health_url: str
+    auth_url: str
+    bypass: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Check:
+    kind: str
+    service: str
+    hostname: str
+    ok: bool
+    status: int | None
+    location: str
+    error: str
+
+
+def load_catalog(repo: Path) -> Any:
+    path = repo / "scripts" / "lib" / "homelab_catalog.py"
+    spec = importlib.util.spec_from_file_location("homelab_catalog", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def path_is_bypass(path: str, patterns: tuple[str, ...] | list[str]) -> bool:
+    for pattern in patterns:
+        if pattern.endswith("/*"):
+            if path.startswith(pattern[:-1]):
+                return True
+        elif path == pattern:
+            return True
+    return False
+
+
+def load_routes(repo: Path) -> list[Route]:
+    catalog = load_catalog(repo)
+    routes: list[Route] = []
+    for entry in catalog.route_entries(repo):
+        if entry.get("redirect_to"):
+            continue
+        service = str(entry["service"])
+        ops = catalog.parse_simple_yaml(repo / "services" / service / "ops.yaml")
+        health_path = str(ops.get("health_path") or "")
+        hostname = str(entry["hostname"])
+        auth = str(entry.get("auth") or "")
+        bypass = tuple(str(item) for item in entry.get("auth_bypass_paths") or [])
+        origin = f"https://{hostname}" if entry.get("https") is True else ""
+        health_url = ""
+        if origin and health_path:
+            if not health_path.startswith("/"):
+                health_path = "/" + health_path
+            health_url = origin + health_path
+        routes.append(
+            Route(
+                service=service,
+                hostname=hostname,
+                auth=auth,
+                health_url=health_url,
+                auth_url=(origin + PROBE_PATH) if origin else "",
+                bypass=bypass,
+            )
+        )
+    return routes
+
+
+def authentik_probe_blocked(route: Route) -> str:
+    if route.auth not in AUTHENTIK_AUTHS:
+        return ""
+    if not route.auth_url.startswith("https://"):
+        return "Authentik route has no https origin"
+    if path_is_bypass(PROBE_PATH, route.bypass):
+        return f"{PROBE_PATH} is a forward-auth bypass"
+    return ""
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+    def http_error_301(self, req, fp, code, msg, headers):
+        return fp
+
+    http_error_302 = http_error_301
+    http_error_303 = http_error_301
+    http_error_307 = http_error_301
+    http_error_308 = http_error_301
+
+
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+
+
+def fetch(url: str, timeout: float = 10.0) -> tuple[int | None, str, str]:
+    request = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"Accept": "*/*", "User-Agent": "verify-homelab-config"},
+    )
+    try:
+        with OPENER.open(request, timeout=timeout) as response:
+            status = getattr(response, "status", None) or response.getcode()
+            location = response.headers.get("Location") or ""
+            return int(status), location, ""
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers.get("Location") or "", ""
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return None, "", str(exc)
+
+
+def location_is_authentik(location: str, request_url: str) -> bool:
+    if not location:
+        return False
+    absolute = urllib.parse.urljoin(request_url, location)
+    parsed = urllib.parse.urlparse(absolute)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+    request_host = (urllib.parse.urlparse(request_url).hostname or "").lower()
+    if host == AUTHENTIK_HOST:
+        return True
+    return host == request_host and path.startswith("/outpost.goauthentik.io/")
+
+
+def evaluate(route: Route, fetch_url: Callable[[str], tuple[int | None, str, str]]) -> list[Check]:
+    checks: list[Check] = []
+    if route.health_url:
+        status, location, error = fetch_url(route.health_url)
+        checks.append(
+            Check(
+                "health",
+                route.service,
+                route.hostname,
+                error == "" and status == 200,
+                status,
+                location,
+                error,
+            )
+        )
+    if route.auth in AUTHENTIK_AUTHS and route.auth_url:
+        status, location, error = fetch_url(route.auth_url)
+        ok = (
+            error == ""
+            and status in REDIRECT_STATUSES
+            and location_is_authentik(location, route.auth_url)
+        )
+        checks.append(
+            Check(
+                "authentik_redirect",
+                route.service,
+                route.hostname,
+                ok,
+                status,
+                location,
+                error,
+            )
+        )
+    return checks
+
+
+def format_check(check: Check) -> str:
+    mark = "PASS" if check.ok else "FAIL"
+    status = "-" if check.status is None else str(check.status)
+    location = check.location or "-"
+    error = f" error={check.error}" if check.error else ""
+    return (
+        f"{mark} {check.kind} {check.service} {check.hostname} "
+        f"status={status} location={location}{error}"
+    )
+
+
+def write_transcript(evidence_dir: Path, lines: list[str]) -> Path:
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest = evidence_dir / run_id
+    dest.mkdir(parents=True, exist_ok=True)
+    path = dest / "transcript.txt"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def catalog_problems(routes: list[Route]) -> list[str]:
+    problems: list[str] = []
+    authentik = [route for route in routes if route.auth in AUTHENTIK_AUTHS]
+    present = {route.service for route in authentik}
+    for service in ("waiting", "pirate-radio"):
+        if service not in present:
+            problems.append(f"missing Authentik route for {service}")
+    for route in authentik:
+        blocked = authentik_probe_blocked(route)
+        if blocked:
+            problems.append(f"{route.service} {route.hostname}: {blocked}")
+        if not route.health_url:
+            problems.append(f"{route.service} {route.hostname}: Authentik route has no health_path")
+    if not routes:
+        problems.append("no https routes")
+    return problems
+
+
+def command_doctor(repo: Path) -> int:
+    routes = load_routes(repo)
+    for route in routes:
+        health = route.health_url or "-"
+        redirect = "yes" if route.auth in AUTHENTIK_AUTHS else "no"
+        print(
+            f"{route.service} {route.hostname} auth={route.auth or '-'} "
+            f"health={health} authentik_redirect={redirect}"
+        )
+    problems = catalog_problems(routes)
+    for problem in problems:
+        print(f"doctor: {problem}", file=sys.stderr)
+    if problems:
+        return 1
+    print(f"doctor: ok routes={len(routes)}")
+    return 0
+
+
+class FixtureHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        path = urllib.parse.urlparse(self.path).path
+        table: dict[str, tuple[int, str | None, bytes]] = {
+            "/health": (200, None, b"ok"),
+            "/gated": (302, "https://auth.home.feocco.com/if/flow/default-authentication/?next=/", b""),
+            "/oidc": (302, "https://auth.home.feocco.com/application/o/authorize/?client_id=fixture", b""),
+            "/outpost": (302, "/outpost.goauthentik.io/start?rd=/", b""),
+            "/open": (200, None, b"open"),
+            "/bad-health": (500, None, b"down"),
+            "/no-redirect": (200, None, b"app"),
+            "/evil": (302, "https://evil.example/login", b""),
+        }
+        status, location, body = table.get(path, (404, None, b"missing"))
+        self.send_response(status)
+        if location:
+            self.send_header("Location", location)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+def command_self_test(repo: Path, evidence_dir: Path) -> int:
+    problems = catalog_problems(load_routes(repo))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    lines = [f"command=scripts/verify-homelab-config self-test", f"fixture={base}"]
+    try:
+        cases = [
+            Route("gated", "fixture.example", "authentik_forward_auth", base + "/health", base + "/gated", ()),
+            Route("oidc", "fixture.example", "authentik_oidc", base + "/health", base + "/oidc", ()),
+            Route("outpost", "fixture.example", "authentik_forward_auth", base + "/health", base + "/outpost", ()),
+            Route("open", "fixture.example", "tailnet_open", base + "/health", base + "/open", ()),
+            Route("bad-health", "fixture.example", "tailnet_open", base + "/bad-health", "", ()),
+            Route("no-redirect", "fixture.example", "authentik_forward_auth", base + "/health", base + "/no-redirect", ()),
+            Route("evil", "fixture.example", "authentik_oidc", base + "/health", base + "/evil", ()),
+        ]
+        by_service: dict[str, list[Check]] = {}
+        for route in cases:
+            found = evaluate(route, fetch)
+            by_service[route.service] = found
+            lines.extend(format_check(item) for item in found)
+        expect_pass = ("gated", "oidc", "outpost", "open")
+        failed = False
+        for name in expect_pass:
+            if not by_service[name] or not all(item.ok for item in by_service[name]):
+                lines.append(f"ASSERT FAIL {name} should pass")
+                failed = True
+        if any(item.kind == "authentik_redirect" for item in by_service["open"]):
+            lines.append("ASSERT FAIL open must not require an Authentik redirect")
+            failed = True
+        health_bad = next(item for item in by_service["bad-health"] if item.kind == "health")
+        if health_bad.ok:
+            lines.append("ASSERT FAIL bad-health should fail")
+            failed = True
+        for name in ("no-redirect", "evil"):
+            redirect = next(item for item in by_service[name] if item.kind == "authentik_redirect")
+            if redirect.ok:
+                lines.append(f"ASSERT FAIL {name} redirect should fail")
+                failed = True
+        if problems:
+            failed = True
+            lines.extend(f"CATALOG FAIL {problem}" for problem in problems)
+        else:
+            lines.append("catalog: ok")
+        lines.append("self-test: fail" if failed else "self-test: ok")
+        path = write_transcript(evidence_dir, lines)
+        print("\n".join(lines))
+        print(f"evidence={path}")
+        return 1 if failed else 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def command_live(repo: Path, evidence_dir: Path) -> int:
+    routes = load_routes(repo)
+    lines = ["command=scripts/verify-homelab-config live"]
+    failed = False
+    problems = catalog_problems(routes)
+    if problems:
+        failed = True
+        lines.extend(f"CATALOG FAIL {problem}" for problem in problems)
+    checked = 0
+    for route in routes:
+        found = evaluate(route, fetch)
+        if not found:
+            lines.append(f"SKIP {route.service} {route.hostname} auth={route.auth or '-'} no health_path")
+            continue
+        checked += len(found)
+        for item in found:
+            lines.append(format_check(item))
+            if not item.ok:
+                failed = True
+    if checked == 0:
+        failed = True
+        lines.append("live: no checks")
+    lines.append("live: fail" if failed else "live: ok")
+    path = write_transcript(evidence_dir, lines)
+    print("\n".join(lines))
+    print(f"evidence={path}")
+    return 1 if failed else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Smoke-check homelab HTTPS routes.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_common(command: str) -> None:
+        item = sub.add_parser(command)
+        item.add_argument("--repo", type=Path, default=REPO)
+        item.add_argument(
+            "--evidence-dir",
+            type=Path,
+            default=REPO / "artifacts" / "verify-homelab-config",
+        )
+
+    add_common("doctor")
+    add_common("self-test")
+    add_common("live")
+    args = parser.parse_args(argv)
+    repo = args.repo.resolve()
+    evidence = args.evidence_dir if args.evidence_dir.is_absolute() else repo / args.evidence_dir
+    if args.command == "doctor":
+        return command_doctor(repo)
+    if args.command == "self-test":
+        return command_self_test(repo, evidence)
+    return command_live(repo, evidence)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

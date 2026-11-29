@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "${REPO_DIR}"
+
+require_ignored() {
+  local path="$1"
+  if ! git check-ignore -q -- "${path}"; then
+    echo "host-private identity overlays must stay untracked: ${path}" >&2
+    echo "runner copies live in \$HOME/homelab-private-config and must not be committed" >&2
+    exit 1
+  fi
+}
+
+require_ignored "hosts/macmini/private/identity.env"
+require_ignored "nested/homelab-private-config/service.env"
+
+if git check-ignore -q -- services/homepage/ops.yaml; then
+  echo "services/homepage/ops.yaml must stay tracked" >&2
+  exit 1
+fi
+
+echo "private config ignore: ok"

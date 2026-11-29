@@ -2,8 +2,6 @@
 **/.break-glass-password.txt
 **/.google-oauth-client.json
 **/.initial-local-accounts.json
-# Host-private identity overlays used by render-service-env. Keep these on the
-# runners under $HOME/homelab-private-config/; never commit them.
 hosts/*/private/
 **/homelab-private-config/
 **/__pycache__/
@@ -19,3 +17,4 @@ docs/generated/*
 .site/
 services/caddy/Caddyfile
 .homelab-deploy-state/
+artifacts/
