@@ -150,6 +150,7 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-blackbox-targets offline
   run_check check-homelab-backup offline
   run_check check-nas-bind-dirs offline
+  run_check check-no-file-binds offline
   run_check check-sre-suppressions offline
 fi
 
