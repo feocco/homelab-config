@@ -40,7 +40,10 @@ Forward-auth rules:
   back to a default user.
 - Isolation: a forward-auth app publishes ports only on literal `127.0.0.1`,
   never uses `network_mode`, and sits alone on its Compose project network, so
-  nothing but Caddy can reach it and set headers. `scripts/tests/check-idp-isolation`
+  nothing but Caddy can reach it and set headers. That project network may
+  declare an explicit IPAM subnet in `10.87.0.0/16` (one `/24` per service)
+  when Docker's default address pools cannot allocate another auto network;
+  it must not join an external or shared network. `scripts/tests/check-idp-isolation`
   enforces this for every service listed below.
 - A forged client `X-Authentik-Username` is stripped by Caddy; this is verified
   live on each new forward-auth route.

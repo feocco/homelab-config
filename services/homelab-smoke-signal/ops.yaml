@@ -8,8 +8,7 @@ container: homelab-smoke-signal
 http_port: 8095
 port_env: SERVICE_PORT
 health_path: /health
-live_base_url: http://192.168.1.191:8095
-skip_until: 2026-11-30
+live_base_url: http://nasfeo.taildf3445.ts.net:8095
 monitoring: false
 sre: false
 dashboard_name: Smoke Signal
