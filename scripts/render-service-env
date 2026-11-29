@@ -29,8 +29,11 @@ Actions secrets. Lookup order for non-secret keys (first hit wins):
 
   1. $HOMELAB_PRIVATE_CONFIG_DIR/<host>/<service>.env
      (default: $HOME/homelab-private-config/<host>/<service>.env)
-  2. hosts/<host>/<service>.env.config
-  3. services/<service>/.env.config
+  2. $HOMELAB_PRIVATE_CONFIG_DIR/<host>/shared.env, one value for every
+     service that declares the key. It never adds keys: a service gets a
+     shared value only for a key its own config already declares.
+  3. hosts/<host>/<service>.env.config
+  4. services/<service>/.env.config
 
 Values are never printed.
 EOF
@@ -157,6 +160,7 @@ render_service() {
   host_config="$(service_secret_host_config_file "${BASE_DIR}" "${HOST}" "${service}")"
   private_root="${HOMELAB_PRIVATE_CONFIG_DIR:-${HOME}/homelab-private-config}"
   private_config="${private_root}/${HOST}/${service}.env"
+  shared_private_config="${private_root}/${HOST}/shared.env"
 
   if [[ ! -f "${shared_config}" && ! -f "${host_config}" && ! -f "${private_config}" && -z "$(service_secret_keys "${MANIFEST_FILE}" "${service}")" ]]; then
     if [[ "${ALL}" == "true" ]]; then
@@ -216,7 +220,7 @@ render_service() {
 
   while IFS= read -r key; do
     [[ -n "${key}" ]] || continue
-    if ! value="$(env_value_from_files "${key}" "${private_config}" "${host_config}" "${shared_config}")"; then
+    if ! value="$(env_value_from_files "${key}" "${private_config}" "${shared_private_config}" "${host_config}" "${shared_config}")"; then
       echo "Missing ${key} in env config for ${service} on ${HOST}" >&2
       exit 2
     fi

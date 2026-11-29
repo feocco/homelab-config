@@ -412,6 +412,7 @@ def route_entries(base_dir: pathlib.Path, host: str | None = None) -> list[dict[
                         ]
                         if isinstance(manifest.get("route_auth_bypass_paths"), list)
                         else [],
+                        "proxy_secret_env": manifest_value(manifest, "route_proxy_secret_env"),
                     }
                 )
     return sorted(entries, key=lambda row: (str(row["hostname"]), str(row["service"])))
@@ -449,6 +450,9 @@ AUTHENTIK_IDENTITY_HEADERS = (
     "X-Authentik-Name",
     "X-Authentik-Uid",
 )
+# Proof for the app that a request came through Caddy's authenticated handle,
+# not straight to its port (HL-SEC-011). Caddy sets it from its environment.
+PROXY_AUTH_HEADER = "X-Homelab-Proxy-Auth"
 
 
 # Sent on every route that carries Authentik credentials (forward auth and the
@@ -457,7 +461,7 @@ AUTHENTIK_IDENTITY_HEADERS = (
 HSTS_HEADER = 'header Strict-Transport-Security "max-age=31536000"'
 
 
-def authentik_forward_auth_block(target_port: Any, bypass_paths: list[str]) -> str:
+def authentik_forward_auth_block(target_port: Any, bypass_paths: list[str], proxy_secret_env: str = "") -> str:
     """Caddy directives for the Authentik embedded outpost (forward auth).
 
     Client-supplied identity headers are always stripped first, so the app only
@@ -466,10 +470,15 @@ def authentik_forward_auth_block(target_port: Any, bypass_paths: list[str]) -> s
     identity headers. After forward auth succeeds, the caller's Authorization
     header (a service account's app password) is dropped so the app never
     receives it; bypass paths keep it because their apps check bearer tokens.
+
+    Client copies of the proxy-auth header are stripped too. With
+    proxy_secret_env set, only the authenticated handle adds it, from Caddy's
+    environment, after forward_auth succeeds (request_header runs after
+    forward_auth in Caddy's directive order).
     """
     upstream = f"reverse_proxy host.docker.internal:{target_port}"
     lines = [f"\t{HSTS_HEADER}"]
-    lines += [f"\trequest_header -{header}" for header in AUTHENTIK_IDENTITY_HEADERS]
+    lines += [f"\trequest_header -{header}" for header in (*AUTHENTIK_IDENTITY_HEADERS, PROXY_AUTH_HEADER)]
     if bypass_paths:
         lines += [
             f"\t@idp_bypass path {' '.join(bypass_paths)}",
@@ -488,6 +497,7 @@ def authentik_forward_auth_block(target_port: Any, bypass_paths: list[str]) -> s
         "\t\t\ttrusted_proxies private_ranges",
         "\t\t}",
         "\t\trequest_header -Authorization",
+        *([f"\t\trequest_header {PROXY_AUTH_HEADER} {{env.{proxy_secret_env}}}"] if proxy_secret_env else []),
         f"\t\t{upstream}",
         "\t}",
     ]
@@ -509,6 +519,7 @@ CADDY_LOG_REDACTION = [
         for segment in CADDY_REDACTED_LINK_SEGMENTS
     ),
     "\t\t\trequest>headers>Referer delete",
+    f"\t\t\trequest>headers>{PROXY_AUTH_HEADER} delete",
     "\t\t}",
     "\t}",
 ]
@@ -538,7 +549,11 @@ def caddy_config(base_dir: pathlib.Path, host: str | None = None) -> str:
         if redirect_to:
             route_action = f"\tredir {redirect_to.rstrip('/')}{{uri}} 308"
         elif entry.get("auth") == "authentik_forward_auth":
-            route_action = authentik_forward_auth_block(target_port, entry.get("auth_bypass_paths") or [])
+            route_action = authentik_forward_auth_block(
+                target_port,
+                entry.get("auth_bypass_paths") or [],
+                str(entry.get("proxy_secret_env") or ""),
+            )
         elif entry.get("auth") == "idp":
             route_action = f"\t{HSTS_HEADER}\n\treverse_proxy host.docker.internal:{target_port}"
         else:
