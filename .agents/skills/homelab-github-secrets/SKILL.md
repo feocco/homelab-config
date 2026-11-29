@@ -13,9 +13,8 @@ runtime config in git.
 - `.env.example` documents the runtime keys a service expects.
 - `<service>/.env.config` stores tracked non-secret runtime values such as
   ports, local service URLs, paths, cooldowns, log levels, and booleans.
-- `service-secrets.yaml` is the source of truth only for keys managed through
-  GitHub Actions secrets, such as tokens, credentials, and private external
-  URLs.
+- Follow `AGENTS.md` for `optional_env`, required `env:` keys, and identity
+  fingerprints in `$HOME/homelab-private-config/`.
 - Ignored service `.env` files can contain local values used to upload/update
   GitHub secrets.
 - GitHub Actions secrets store the real values centrally.
@@ -47,7 +46,8 @@ services:
       - API_KEY
 ```
 
-5. Ensure the ignored local `<service>/.env` exists and contains real values for every key in `service-secrets.yaml`.
+5. Follow `AGENTS.md` for which keys need a real value in the ignored local
+   `<service>/.env`.
 6. Run:
 
 ```bash

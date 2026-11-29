@@ -170,8 +170,6 @@
   `sort` would reorder keys and make `./scripts/check-service-secrets` /
   `./scripts/generate-service-secret-workflow-env` falsely report the block as
   stale. Prefixing with `LC_ALL=C` is still fine and harmless.
-- Prefer `LC_ALL=C ./scripts/test-deploy-tooling` in docs and agent workflows
-  for consistency with older guidance.
 - The `tailscale` CLI binary must be on `PATH` for the test suite to pass:
   `./scripts/test-deploy-tooling` runs `apply-tailscale-serve --dry-run`, which
   checks `command -v tailscale` before its dry-run branch. The startup update
