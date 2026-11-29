@@ -10,3 +10,7 @@ sre: false
 route_exempt_reason: localhost Postgres projection database only
 secrets:
   - POSTGRES_PASSWORD
+# Stores backed up nightly by homelab-backup. Format: sqlite:<path in service dir>
+# or postgres:<container>:<database>:<user>. See docs/storage-guide.md.
+storage:
+  - postgres:streaming-sessions-postgres:streaming_sessions:streaming_sessions

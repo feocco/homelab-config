@@ -1,0 +1,100 @@
+{
+  "_generated_by": "scripts/generate-backup-inventory; do not edit",
+  "stores": [
+    {
+      "service": "authentik",
+      "name": "authentik",
+      "kind": "postgres",
+      "container": "authentik-postgres",
+      "database": "authentik",
+      "user": "authentik"
+    },
+    {
+      "service": "fleet-catchup",
+      "name": "fleet-catchup",
+      "kind": "sqlite",
+      "path": "/stores/fleet-catchup/data/fleet-catchup.sqlite3",
+      "source": "data/fleet-catchup.sqlite3"
+    },
+    {
+      "service": "homebox",
+      "name": "homebox",
+      "kind": "sqlite",
+      "path": "/stores/homebox/data/homebox.db",
+      "source": "data/homebox.db"
+    },
+    {
+      "service": "homelab-functions",
+      "name": "notifications",
+      "kind": "sqlite",
+      "path": "/stores/homelab-functions/data/notifications.sqlite3",
+      "source": "data/notifications.sqlite3"
+    },
+    {
+      "service": "homelab-functions",
+      "name": "pebble-events",
+      "kind": "sqlite",
+      "path": "/stores/homelab-functions/data/pebble-events.sqlite3",
+      "source": "data/pebble-events.sqlite3"
+    },
+    {
+      "service": "homelab-sre-agent",
+      "name": "sre-agent",
+      "kind": "sqlite",
+      "path": "/stores/homelab-sre-agent/data/sre-agent.sqlite3",
+      "source": "data/sre-agent.sqlite3"
+    },
+    {
+      "service": "instacart-history-service",
+      "name": "instacart-history",
+      "kind": "sqlite",
+      "path": "/stores/instacart-history-service/data/instacart_history.sqlite3",
+      "source": "data/instacart_history.sqlite3"
+    },
+    {
+      "service": "mealie",
+      "name": "mealie",
+      "kind": "postgres",
+      "container": "mealie-postgres",
+      "database": "mealie",
+      "user": "mealie"
+    },
+    {
+      "service": "mealie-planner",
+      "name": "planner",
+      "kind": "sqlite",
+      "path": "/stores/mealie-planner/data/planner.sqlite3",
+      "source": "data/planner.sqlite3"
+    },
+    {
+      "service": "pirate-radio",
+      "name": "pirate-radio",
+      "kind": "postgres",
+      "container": "pirate-radio-postgres",
+      "database": "pirate_radio",
+      "user": "pirate_radio"
+    },
+    {
+      "service": "streaming-sessions",
+      "name": "collector-state",
+      "kind": "sqlite",
+      "path": "/stores/streaming-sessions/data/collector_state.sqlite",
+      "source": "data/collector_state.sqlite"
+    },
+    {
+      "service": "streaming-sessions-postgres",
+      "name": "streaming-sessions",
+      "kind": "postgres",
+      "container": "streaming-sessions-postgres",
+      "database": "streaming_sessions",
+      "user": "streaming_sessions"
+    },
+    {
+      "service": "waiting",
+      "name": "waiting-feedback",
+      "kind": "sqlite",
+      "path": "/stores/waiting/data/waiting-feedback.sqlite3",
+      "source": "data/waiting-feedback.sqlite3"
+    }
+  ]
+}

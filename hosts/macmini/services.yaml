@@ -112,3 +112,7 @@ services:
   stockfish-evaluator:
     path: services/stockfish-evaluator
     enabled: true
+
+  homelab-backup:
+    path: services/homelab-backup
+    enabled: true
