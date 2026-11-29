@@ -1,0 +1,22 @@
+name: Gates
+
+# Vendored from feocco/eng-gates: a public repo cannot call a reusable
+# workflow in a private repo. Keep scripts/check-pr-evidence in sync.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-evidence:
+    name: PR evidence
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+      - name: Fixture suite
+        run: scripts/tests/check-pr-evidence
+      - name: Check PR body sections and evidence links
+        run: python3 scripts/check-pr-evidence
