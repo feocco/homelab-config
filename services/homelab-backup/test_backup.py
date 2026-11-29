@@ -53,11 +53,15 @@ class Fixture(unittest.TestCase):
         self.audio = self.root / "library"
         self.audio.mkdir()
         (self.audio / "song.mp3").write_bytes(os.urandom(4096))
+        self.clips = self.root / "clips"
+        self.clips.mkdir()
+        (self.clips / "clip.mp3").write_bytes(os.urandom(200_000))
         self.stores = self.root / "stores.json"
         self.stores.write_text(json.dumps({"stores": [
             {"service": "svc", "name": "live", "kind": "sqlite", "path": str(self.db)},
             {"service": "svc", "name": "media", "kind": "files", "path": str(self.files)},
             {"service": "radio", "name": "library", "kind": "files", "path": str(self.audio), "offsite": False},
+            {"service": "radio", "name": "clips", "kind": "files", "path": str(self.clips)},
         ]}))
         self.data = self.root / "mac-data"
         self.data.mkdir()
@@ -183,7 +187,7 @@ class PullToNas(Fixture):
 
     def test_pull_copies_verifies_and_skips_repeats(self):
         first = self.nas.pull()
-        self.assertEqual(sorted(first), ["radio/library", "svc/live", "svc/media"])
+        self.assertEqual(sorted(first), ["radio/clips", "radio/library", "svc/live", "svc/media"])
         self.assertTrue(all(r["ok"] and "skipped" not in r for r in first.values()), first)
         second = self.nas.pull()
         self.assertTrue(all(r.get("skipped") for r in second.values()), second)
@@ -200,19 +204,41 @@ class PullToNas(Fixture):
         self.nas.run_stores(self.nas.load_stores(), "nas-local")
         identity = pyrage.x25519.Identity.generate()
         bucket = {}
-        self.nas.s3_request = lambda cfg, method, key, body=b"": bucket.__setitem__(key, body) if method == "PUT" else bucket[key]
+
+        def fake_s3(cfg, method, key, path):
+            if method == "PUT":
+                bucket[key] = path.read_bytes()
+            else:
+                path.write_bytes(bucket[key])
+            return {"status": 200, "etag": "e", "storage_class": cfg["storage_class"]}
+
+        self.nas.s3_request = fake_s3
         os.environ.update({"BACKUP_S3_BUCKET": "b", "AWS_ACCESS_KEY_ID": "k", "AWS_SECRET_ACCESS_KEY": "s", "BACKUP_AGE_RECIPIENT": str(identity.to_public()), "BACKUP_AGE_IDENTITY": str(identity)})
         result = self.nas.offsite(force_monthly=False)["offsite"]
         self.assertTrue(result["ok"], result)
         self.assertTrue(result["key"].startswith("db-backups/weekly/"))
         self.assertEqual(result["storage_class"], "GLACIER_IR")
-        self.assertEqual(result["stores"], 3)  # svc/live, svc/media, probe/data; radio/library is nas-only
+        self.assertEqual(result["stores"], 4)  # svc/live, svc/media, radio/clips, probe/data; radio/library is nas-only
         sealed = bucket[result["key"]]
         self.assertTrue(sealed.startswith(b"age-encryption.org/v1"))
         self.assertNotIn(b"notifications", sealed)
         drill = self.nas.run_drill(source="s3")
-        self.assertEqual(sorted(drill), ["probe/data", "svc/live", "svc/media"])
+        self.assertEqual(sorted(drill), ["probe/data", "radio/clips", "svc/live", "svc/media"])
         self.assertTrue(all(r["ok"] for r in drill.values()), drill)
+
+    def test_offsite_archive_switches_level_for_media_and_stays_one_stream(self):
+        self.nas.pull()
+        work = self.root / "offsite-work"
+        work.mkdir()
+        archive, included = self.nas.build_offsite_archive(work)
+        self.assertEqual(sorted(m["store"] for m in included), ["radio/clips", "svc/live", "svc/media"])
+        self.assertTrue(self.nas.incompressible(next(m for m in included if m["store"] == "radio/clips")))
+        self.assertGreaterEqual(archive.read_bytes().count(b"\x28\xb5\x2f\xfd"), 2)  # several zstd frames
+        import tarfile
+        from compression import zstd
+        with zstd.open(archive, "rb") as packed, tarfile.open(fileobj=packed, mode="r|") as tar:
+            names = [m.name for m in tar]
+        self.assertIn("radio/clips/" + next(m for m in included if m["store"] == "radio/clips")["file"].removesuffix(".zst"), names)
 
     def test_offsite_skips_cleanly_without_settings(self):
         self.assertEqual(self.nas.offsite()["offsite"]["skipped"], "not configured")

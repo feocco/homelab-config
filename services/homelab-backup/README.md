@@ -5,7 +5,7 @@ The same `backup.py` runs in two containers:
 
 - `homelab-backup` (Mac mini, `BACKUP_ROLE=mac`) takes the backups.
 - `homelab-backup-nas` (NAS, `BACKUP_ROLE=nas`) holds the primary copy,
-  sends the weekly off-site archive to S3, and runs the restore drills.
+  sends the weekly off-site archive to S3 (zstd -19 for databases and text, zstd -3 for media that does not compress), and runs the restore drills.
 
 See `docs/storage-guide.md` for which store to use and
 `docs/proposals/storage-backups.md` for the original design.
@@ -56,7 +56,7 @@ Add a line to the owning service's `ops.yaml`, then regenerate:
       - sqlite:data/<file>.sqlite3
       - postgres:<container>:<database>:<user>
       - files:data/<dir or file>            # weekly on the Mac mini, nightly on the NAS
-      - files:data/<dir>:nas-only           # never sent to S3
+      - files:data/<dir>:nas-only           # never sent to S3 (sensitive or worthless off-site)
 
     scripts/generate-backup-inventory
 
@@ -73,8 +73,9 @@ All optional:
   the same random value. Without it the pull API refuses everything.
 - `HOMELAB_BACKUP_NAS__AWS_ACCESS_KEY_ID`, `__AWS_SECRET_ACCESS_KEY`,
   `__BACKUP_S3_BUCKET`: a writer that may only put and get under `db-backups/`.
-- `HOMELAB_BACKUP_NAS__BACKUP_AGE_RECIPIENT` (public key, used to encrypt) and
-  `__BACKUP_AGE_IDENTITY` (private key, read only by the quarterly S3 drill).
+- `HOMELAB_BACKUP_NAS__BACKUP_AGE_IDENTITY` (private key, read only by the
+  quarterly S3 drill). The public key, `BACKUP_AGE_RECIPIENT`, is in
+  `services/homelab-backup-nas/.env.config`.
   A recovery copy of the identity lives in the owner's password vault; without
   it the S3 archives cannot be read.
 - `HOMELAB_FUNCTIONS_TOKEN` on both for alerts.

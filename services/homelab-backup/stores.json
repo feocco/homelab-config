@@ -100,8 +100,7 @@
       "name": "library",
       "kind": "files",
       "path": "/stores/pirate-radio/data/library",
-      "source": "data/library",
-      "offsite": false
+      "source": "data/library"
     },
     {
       "service": "pirate-radio",

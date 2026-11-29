@@ -242,15 +242,27 @@ def sigv4_headers(method: str, host: str, uri: str, headers: dict, payload_hash:
     return all_headers
 
 
-def s3_request(cfg: dict, method: str, key: str, body: bytes = b"") -> bytes:
+def s3_request(cfg: dict, method: str, key: str, path: Path) -> dict:
+    """PUT the file at `path` to `key`, or GET `key` into `path`. Streams both
+    ways, so a multi-GB archive never sits in memory (the NAS has 2 GB)."""
     host = f"{cfg['bucket']}.s3.{cfg['region']}.amazonaws.com"
     uri = "/" + urllib.parse.quote(key, safe="/-_.~")
-    extra = {"x-amz-server-side-encryption": "AES256", "x-amz-storage-class": cfg["storage_class"]} if method == "PUT" else {}
-    headers = sigv4_headers(method, host, uri, extra, hashlib.sha256(body).hexdigest(), dt.datetime.now(dt.timezone.utc), cfg["region"], cfg["key_id"], cfg["secret"])
+    if method == "PUT":
+        extra = {"x-amz-server-side-encryption": "AES256", "x-amz-storage-class": cfg["storage_class"], "content-length": str(path.stat().st_size)}
+        payload_hash = sha256_file(path)
+    else:
+        extra, payload_hash = {}, hashlib.sha256(b"").hexdigest()
+    headers = sigv4_headers(method, host, uri, extra, payload_hash, dt.datetime.now(dt.timezone.utc), cfg["region"], cfg["key_id"], cfg["secret"])
     headers.pop("host")
-    request = urllib.request.Request(f"https://{host}{uri}", data=body if method == "PUT" else None, method=method, headers=headers)
-    with urllib.request.urlopen(request, timeout=600) as response:
-        return response.read()
+    if method == "PUT":
+        with open(path, "rb") as body:
+            request = urllib.request.Request(f"https://{host}{uri}", data=body, method="PUT", headers=headers)
+            with urllib.request.urlopen(request, timeout=3600) as response:
+                return {"status": response.status, "etag": response.headers.get("ETag", "").strip('"'), "storage_class": cfg["storage_class"]}
+    request = urllib.request.Request(f"https://{host}{uri}", method="GET", headers=headers)
+    with urllib.request.urlopen(request, timeout=3600) as response, open(path, "wb") as out:
+        shutil.copyfileobj(response, out, 1 << 20)
+        return {"status": response.status, "storage_class": response.headers.get("x-amz-storage-class", "STANDARD")}
 
 
 # --- Taking backups (Mac mini and NAS-local) -------------------------------
@@ -509,14 +521,50 @@ def local_latest() -> list[tuple[dict, Path]]:
     return [(m, store_dir(m["service"], m["name"]) / m["file"]) for m in latest_manifests()]
 
 
+class FrameWriter(io.RawIOBase):
+    """zstd writer that can change level between tar members by starting a new
+    frame. Concatenated frames are one valid .zst stream (`zstd -d` reads it)."""
+
+    def __init__(self, fh, level: int):
+        self.fh = fh
+        self.level = level
+        self.compressor = zstd.ZstdCompressor(level=level)
+
+    def set_level(self, level: int) -> None:
+        if level != self.level:
+            self.fh.write(self.compressor.flush(zstd.ZstdCompressor.FLUSH_FRAME))
+            self.level = level
+            self.compressor = zstd.ZstdCompressor(level=level)
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data) -> int:
+        self.fh.write(self.compressor.compress(bytes(data)))
+        return len(data)
+
+    def close(self) -> None:
+        if not self.closed:
+            self.fh.write(self.compressor.flush(zstd.ZstdCompressor.FLUSH_FRAME))
+        super().close()
+
+
+def incompressible(manifest: dict) -> bool:
+    """Media (mp3, jpeg) that zstd -3 could not shrink by 10%: -19 would burn
+    CPU on the NAS for nothing."""
+    return manifest["kind"] == "files" and manifest.get("raw_bytes", 0) > 0 and manifest["bytes"] >= 0.9 * manifest["raw_bytes"]
+
+
 def build_offsite_archive(workdir: Path) -> tuple[Path, list[dict]]:
-    """One tar of the raw latest copy of every offsite store, zstd -19."""
+    """One tar of the raw latest copy of every offsite store: zstd -19 for
+    databases and text, zstd -3 for already-compressed media."""
     archive = workdir / "offsite.tar.zst"
     included = []
-    with zstd.open(archive, "wb", level=OFFSITE_LEVEL) as packed, tarfile.open(fileobj=packed, mode="w|") as tar:
+    with open(archive, "wb") as fh, FrameWriter(fh, OFFSITE_LEVEL) as packed, tarfile.open(fileobj=packed, mode="w|") as tar:
         for manifest, artifact in local_latest():
             if not manifest.get("offsite", True):
                 continue
+            packed.set_level(NIGHTLY_LEVEL if incompressible(manifest) else OFFSITE_LEVEL)
             raw = workdir / "member"
             decompress_to(artifact, raw)
             raw_name = re.sub(r"\.(zst|gz)$", "", manifest["file"])
@@ -540,16 +588,20 @@ def offsite(force_monthly: bool | None = None) -> dict:
 
     now = dt.datetime.now(dt.timezone.utc)
     monthly = force_monthly if force_monthly is not None else now.day <= 7
+    key = f"{S3_PREFIX}/{'monthly' if monthly else 'weekly'}/{utc_stamp(now)}.tar.zst.age"
+    started = time.monotonic()
     with tempfile.TemporaryDirectory(dir=DATA_DIR) as tmp:
         archive, included = build_offsite_archive(Path(tmp))
-        sealed = pyrage.encrypt(archive.read_bytes(), [pyrage.x25519.Recipient.from_str(recipient)])
-    key = f"{S3_PREFIX}/{'monthly' if monthly else 'weekly'}/{utc_stamp(now)}.tar.zst.age"
-    s3_request(cfg, "PUT", key, sealed)
-    result = {"ok": True, "key": key, "bytes": len(sealed), "sha256": hashlib.sha256(sealed).hexdigest(), "stores": len(included), "storage_class": cfg["storage_class"], "created_utc": utc_stamp(now)}
+        sealed = Path(tmp) / "offsite.tar.zst.age"
+        pyrage.encrypt_file(str(archive), str(sealed), [pyrage.x25519.Recipient.from_str(recipient)])
+        archive.unlink()
+        size, digest = sealed.stat().st_size, sha256_file(sealed)
+        put = s3_request(cfg, "PUT", key, sealed)
+    result = {"ok": True, "key": key, "bytes": size, "sha256": digest, "etag": put.get("etag"), "stores": len(included), "storage_class": cfg["storage_class"], "created_utc": utc_stamp(now), "seconds": round(time.monotonic() - started)}
     state = load_state()
     state["last_offsite"] = result
     save_state(state)
-    log(f"offsite ok {key} {len(sealed)} bytes, {len(included)} stores, {cfg['storage_class']}")
+    log(f"offsite ok {key} {size} bytes, {len(included)} stores, {cfg['storage_class']}")
     return {"offsite": result}
 
 
@@ -696,11 +748,14 @@ def drill_items_s3(work: Path, state: dict):
         raise RuntimeError("S3 drill needs S3 settings, BACKUP_AGE_IDENTITY and a previous offsite upload")
     import pyrage
 
-    sealed = s3_request(cfg, "GET", key)
-    if hashlib.sha256(sealed).hexdigest() != state["last_offsite"]["sha256"]:
+    sealed = work / "offsite.tar.zst.age"
+    got = s3_request(cfg, "GET", key, sealed)
+    log(f"downloaded {key} ({sealed.stat().st_size} bytes, {got['storage_class']})")
+    if sha256_file(sealed) != state["last_offsite"]["sha256"]:
         raise RuntimeError("offsite archive checksum mismatch")
     archive = work / "offsite.tar.zst"
-    archive.write_bytes(pyrage.decrypt(sealed, [pyrage.x25519.Identity.from_str(identity)]))
+    pyrage.decrypt_file(str(sealed), str(archive), [pyrage.x25519.Identity.from_str(identity)])
+    sealed.unlink()
     extract = work / "extract"
     with zstd.open(archive, "rb") as packed, tarfile.open(fileobj=packed, mode="r|") as tar:
         tar.extractall(extract, filter="data")
