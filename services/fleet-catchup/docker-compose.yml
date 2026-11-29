@@ -1,0 +1,18 @@
+services:
+  fleet-catchup:
+    image: ghcr.io/feocco/fleet-catchup:latest
+    platform: ${SERVICE_PLATFORM:-linux/amd64}
+    container_name: fleet-catchup
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:${SERVICE_PORT:-8787}:${SERVICE_PORT:-8787}"
+    volumes:
+      - ./data:/app/data
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "1"
+        compress: "false"
