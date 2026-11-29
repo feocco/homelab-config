@@ -71,9 +71,3 @@ High-level map for understanding the deployed homelab quickly.
 - Use Grafana to inspect service health.
 - Use GitHub Actions to inspect deploy history.
 - Use service READMEs for operational details.
-
-## Later
-
-- Revisit NetAlertX for network inventory.
-- Add backups for stateful services.
-- Keep docs paired with dashboards.

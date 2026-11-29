@@ -12,15 +12,17 @@ Tailscale decides who can connect, Authentik proves who signed in, Authentik
 groups grant coarse access, and the application owns sessions and row-level
 authorization.
 
-Use native OIDC when an application supports it. Do not add an Authentik proxy
-outpost, forward-auth middleware, or trusted identity headers as a shortcut.
+Multi-user apps use native OIDC (this skill). Owner-only tools, such as
+`waiting`, use `route_auth: authentik_forward_auth` and no app login. See
+ADR 0002 and `AGENTS.md`.
 
 ## Read First
 
 From `$HOME/code/homelab-config`, read:
 
 - `docs/authentication.md` for the high-level architecture and reachability classes.
-- `docs/adr/0001-unified-homelab-identity.md` for accepted decisions.
+- `docs/adr/0001-unified-homelab-identity.md` for the multi-user OIDC contract.
+- `docs/adr/0002-never-implement-custom-auth.md` for owner-only forward auth.
 - `services/authentik/README.md` for provider operations and configuration ownership.
 - The target app's `AGENTS.md`, architecture, configuration, and security docs.
 

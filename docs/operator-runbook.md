@@ -54,8 +54,7 @@ docs/
 ```
 
 Inventory and domain map: `docs/source-of-truth.md`.  
-API card conventions: `docs/service-api-conventions.md`.  
-HTTPS route rollout: `docs/https-route-rollout-goal.md`.
+API card conventions: `docs/service-api-conventions.md`.
 
 ## Generated Config
 

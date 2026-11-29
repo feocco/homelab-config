@@ -1,6 +1,6 @@
 ---
 name: homelab-docker-deploy
-description: "Use when Codex needs to add, update, or troubleshoot deployment of a Dockerized service to Joe Feocco's multi-host homelab using the established workflow: app repo builds a GHCR image, private homelab-config repo stores Docker Compose runtime config, host service inventories whitelist deployable services, and self-hosted GitHub Actions runners deploy changes. Trigger for requests involving homelab deployment, Docker deployment, GHCR images, homelab-config, services.yaml, remote Docker Compose rollout, or adding a future repo to the same deployment pattern."
+description: "Use when Codex needs to add, update, or troubleshoot deployment of a Dockerized service to Joe Feocco's multi-host homelab using the established workflow: app repo builds a GHCR image, homelab-config stores Docker Compose runtime config, host service inventories whitelist deployable services, and self-hosted GitHub Actions runners deploy changes. Trigger for requests involving homelab deployment, Docker deployment, GHCR images, homelab-config, services.yaml, remote Docker Compose rollout, or adding a future repo to the same deployment pattern."
 ---
 
 # Homelab Docker Deploy
@@ -17,7 +17,8 @@ Keep application code and runtime configuration separate.
 - NAS runtime path is `/volume1/docker/homelab-config`.
 - Mac mini runtime path is `${HOME}/homelab-config-runtime`.
 - Never commit real secrets. Use `.env.example` and tracked `.env.config` for
-  non-secret runtime config, with runtime `.env` files rendered on the NAS.
+  non-secret runtime config, with runtime `.env` files rendered on the
+  deploying host.
 
 ## Workflow
 
@@ -86,14 +87,14 @@ Keep application code and runtime configuration separate.
      or container metrics are missing. State explicitly if monitoring is
      intentionally deferred.
    - Add `.env.example`; do not add real `.env`.
-   - If the service needs runtime environment values, use `$homelab-github-secrets` to add tracked non-secret values to `<service>/.env.config`, add only sensitive keys to `service-secrets.yaml`, upload ignored local `.env` secret values to GitHub Actions secrets, regenerate workflow secret mappings, and validate rendering.
+   - If the service needs runtime environment values, use `$homelab-github-secrets`. Which values are Actions secrets versus the private overlay is in `AGENTS.md`.
    - Make an explicit SRE decision for every repo-managed app service:
      - Set `sre.enabled: true` when Joe should receive SRE issues/notifications for container errors.
      - Set `sre.enabled: false` or omit metadata only for infrastructure, intentionally unmanaged, noisy, experimental, or short-lived/dev containers.
    - Add or update `services/homelab-sre-agent/services.yaml` so the log SRE agent can map the container/image back to the source repo, issue repo, deploy path, runbook, labels, `sre.enabled`, and `sre.autofix` decision.
    - If `sre.enabled: true`, verify the `homelab-sre` GitHub App is installed on the source/issue repo before relying on SRE issue comments, labels, or dispatch. If it is not installed, either install it or leave SRE disabled until it is.
    - Default `sre.autofix` to `false`; set it to `true` only when the source repo has a `homelab-sre-investigate` workflow, an `OPENAI_API_KEY` GitHub Actions secret, an `SRE_GITHUB_TOKEN` or approved bot/app PR token for draft PR creation, the repo is installed for the SRE GitHub App, and Joe explicitly wants draft PR automation for that service.
-   - Add config files only when they belong in the private homelab-config repo.
+   - Add config files only when they belong in homelab-config.
    - Add `data/.gitkeep` for persistent state directories, not real runtime data.
    - Add the service to the chosen host manifest:
 
@@ -192,7 +193,6 @@ services:
 
 ## References
 
-- Read `references/homelab-pattern.md` when exact commands, file layout, or troubleshooting details are needed.
 - Copy and adapt `assets/container-ghcr.yml` for app repo GHCR publishing.
 - Copy and adapt `assets/docker-compose.service.yml` for a new homelab service folder.
 - Copy and adapt `assets/env.example` for service env documentation.

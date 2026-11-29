@@ -13,15 +13,12 @@ runtime config in git.
 - `.env.example` documents the runtime keys a service expects.
 - `<service>/.env.config` stores tracked non-secret runtime values such as
   ports, local service URLs, paths, cooldowns, log levels, and booleans.
-- `service-secrets.yaml` is the source of truth only for keys managed through
-  GitHub Actions secrets, such as tokens, credentials, and private external
-  URLs.
-- Ignored service `.env` files can contain local values used to upload/update
-  GitHub secrets.
-- GitHub Actions secrets store the real values centrally.
-- The deploy workflow renders host runtime `.env` files from tracked
-  `.env.config`, host overrides, and host-scoped GitHub secrets before Compose
-  starts.
+- Required Actions secrets, optional secrets, and private-overlay values
+  follow `AGENTS.md`.
+- Ignored local `.env` files are the upload source for required Actions
+  secrets, not for every `service-secrets.yaml` key.
+- `scripts/render-service-env` writes `services/<service>/.env` on the host
+  that deploys the service.
 
 Use this skill alongside `homelab-docker-deploy`: deployment config should not be considered ready until required secrets are uploaded and render validation passes.
 
@@ -38,7 +35,7 @@ SERVICE_PORT=8099
 LOG_LEVEL=INFO
 ```
 
-4. Add only sensitive keys to `service-secrets.yaml`:
+4. Name Actions secrets in `service-secrets.yaml`. Use `env:` only when the service cannot start without the value. See `AGENTS.md`.
 
 ```yaml
 services:
@@ -47,7 +44,7 @@ services:
       - API_KEY
 ```
 
-5. Ensure the ignored local `<service>/.env` exists and contains real values for every key in `service-secrets.yaml`.
+5. Upload required Actions secrets from the ignored local `.env`. Optional secrets and private-overlay values follow `AGENTS.md`.
 6. Run:
 
 ```bash
@@ -108,7 +105,7 @@ and check the workflow env blocks before committing.
 
 Use non-secret validation by checking presence, permissions, and hashes. Do not print real secret values in chat or logs.
 
-Useful host-side validation pattern:
+Rendered env is `<runtime-tree>/services/<service>/.env` (`/volume1/docker/homelab-config` on nasfeo, `${HOME}/homelab-config-runtime` on macmini). nasfeo check:
 
 ```bash
 file_hash=$(sudo awk -F= '$1=="MY_KEY"{sub(/^[^=]*=/,""); printf "%s",$0}' /volume1/docker/homelab-config/services/my-service/.env | sha256sum | awk '{print $1}')
@@ -127,8 +124,7 @@ Expected mode is `600`.
 ## Guardrails
 
 - Do not commit real `.env` files.
-- Do not add ordinary config values to `service-secrets.yaml`; use tracked
-  `.env.config` unless the value is sensitive.
+- Do not add ordinary config values to `service-secrets.yaml`. Values that are not Actions secrets follow `AGENTS.md`.
 - Do not print secret values to prove validation.
 - Do not rely on scripts to dynamically fetch arbitrary GitHub secrets during a workflow run; GitHub requires secret references to appear in workflow YAML before the job starts.
 - Use `generate-service-secret-workflow-env` to maintain those explicit

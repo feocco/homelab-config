@@ -61,7 +61,7 @@ Infrastructure is split between host manifests and service definitions.
 
 - Host roles and placement are in `hosts/*/services.yaml`.
 - Shared infrastructure services such as Caddy, Homepage, Homelab Monitor,
-  Portainer, Pi-hole, and Mealie live under `services/`.
+  Portainer, and Mealie live under `services/`.
 - `docs/overview.md` gives the high-level architecture.
 - `docs/deployment-source-of-truth.md` defines what production deploy state
   means.

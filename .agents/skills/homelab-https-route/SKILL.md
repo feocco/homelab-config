@@ -116,18 +116,29 @@ LAN address in both cases.
 For `route_public_dns: cloudflare-tunnel`, do not let repo tooling overwrite
 the existing Cloudflare Tunnel/Access record.
 
-5. Validate before deploy:
+5. Publish Tailscale split DNS. `dispatch-route-dns` without `--provider`
+   syncs UniFi and Cloudflare only.
+
+```bash
+./scripts/dispatch-route-dns --provider tailscale --mode check --watch
+./scripts/dispatch-route-dns --provider tailscale --mode apply --watch
+```
+
+This needs the `TAILSCALE_API_KEY` repository secret. What split DNS changes
+is in `services/caddy/README.md`.
+
+6. Validate before deploy:
 
 ```bash
 LC_ALL=C ./scripts/validate-service-rollout --service <service> --host macmini --check config --mode strict
 LC_ALL=C ./scripts/tests/check-caddy-routes
 ```
 
-6. Deploy Caddy first, then the service. Branch deploys must be canaries on the
+7. Deploy Caddy first, then the service. Branch deploys must be canaries on the
 production host. Merge to `main` and redeploy from `main` for durable
 production truth.
 
-7. Validate live:
+8. Validate live:
 
 ```bash
 LC_ALL=C ./scripts/validate-service-rollout --service <service> --host macmini --check live --mode strict
@@ -158,8 +169,9 @@ Treat a hostname rename as an identity and routing migration:
    redirect to the new origin when compatibility is desired. For off-LAN
    redirects, add `tailscale_service: svc:<service>` to the retired entry so
    Cloudflare DNS keeps the old name on the same TailVIP.
-4. Generate Caddy, dry-run both DNS providers, then run credentialed DNS check
-   and apply through `dispatch-route-dns`.
+4. Generate Caddy, dry-run UniFi and Cloudflare, then run credentialed DNS
+   check and apply through `dispatch-route-dns`, plus `--provider tailscale`
+   for split DNS.
 5. Deploy Authentik/Caddy and the application in a coordinated canary, validate
    the new callback and protected media, then return durable production to
    `main`.
