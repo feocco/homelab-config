@@ -59,6 +59,10 @@ services:
     path: services/waiting
     enabled: true
 
+  fleet-catchup:
+    path: services/fleet-catchup
+    enabled: true
+
   homebox:
     path: services/homebox
     enabled: true

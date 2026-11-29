@@ -25,6 +25,7 @@ on:
           - bedtime
           - caddy
           - dog-bowl-monitor
+          - fleet-catchup
           - hass-janitor
           - hello-nas
           - home-ops
@@ -254,6 +255,8 @@ jobs:
           BEDTIME__HA_URL: ${{ secrets.BEDTIME__HA_URL }}
           BEDTIME__HOMELAB_FUNCTIONS_TOKEN: ${{ secrets.BEDTIME__HOMELAB_FUNCTIONS_TOKEN }}
           CADDY__CLOUDFLARE_API_TOKEN: ${{ secrets.CADDY__CLOUDFLARE_API_TOKEN }}
+          FLEET_CATCHUP__INGEST_TOKEN: ${{ secrets.FLEET_CATCHUP__INGEST_TOKEN }}
+          FLEET_CATCHUP__SMOKE_TOKEN: ${{ secrets.FLEET_CATCHUP__SMOKE_TOKEN }}
           HASS_JANITOR__HASS_JANITOR_API_TOKEN: ${{ secrets.HASS_JANITOR__HASS_JANITOR_API_TOKEN }}
           HASS_JANITOR__HA_BASE_URL: ${{ secrets.HASS_JANITOR__HA_BASE_URL }}
           HASS_JANITOR__HA_TOKEN: ${{ secrets.HASS_JANITOR__HA_TOKEN }}
