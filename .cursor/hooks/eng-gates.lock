@@ -1,6 +1,6 @@
 source feocco/eng-gates
-ref pre-pr-hook
-commit 67343f085d15bbe7f6d8c189a4e07b5cc5e81525
+ref hooks-v1.0.0
+commit c7e710ab87c16641c31b58a4f424c15e2bff0ffd
 file 7a2408a1077df90bf22318801433fa8c223c9ef40419a7e3d1c872aa87210431 .cursor/hooks.json
 file 2b4316ea85a27f6e5c01afb433fa8fcde8fba2b88faeb440cbb2cccf1d8997a1 .cursor/hooks/check-hook-pin
 file ab741ad893f152538c224d2d0a91a55a7885f381c788b4b51b6e45efe4874689 .cursor/hooks/pre-pr-gate
