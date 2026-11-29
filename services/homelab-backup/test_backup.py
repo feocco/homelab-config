@@ -142,6 +142,49 @@ class MacMini(Fixture):
         self.assertTrue(self.backup.run_drill(only="svc/live")["svc/live"]["ok"])
 
 
+class FilesSchedule(Fixture):
+    monday = dt.datetime(2026, 1, 5)
+    sunday = dt.datetime(2026, 1, 4)
+
+    def tearDown(self):
+        os.environ.pop("BACKUP_NIGHTLY_FILES", None)
+        super().tearDown()
+
+    def due(self, today):
+        return sorted(f"{s['service']}/{s['name']}" for s in self.backup.files_due(self.backup.load_stores(), today))
+
+    def test_files_are_weekly_unless_listed_nightly(self):
+        os.environ.pop("BACKUP_NIGHTLY_FILES", None)
+        self.assertEqual(self.due(self.monday), [])
+        self.assertEqual(self.due(self.sunday), ["radio/clips", "radio/library", "svc/media"])
+        os.environ["BACKUP_NIGHTLY_FILES"] = " radio/clips , unknown/store,"
+        self.assertEqual(self.due(self.monday), ["radio/clips"])
+        self.assertEqual(self.due(self.sunday), ["radio/clips", "radio/library", "svc/media"])
+
+    def test_nightly_run_archives_only_the_listed_store_on_a_weekday(self):
+        os.environ["BACKUP_NIGHTLY_FILES"] = "radio/clips"
+        reports = []
+        self.backup.report = lambda kind, summary: reports.append((kind, summary))
+        self.backup.nightly_mac(self.monday)
+        self.assertEqual([kind for kind, _ in reports], ["backup", "files"])
+        self.assertEqual(list(reports[1][1]), ["radio/clips"])
+        self.assertTrue(reports[1][1]["radio/clips"]["ok"], reports[1][1])
+        self.assertTrue(list((self.data / "radio" / "clips").glob("*.manifest.json")))
+        self.assertFalse((self.data / "svc" / "media").exists())
+
+    def test_configured_nightly_stores_exist_in_the_inventory(self):
+        config = dict(
+            line.split("=", 1)
+            for line in (HERE / ".env.config").read_text().splitlines()
+            if "=" in line and not line.startswith("#")
+        )
+        listed = {n.strip() for n in config.get("BACKUP_NIGHTLY_FILES", "").split(",") if n.strip()}
+        inventory = json.loads((HERE / "stores.json").read_text())["stores"]
+        files = {f"{s['service']}/{s['name']}" for s in inventory if s["kind"] == "files"}
+        self.assertIn("homelab-functions/pebble-audio", listed)
+        self.assertLessEqual(listed, files)
+
+
 class PullToNas(Fixture):
     def setUp(self):
         super().setUp()

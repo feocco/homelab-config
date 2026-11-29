@@ -16,6 +16,7 @@ See `docs/storage-guide.md` for which store to use and
 | --- | --- | --- |
 | Nightly 03:30 | Mac mini | Postgres: `docker exec <db> pg_dump -Fc -Z0` piped through zstd. SQLite: online backup API, `PRAGMA integrity_check`, zstd. Row counts go in the manifest. |
 | Sundays 03:30 | Mac mini | `files:` stores: tar + zstd (file count and bytes in the manifest). |
+| Nightly 03:30 | Mac mini | `files:` stores named in `BACKUP_NIGHTLY_FILES` (comma-separated `service/name`; default in `.env.config`: `homelab-functions/pebble-audio`), so the NAS pulls them the same night. Remove a name to put that store back on the weekly run. |
 | Always | Mac mini | Keeps the last `BACKUP_KEEP_LOCAL` (3) copies per store. Serves them on port 8108 (tailnet via tailscale serve) to the NAS with a bearer token. |
 | Nightly 04:30 | NAS | Pull every new backup (sha256 checked), back up the NAS's own `files:` stores, prune with GFS `BACKUP_GFS` (14 daily, 8 weekly, 12 monthly). |
 | Sundays 04:30 | NAS | One tar of the latest copy of every store not marked `nas-only`, zstd -19, age-encrypted, PUT to `s3://<bucket>/db-backups/weekly/` (or `monthly/` on the first Sunday) as `BACKUP_S3_STORAGE_CLASS` (Glacier Instant Retrieval by default) with SSE-S3. |
@@ -55,7 +56,7 @@ Add a line to the owning service's `ops.yaml`, then regenerate:
     storage:
       - sqlite:data/<file>.sqlite3
       - postgres:<container>:<database>:<user>
-      - files:data/<dir or file>            # weekly on the Mac mini, nightly on the NAS
+      - files:data/<dir or file>            # weekly on the Mac mini (nightly if in BACKUP_NIGHTLY_FILES), nightly on the NAS
       - files:data/<dir>:nas-only           # never sent to S3 (sensitive or worthless off-site)
 
     scripts/generate-backup-inventory
