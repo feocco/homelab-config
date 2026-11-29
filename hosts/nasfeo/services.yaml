@@ -2,6 +2,8 @@ host:
   name: nasfeo
   deploy_base_dir: /volume1/docker/homelab-config
   bind_addr: 192.168.1.191
+  tailnet_addr: 100.97.51.19
+  tailnet_name: nasfeo.taildf3445.ts.net
 
 services:
   hello-nas:
