@@ -1,6 +1,7 @@
 # Creates forward-auth (single application) proxy providers for
-# waiting.home.feocco.com, catchup.home.feocco.com and
-# honeymoon-planner.home.feocco.com, restricts them to the
+# waiting.home.feocco.com, catchup.home.feocco.com,
+# honeymoon-planner.home.feocco.com and homelab-functions.home.feocco.com
+# (its /listen/* browser routes), restricts them to the
 # homelab-owners group, and adds them to the embedded outpost. Note: the
 # outpost entry REPLACES the embedded outpost's provider list, so every
 # forward-auth provider must be listed here.
@@ -91,6 +92,30 @@ entries:
       target: !KeyOf honeymoon-planner-app
       group: !KeyOf homelab-owners
       order: 0
+  - id: homelab-functions-provider
+    model: authentik_providers_proxy.proxyprovider
+    identifiers:
+      name: homelab-functions-forward-auth
+    attrs:
+      mode: forward_single
+      external_host: https://homelab-functions.home.feocco.com
+      authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+      invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+      access_token_validity: hours=24
+  - id: homelab-functions-app
+    model: authentik_core.application
+    identifiers:
+      slug: homelab-functions
+    attrs:
+      name: Homelab Functions
+      provider: !KeyOf homelab-functions-provider
+      meta_launch_url: https://homelab-functions.home.feocco.com/docs
+      policy_engine_mode: any
+  - model: authentik_policies.policybinding
+    identifiers:
+      target: !KeyOf homelab-functions-app
+      group: !KeyOf homelab-owners
+      order: 0
   - model: authentik_outposts.outpost
     identifiers:
       managed: goauthentik.io/outposts/embedded
@@ -107,3 +132,4 @@ entries:
         - !KeyOf waiting-provider
         - !KeyOf fleet-catchup-provider
         - !KeyOf honeymoon-planner-provider
+        - !KeyOf homelab-functions-provider
