@@ -34,6 +34,7 @@ on:
           - homelab-backup-nas
           - homelab-docs
           - homelab-functions
+          - homelab-incident-worker
           - homelab-log-watcher
           - homelab-monitor
           - homelab-smoke-signal
@@ -279,6 +280,8 @@ jobs:
           HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN: ${{ secrets.HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN }}
           HOMELAB_FUNCTIONS__PEBBLE_RING_TOKEN: ${{ secrets.HOMELAB_FUNCTIONS__PEBBLE_RING_TOKEN }}
           HOMELAB_FUNCTIONS__XAI_API_KEY: ${{ secrets.HOMELAB_FUNCTIONS__XAI_API_KEY }}
+          HOMELAB_INCIDENT_WORKER__CURSOR_API_KEY: ${{ secrets.HOMELAB_INCIDENT_WORKER__CURSOR_API_KEY }}
+          HOMELAB_INCIDENT_WORKER__SRE_WORKER_TOKEN: ${{ secrets.HOMELAB_INCIDENT_WORKER__SRE_WORKER_TOKEN }}
           HOMELAB_LOG_WATCHER__HOMELAB_FUNCTIONS_TOKEN: ${{ secrets.HOMELAB_LOG_WATCHER__HOMELAB_FUNCTIONS_TOKEN }}
           HOMELAB_LOG_WATCHER__LOG_WATCHER_ACTION_TOKEN: ${{ secrets.HOMELAB_LOG_WATCHER__LOG_WATCHER_ACTION_TOKEN }}
           HOMELAB_LOG_WATCHER__LOG_WATCHER_INCIDENT_WEBHOOK_TOKEN: ${{ secrets.HOMELAB_LOG_WATCHER__LOG_WATCHER_INCIDENT_WEBHOOK_TOKEN }}
