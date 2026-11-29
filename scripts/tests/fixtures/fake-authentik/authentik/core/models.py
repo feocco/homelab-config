@@ -29,17 +29,34 @@ class TokenIntents:
     INTENT_API = "api"
 
 
-class _Group:
+class _Role:
     def __init__(self, name):
         self.name = name
 
 
-class _Groups:
+class _Roles:
     def __init__(self, names):
         self._names = names
 
     def all(self):
-        return [_Group(n) for n in self._names]
+        return [_Role(n) for n in self._names]
+
+
+class _Group:
+    def __init__(self, name, is_superuser=False, roles=()):
+        self.name = name
+        self.is_superuser = is_superuser
+        self.roles = _Roles(list(roles))
+
+
+class _Groups:
+    def __init__(self, names, superuser=(), group_roles=None):
+        self._names = names
+        self._superuser = set(superuser)
+        self._group_roles = group_roles or {}
+
+    def all(self):
+        return [_Group(n, n in self._superuser, self._group_roles.get(n, ())) for n in self._names]
 
 
 class _Query(list):
@@ -79,7 +96,8 @@ class User:
         self.username = row["username"]
         self.type = row["type"]
         self.is_active = row["is_active"]
-        self.groups = _Groups(row.get("groups", []))
+        self.groups = _Groups(row.get("groups", []), row.get("superuser_groups", []), row.get("group_roles", {}))
+        self.roles = _Roles(row.get("roles", []))
 
     class objects:
         @staticmethod

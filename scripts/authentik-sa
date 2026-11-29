@@ -47,6 +47,8 @@ AUDIT_LOG = pathlib.Path(
     os.environ.get("AUTHENTIK_SA_AUDIT_LOG", "/home/box/agent-data/homelab-research/audit/authentik-sa.jsonl")
 )
 CONTAINER = os.environ.get("AUTHENTIK_SERVER_CONTAINER", "authentik-server")
+WORKER = os.environ.get("AUTHENTIK_WORKER_CONTAINER", "authentik-worker")
+BLUEPRINT_IN_CONTAINER = "feocco/50-service-accounts.yaml"
 NAME_RE = re.compile(r"^sa-[a-z0-9]+(-[a-z0-9]+)*$")
 STAMP_RE = re.compile(r"^\d{8}T\d{6}Z$")
 GRACE_RE = re.compile(r"^(hours|minutes)=(\d+)$")
@@ -374,14 +376,40 @@ def sa_user():
         raise SystemExit(f"{name} is not a service account; refusing")
     return user
 
+def roles_of(obj):
+    names = []
+    rel = getattr(obj, "roles", None)
+    if rel is not None and hasattr(rel, "all"):
+        names += [r.name for r in rel.all()]
+    try:
+        legacy = getattr(obj, "role", None)  # older one-to-one group role
+    except Exception:
+        legacy = None
+    if legacy is not None and hasattr(legacy, "name"):
+        names.append(legacy.name)
+    return names
+
 if action == "list":
+    violations = []
     for user in User.objects.filter(type="service_account"):
         tokens = [
             {"identifier": t.identifier, "intent": t.intent, "expires": t.expires, "expiring": t.expiring,
              "managed": t.description == managed}
             for t in Token.objects.filter(user=user)
         ]
-        emit(user=user.username, active=user.is_active, groups=sorted(g.name for g in user.groups.all()), tokens=tokens)
+        groups = list(user.groups.all())
+        # A service account may only be in its own group, never a superuser group,
+        # and neither it nor its group may hold an RBAC role (a role can grant
+        # admin permissions without is_superuser).
+        bad = sorted(g.name for g in groups if g.name != user.username or getattr(g, "is_superuser", False))
+        bad += sorted(f"role {r} on {where}" for where, obj in [("user", user)] + [(f"group {g.name}", g) for g in groups]
+                      for r in roles_of(obj))
+        if bad:
+            violations.append(f"{user.username}: in {', '.join(bad)}")
+        emit(user=user.username, active=user.is_active, groups=sorted(g.name for g in groups), tokens=tokens,
+             violations=bad)
+    if violations:
+        raise SystemExit("service accounts with extra groups, privileged groups or roles: " + "; ".join(violations))
 elif action == "rotate":
     user = sa_user()
     key = os.environ.get("SA_KEY", "")
@@ -409,6 +437,9 @@ elif action == "rotate":
             old.expires = cutoff
             old.save()
             emit(action="rotate", account=name, token=old.identifier, expires=cutoff, result="grace")
+    for expired in Token.objects.filter(user=user, description=managed, expiring=True, expires__lt=now):
+        emit(action="rotate", account=name, token=expired.identifier, result="pruned")
+        expired.delete()
 elif action == "revoke":
     user = sa_user()
     for token in Token.objects.filter(user=user):
@@ -444,6 +475,15 @@ def cmd_host_apply(args) -> int:
             SA_GRACE_SECONDS=str(grace_seconds(acct["grace"])),
             SA_KEY=os.environ["SA_KEY"],
         )
+    if args.action == "rotate":
+        # A deploy does not restart Authentik, so a changed blueprint 50 would
+        # otherwise wait for the hourly discovery. Apply it (idempotent) first.
+        # Known side effect: blueprint 50's required metaapplyblueprint entry
+        # also re-applies blueprint 40, whose outpost entry replaces the embedded
+        # outpost's provider list, so a provider added by hand in the UI is undone.
+        applied = subprocess.run(["docker", "exec", WORKER, "ak", "apply_blueprint", BLUEPRINT_IN_CONTAINER])
+        if applied.returncode != 0:
+            raise Fail("applying blueprint 50 failed; not issuing a credential")
     # Every value goes by name (-e NAME), so none appears in argv or logs.
     cmd = ["docker", "exec", "-i"]
     for key in sorted(env):
@@ -485,6 +525,9 @@ def write_box_secret(name: str, key: str) -> pathlib.Path:
 
 def read_box_secret(name: str) -> tuple[str, str]:
     path = box_file(name)
+    for directory in (SECRETS_ROOT, path.parent):
+        if directory.stat().st_mode & 0o077:
+            raise Fail(f"{directory} is not 700; refusing")
     if path.stat().st_mode & 0o077:
         raise Fail(f"{path} is readable by others; refusing")
     values = dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
@@ -499,22 +542,26 @@ def audit(**entry) -> None:
         handle.write(json.dumps(entry, sort_keys=True) + "\n")
 
 
+def run_title(action: str, name: str, stamp: str) -> str:
+    """Must match the workflow's run-name, so a dispatch finds its own run."""
+    return f"authentik-sa {action} {name} {stamp}"
+
+
 def dispatch(action: str, name: str = "", stamp: str = "") -> str:
-    started = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=5)
-    cmd = ["gh", "workflow", "run", WORKFLOW_FILE, "-R", GH_REPO, "--ref", "main", "-f", f"action={action}"]
-    if name:
-        cmd += ["-f", f"account={name}"]
-    if stamp:
-        cmd += ["-f", f"stamp={stamp}"]
+    # The account input is required by the workflow; list and prune ignore it.
+    name = name or next(a["name"] for a in load_accounts() if not a["retired"])
+    stamp = stamp or dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    title = run_title(action, name, stamp)
+    cmd = ["gh", "workflow", "run", WORKFLOW_FILE, "-R", GH_REPO, "--ref", "main", "-f", f"action={action}",
+           "-f", f"account={name}", "-f", f"stamp={stamp}"]
     run(cmd)
     run_id = ""
     for _ in range(30):
         out = run(["gh", "run", "list", "-R", GH_REPO, "--workflow", WORKFLOW_FILE, "--event", "workflow_dispatch",
-                   "--json", "databaseId,createdAt", "-L", "5"], capture=True)
-        fresh = [r for r in json.loads(out or "[]")
-                 if dt.datetime.fromisoformat(r["createdAt"].replace("Z", "+00:00")) >= started]
-        if fresh:
-            run_id = str(fresh[0]["databaseId"])
+                   "--json", "databaseId,displayTitle", "-L", "20"], capture=True)
+        mine = [r for r in json.loads(out or "[]") if r.get("displayTitle") == title]
+        if mine:
+            run_id = str(mine[0]["databaseId"])
             break
         time.sleep(2)
     if not run_id:
@@ -553,8 +600,11 @@ def cmd_rotate(args) -> int:
 def cmd_revoke(args) -> int:
     account(args.name)
     url = dispatch("revoke", args.name)
-    subprocess.run(["gh", "secret", "delete", secret_name(args.name), "--env", GH_ENV, "-R", GH_REPO],
-                   capture_output=True, text=True)
+    deleted = subprocess.run(["gh", "secret", "delete", secret_name(args.name), "--env", GH_ENV, "-R", GH_REPO],
+                             capture_output=True, text=True)
+    if deleted.returncode != 0 and "Not Found" not in (deleted.stderr or ""):
+        print(f"authentik-sa revoke: WARNING could not delete environment secret {secret_name(args.name)}; "
+              "delete it by hand", file=sys.stderr)
     box_file(args.name).unlink(missing_ok=True)
     audit(action="revoke", account=args.name, run=url)
     print(f"authentik-sa revoke: {args.name} ({url})")

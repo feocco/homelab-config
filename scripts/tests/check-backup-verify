@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Backup verify workflow: dispatch-only, main-only, nasfeo, never prints values."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import yaml
+
+REPO = Path(__file__).resolve().parents[2]
+WORKFLOW = REPO / ".github" / "workflows" / "backup-verify.yml"
+SCRIPT = REPO / "scripts" / "backup-s3-verify"
+
+
+def fail(message: str) -> None:
+    raise SystemExit(f"check-backup-verify: {message}")
+
+
+text = WORKFLOW.read_text()
+doc = yaml.safe_load(text)
+on = doc.get("on", doc.get(True))
+if set(on) != {"workflow_dispatch"}:
+    fail(f"backup-verify.yml must be workflow_dispatch only, found {sorted(on)}")
+options = on["workflow_dispatch"]["inputs"]["checks"]["options"]
+if options != ["policy-edges", "offsite-monthly", "drill-s3", "all"]:
+    fail(f"unexpected checks options {options}")
+if doc.get("permissions") != {"contents": "read"}:
+    fail("permissions must be contents: read")
+jobs = doc["jobs"]
+if list(jobs) != ["verify"]:
+    fail(f"unexpected jobs {list(jobs)}")
+job = jobs["verify"]
+if job.get("if") != "github.repository == 'feocco/homelab-config' && github.ref == 'refs/heads/main'":
+    fail("verify job must keep the repository and main-ref guard")
+if job.get("runs-on") != ["self-hosted", "nasfeo"]:
+    fail("verify job must run on the nasfeo runner")
+if "secrets." in text or "vars." in text:
+    fail("the workflow must not read secrets or variables; the key stays in the container")
+for forbidden in ("homelab-deploy", "docker compose", "docker-compose", "set -x", "printenv AWS_SECRET"):
+    if forbidden in text:
+        fail(f"workflow must not contain {forbidden!r}")
+for marker in ("printf '::%s::%s\\n' add-mask", 'mask "${bucket}"', 'mask "${key_id}"', 'mask "${account}"'):
+    if marker not in text:
+        fail(f"missing mask {marker}")
+
+script = SCRIPT.read_text()
+for forbidden in ("print(self.bucket", "print(self.key_id", "print(self.secret", "print(os.environ", "<Message>"):
+    if forbidden in script:
+        fail(f"backup-s3-verify must not print values ({forbidden!r})")
+result = subprocess.run([sys.executable, str(SCRIPT), "--self-test"], capture_output=True, text=True)
+if result.returncode != 0 or result.stdout.count("PASS") != 3:
+    fail(f"SigV4 self-test failed:\n{result.stdout}{result.stderr}")
+print("Backup verify checks passed.")

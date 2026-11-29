@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Plan section 6 policy checks for the homelab-backup-nas S3 writer.
+
+Runs inside the homelab-backup-nas container (piped in by
+.github/workflows/backup-verify.yml), with the writer key from that
+container's environment. Prints check names, expected and actual HTTP status
+codes, the S3 error code and PASS or FAIL. It never prints a key, the bucket
+name, an ARN or an S3 error message (messages can carry ARNs).
+
+  backup-s3-verify             run the live checks (needs the container env)
+  backup-s3-verify --self-test check the SigV4 signer against AWS's published
+                               examples (offline, no credentials)
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import hashlib
+import hmac
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+PREFIX = "db-backups/checks"
+EMPTY_SHA = hashlib.sha256(b"").hexdigest()
+
+
+def quote(value: str, safe: str = "-_.~") -> str:
+    return urllib.parse.quote(value, safe=safe)
+
+
+def canonical_query(query: dict[str, str]) -> str:
+    return "&".join(f"{quote(k)}={quote(v)}" for k, v in sorted(query.items()))
+
+
+def sign(method: str, host: str, path: str, query: dict[str, str], headers: dict[str, str],
+         payload_hash: str, now: dt.datetime, region: str, key_id: str, secret: str) -> dict[str, str]:
+    """AWS Signature Version 4 for S3. Returns every header to send, lowercased."""
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    date = now.strftime("%Y%m%d")
+    signed_headers = {k.lower(): str(v).strip() for k, v in headers.items()}
+    signed_headers.update({"host": host, "x-amz-content-sha256": payload_hash, "x-amz-date": amz_date})
+    names = sorted(signed_headers)
+    canonical = "\n".join([
+        method,
+        quote(path, safe="/-_.~"),
+        canonical_query(query),
+        "".join(f"{n}:{signed_headers[n]}\n" for n in names),
+        ";".join(names),
+        payload_hash,
+    ])
+    scope = f"{date}/{region}/s3/aws4_request"
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canonical.encode()).hexdigest()])
+    key = ("AWS4" + secret).encode()
+    for part in (date, region, "s3", "aws4_request"):
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    signature = hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
+    signed_headers["authorization"] = (
+        f"AWS4-HMAC-SHA256 Credential={key_id}/{scope}, SignedHeaders={';'.join(names)}, Signature={signature}"
+    )
+    return signed_headers
+
+
+def self_test() -> int:
+    """Examples from the AWS S3 SigV4 docs (example credentials, not real ones)."""
+    key_id, secret = "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    now = dt.datetime(2013, 5, 24, tzinfo=dt.timezone.utc)
+    cases = [
+        ("GET object", "/test.txt", {}, {"range": "bytes=0-9"},
+         "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"),
+        ("GET bucket list", "/", {"max-keys": "2", "prefix": "J"}, {},
+         "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"),
+        ("GET bucket lifecycle", "/", {"lifecycle": ""}, {},
+         "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543"),
+    ]
+    failed = 0
+    for name, path, query, headers, expected in cases:
+        got = sign("GET", "examplebucket.s3.amazonaws.com", path, query, headers, EMPTY_SHA, now,
+                   "us-east-1", key_id, secret)["authorization"].rsplit("Signature=", 1)[1]
+        ok = got == expected
+        failed += not ok
+        print(f"self-test {name}: {'PASS' if ok else 'FAIL'}")
+    return 1 if failed else 0
+
+
+class Writer:
+    def __init__(self) -> None:
+        self.bucket = os.environ["BACKUP_S3_BUCKET"]
+        self.key_id = os.environ["AWS_ACCESS_KEY_ID"]
+        self.secret = os.environ["AWS_SECRET_ACCESS_KEY"]
+        self.region = os.environ.get("AWS_REGION", "us-east-1")
+        self.host = f"{self.bucket}.s3.{self.region}.amazonaws.com"
+
+    def request(self, method: str, path: str, query: dict[str, str] | None = None,
+                headers: dict[str, str] | None = None, body: bytes = b"") -> tuple[int, str, dict[str, str], bytes]:
+        query = query or {}
+        payload_hash = hashlib.sha256(body).hexdigest()
+        signed = sign(method, self.host, path, query, headers or {}, payload_hash,
+                      dt.datetime.now(dt.timezone.utc), self.region, self.key_id, self.secret)
+        signed.pop("host")
+        url = f"https://{self.host}{quote(path, safe='/-_.~')}"
+        if query:
+            url += "?" + canonical_query(query)
+        data = body if method in {"PUT", "POST"} else None
+        req = urllib.request.Request(url, data=data, method=method, headers=signed)
+        if data is not None:
+            req.add_header("Content-Type", "application/octet-stream")
+        try:
+            with urllib.request.urlopen(req, timeout=60) as response:
+                return response.status, "", {k.lower(): v for k, v in response.headers.items()}, response.read()
+        except urllib.error.HTTPError as error:
+            text = error.read().decode("utf-8", "replace")
+            match = re.search(r"<Code>([A-Za-z]+)</Code>", text)
+            return error.code, match.group(1) if match else "", {}, b""
+
+
+def main() -> int:
+    if sys.argv[1:] == ["--self-test"]:
+        return self_test()
+    for name in ("BACKUP_S3_BUCKET", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+        if not os.environ.get(name):
+            print(f"FAIL setup: {name} is not set in the container")
+            return 1
+    s3 = Writer()
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    key = f"/{PREFIX}/{stamp}-a.txt"
+    v1, v2 = f"check v1 {stamp}\n".encode(), f"check v2 {stamp}\n".encode()
+    good = {"x-amz-server-side-encryption": "AES256", "x-amz-storage-class": "GLACIER_IR"}
+    results: list[tuple[str, str, int, str]] = []
+
+    def check(name: str, expected: str, outcome: tuple[int, str, dict[str, str], bytes]) -> tuple[int, str, dict[str, str], bytes]:
+        results.append((name, expected, outcome[0], outcome[1]))
+        return outcome
+
+    # 6.1 / 6.3: positive PUT (SSE AES256, GLACIER_IR, If-None-Match) and GET.
+    put = check("put_sse_gir_if_none_match", "200", s3.request("PUT", key, headers={**good, "if-none-match": "*"}, body=v1))
+    version = put[2].get("x-amz-version-id", "")
+    get = check("get_object", "200", s3.request("GET", key))
+    results.append(("get_object_body_matches", "yes", 0, "yes" if get[3] == v1 else "no"))
+    # 6.2: policy edges.
+    check("put_without_sse", "403", s3.request("PUT", f"/{PREFIX}/{stamp}-b.txt",
+          headers={"x-amz-storage-class": "GLACIER_IR", "if-none-match": "*"}, body=v1))
+    check("put_standard_class", "403", s3.request("PUT", f"/{PREFIX}/{stamp}-c.txt",
+          headers={"x-amz-server-side-encryption": "AES256", "x-amz-storage-class": "STANDARD", "if-none-match": "*"}, body=v1))
+    check("delete_object", "403", s3.request("DELETE", key))
+    check("delete_object_version", "403", s3.request("DELETE", key, query={"versionId": version or "null"}))
+    check("list_bucket", "403", s3.request("GET", "/", query={"list-type": "2", "prefix": "db-backups/"}))
+    versioning = b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>'
+    check("put_bucket_versioning", "403", s3.request("PUT", "/", query={"versioning": ""},
+          headers={"content-md5": base64.b64encode(hashlib.md5(versioning).digest()).decode()}, body=versioning))
+    # A well-formed body sent with a deliberately wrong Content-MD5: S3 rejects
+    # a digest mismatch, so this can never replace the real lifecycle rules even
+    # if the Deny were missing (that would be a 400 BadDigest, not a 200). An
+    # empty body is no good: S3 answers 400 MissingRequestBodyError before IAM.
+    lifecycle = (b'<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Rule>'
+                 b'<ID>probe-never-applied</ID><Filter><Prefix>db-backups/checks/</Prefix></Filter>'
+                 b'<Status>Enabled</Status><Expiration><Days>3650</Days></Expiration></Rule></LifecycleConfiguration>')
+    wrong_md5 = base64.b64encode(hashlib.md5(b"not the body").digest()).decode()
+    check("put_lifecycle_configuration", "403", s3.request("PUT", "/", query={"lifecycle": ""},
+          headers={"content-md5": wrong_md5}, body=lifecycle))
+    # 6.3 / 6.4: overwrite and the candidate If-None-Match Deny.
+    check("overwrite_with_if_none_match", "412", s3.request("PUT", key, headers={**good, "if-none-match": "*"}, body=v2))
+    check("overwrite_without_if_none_match", "403", s3.request("PUT", key, headers=good, body=v2))
+    check("new_key_without_if_none_match", "403", s3.request("PUT", f"/{PREFIX}/{stamp}-d.txt", headers=good, body=v1))
+    after = s3.request("GET", key)
+    results.append(("object_still_v1_after_checks", "yes", 0, "yes" if after[3] == v1 else "no"))
+
+    failed = 0
+    print("| check | expected | got | s3 code | result |")
+    print("| --- | --- | --- | --- | --- |")
+    for name, expected, status, code in results:
+        got = code if status == 0 else str(status)
+        ok = got == expected
+        failed += not ok
+        print(f"| {name} | {expected} | {got} | {code if status else ''} | {'PASS' if ok else 'FAIL'} |")
+    print(f"\n{len(results) - failed}/{len(results)} passed; scratch key prefix {PREFIX}/{stamp}-*")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
