@@ -56,13 +56,14 @@ Forward-auth rules:
 ## Services using forward auth
 
 - `fleet-catchup`
+- `honeymoon-planner`
 - `waiting`
 
 ## Consequences
 
 - Each forward-auth app needs an Authentik proxy provider (forward auth, single
   application), an application with a group binding, and membership in the
-  embedded outpost. Waiting and Fleet Catch-Up are defined in
+  embedded outpost. Waiting, Fleet Catch-Up and Honeymoon Planner are defined in
   `services/authentik/blueprints/40-waiting-forward-auth.yaml`. That blueprint
   replaces the embedded outpost provider list, so every forward-auth provider
   is named there. It applies on the next authentik deploy.
