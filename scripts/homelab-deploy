@@ -401,18 +401,58 @@ matches_redeploy_patterns() {
 
 changed_services() {
   local files service path host_config
+  local secrets_changed="false" secret_compare="narrow" secret_hit
+  local before_manifest="" after_manifest=""
+  local before_sha after_sha before_contract after_contract
   files="$(changed_files)"
+  # A service-secrets.yaml edit used to select every enabled service. Compare
+  # each service's required and optional key contract so only the services
+  # whose keys changed are deployed. An unknown before/after manifest stays
+  # wide so a secret change is not skipped.
+  if echo "${files}" | grep -qx "service-secrets.yaml"; then
+    secrets_changed="true"
+    before_manifest="$(mktemp)"
+    after_manifest="$(mktemp)"
+    before_sha="${BEFORE_SHA:-}"
+    after_sha="${AFTER_SHA:-HEAD}"
+    if [[ -z "${before_sha}" || "${before_sha}" == "0000000000000000000000000000000000000000" ]]; then
+      secret_compare="wide"
+    elif ! git -C "${BASE_DIR}" show "${before_sha}:service-secrets.yaml" > "${before_manifest}" 2>/dev/null; then
+      # Missing history is not proof the contract was unchanged.
+      secret_compare="wide"
+    fi
+    if [[ "${secret_compare}" == "narrow" ]] && ! git -C "${BASE_DIR}" show "${after_sha}:service-secrets.yaml" > "${after_manifest}" 2>/dev/null; then
+      secret_compare="wide"
+    fi
+  fi
+
   while IFS='|' read -r service path; do
     [[ -n "${service}" ]] || continue
     host_config="hosts/${HOST}/${service}.env.config"
+    secret_hit="false"
+    if [[ "${secrets_changed}" == "true" ]]; then
+      if [[ "${secret_compare}" == "wide" ]]; then
+        secret_hit="true"
+      else
+        before_contract="$(service_secret_contract_lines "${before_manifest}" "${service}")"
+        after_contract="$(service_secret_contract_lines "${after_manifest}" "${service}")"
+        if [[ "${before_contract}" != "${after_contract}" ]]; then
+          secret_hit="true"
+        fi
+      fi
+    fi
     if echo "${files}" | grep -qx "hosts/${HOST}/services.yaml" ||
-      echo "${files}" | grep -qx "service-secrets.yaml" ||
+      [[ "${secret_hit}" == "true" ]] ||
       echo "${files}" | grep -qx "${host_config}" ||
       echo "${files}" | grep -q "^${path}/" ||
       matches_redeploy_patterns "${files}" "${BASE_DIR}/${path}/ops.yaml"; then
       echo "${service}"
     fi
   done < <(service_entries)
+
+  if [[ -n "${before_manifest}" ]]; then
+    rm -f "${before_manifest}" "${after_manifest}"
+  fi
 }
 
 caddy_config_changed() {
