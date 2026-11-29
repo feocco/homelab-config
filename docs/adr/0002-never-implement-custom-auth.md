@@ -45,6 +45,25 @@ Forward-auth rules:
   when Docker's default address pools cannot allocate another auto network;
   it must not join an external or shared network. `scripts/tests/check-idp-isolation`
   enforces this for every service listed below.
+- When a forward-auth app is also reachable without Caddy (a
+  `tailscale-serve` port, or other containers via `host.docker.internal`),
+  set `route_proxy_secret_env` in its `ops.yaml`. Caddy then adds
+  `X-Homelab-Proxy-Auth` from its environment in the authenticated handle,
+  where the value comes from the host-shared private overlay
+  (`<host>/shared.env`, one copy that both Caddy and the app render),
+  after `forward_auth`, and strips client copies at site level. The app
+  compares it in constant time before trusting any `X-Authentik-*` header,
+  and answers 401 when the secret is unset or wrong (HL-SEC-011).
+- The authenticated handle drops the client `Authorization` header after
+  `forward_auth`, so Basic credentials reach Authentik and never the app. The
+  bypass handle keeps it for bearer callers.
+- Accepted residual (HL-SEC-011, low): the Authentik embedded outpost's access
+  log records the full request path, so a client that calls
+  `/outpost.goauthentik.io/start?rd=<url>` directly with a capability link in
+  `rd` leaves that link in the authentik-server log. The normal signed-out
+  redirect does not log it. The log stays on the Mac mini, readable only from
+  the tailnet, and the links are read-only, need a homelab-owners session and
+  expire within 7 days.
 - A forged client `X-Authentik-Username` is stripped by Caddy; this is verified
   live on each new forward-auth route.
 - The ADR 0001 rule "proxy-supplied identity headers are never trusted" still
