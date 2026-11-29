@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Keep a host from moving backwards when deploy runs finish out of order.
+#
+# Every deploy job runs this before it touches the host:
+#
+#   deploy-sha-guard check  --marker FILE --sha RUN_SHA [--before PUSH_BEFORE_SHA] [--repo DIR]
+#   deploy-sha-guard record --marker FILE --sha RUN_SHA
+#
+# FILE holds the commit last deployed on the host (first line). `check` prints
+# and appends to $GITHUB_OUTPUT:
+#   deploy=false  when RUN_SHA is a strict ancestor of the deployed commit, so
+#                 this run is older than what the host already has;
+#   deploy=true   otherwise, with base=<sha> for `homelab-deploy --changed`:
+#                 the deployed commit when it is an ancestor of RUN_SHA (so the
+#                 changes of a run that was skipped or replaced in the queue are
+#                 still deployed), else the push's before SHA.
+# `record` writes FILE atomically after a successful deploy.
+set -euo pipefail
+
+usage() {
+  sed -n '4,18p' "$0" | sed 's/^# \{0,1\}//' >&2
+  exit 2
+}
+
+command="${1:-}"
+[[ "${command}" == "check" || "${command}" == "record" ]] || usage
+shift
+marker="" sha="" before="" repo="."
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --marker) marker="${2:-}"; shift 2 ;;
+    --sha) sha="${2:-}"; shift 2 ;;
+    --before) before="${2:-}"; shift 2 ;;
+    --repo) repo="${2:-}"; shift 2 ;;
+    *) usage ;;
+  esac
+done
+[[ -n "${marker}" ]] || usage
+if [[ ! "${sha}" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "deploy-sha-guard: --sha must be a full 40-character commit SHA" >&2
+  exit 2
+fi
+
+log() { echo "deploy-sha-guard: $*"; }
+emit() {
+  echo "$1"
+  if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+    echo "$1" >> "${GITHUB_OUTPUT}"
+  fi
+}
+
+if [[ "${command}" == "record" ]]; then
+  mkdir -p "$(dirname "${marker}")"
+  tmp="$(mktemp "${marker}.XXXXXX")"
+  {
+    echo "${sha}"
+    echo "run=${GITHUB_RUN_ID:-local} event=${GITHUB_EVENT_NAME:-local} recorded_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } > "${tmp}"
+  mv -f "${tmp}" "${marker}"
+  log "recorded deployed commit ${sha:0:12} in ${marker}"
+  exit 0
+fi
+
+deployed=""
+if [[ -f "${marker}" ]]; then
+  deployed="$(head -n 1 "${marker}" | tr -d '[:space:]')"
+fi
+run="${sha:0:12}"
+
+if [[ -z "${deployed}" ]]; then
+  log "no deployed commit recorded on this host; deploying ${run}"
+  emit "deploy=true"
+  emit "base=${before}"
+elif [[ ! "${deployed}" =~ ^[0-9a-f]{40}$ ]] || ! git -C "${repo}" cat-file -e "${deployed}^{commit}" 2>/dev/null; then
+  log "deployed commit '${deployed:0:12}' is not in this checkout's history; deploying ${run}"
+  emit "deploy=true"
+  emit "base=${before}"
+elif [[ "${deployed}" == "${sha}" ]]; then
+  log "host already has ${run}; redeploying the same commit"
+  emit "deploy=true"
+  emit "base=${before}"
+elif git -C "${repo}" merge-base --is-ancestor "${sha}" "${deployed}"; then
+  log "SKIP: ${run} is older than the deployed ${deployed:0:12}; this run would roll the host back"
+  if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+    echo "::notice title=Deploy skipped::${run} is older than ${deployed:0:12}, already deployed on this host."
+  fi
+  emit "deploy=false"
+  emit "base="
+elif git -C "${repo}" merge-base --is-ancestor "${deployed}" "${sha}"; then
+  log "deployed ${deployed:0:12} is behind ${run}; deploying changes since ${deployed:0:12}"
+  emit "deploy=true"
+  emit "base=${deployed}"
+else
+  log "deployed ${deployed:0:12} and ${run} have diverged (canary?); deploying ${run}"
+  emit "deploy=true"
+  emit "base=${before}"
+fi
