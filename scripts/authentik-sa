@@ -17,9 +17,11 @@ Bot box side (needs gh; never prints a credential):
   fetch <name> <url>      the caller helper: HTTPS-only GET as the account, body to stdout
 Mac mini runner side (called by .github/workflows/authentik-service-accounts.yml):
   host-apply --action list|rotate|revoke|prune [--account NAME] [--stamp STAMP]
-  host-notify --title T --url RUN_URL [--log FILE]
-                          failure push through the homelab-functions container's own
-                          token (called by .github/workflows/authentik-sa-weekly-check.yml)
+  host-notify --title T --url RUN_URL [--log FILE] [--container NAME]
+                          failure push through a container that already holds
+                          HOMELAB_FUNCTIONS_TOKEN (homelab-functions on the Mac mini,
+                          or homelab-smoke-signal on the NAS). The weekly check uses
+                          the Mac mini path; the watchdog's NAS job uses the NAS path.
 
 Values only ever travel through stdin, a 600 file in a 700 dir, or an
 environment variable passed to `docker exec -e NAME` by name.
@@ -52,9 +54,18 @@ WEEKLY_WORKFLOW_FILE = "authentik-sa-weekly-check.yml"
 WATCHDOG_MAX_AGE_DAYS = 8
 WATCHDOG_MAX_PENDING_HOURS = 6
 FUNCTIONS_CONTAINER = os.environ.get("HOMELAB_FUNCTIONS_CONTAINER", "homelab-functions")
+NAS_NOTIFY_CONTAINER = os.environ.get("AUTHENTIK_SA_NAS_NOTIFY_CONTAINER", "homelab-smoke-signal")
 FUNCTIONS_URL = os.environ.get("HOMELAB_FUNCTIONS_URL", "http://maclabs-mac-mini.taildf3445.ts.net:8091")
 NOTIFY_TAG = "authentik-sa"
 EXPIRY_FAILURE = "managed tokens expired or within 16-day safety margin"
+# Two different margins on purpose. rotate uses 31 days so a monthly run on the
+# 1st still replaces a token issued on the 1st of a short month (Feb 1 -> Mar 18
+# expiry is 17 days out on Mar 1, which is under the 30-day age floor). list
+# stays at 16 days so a healthy token does not fail the weekly check and phone
+# Joe through the second half of its life.
+MIN_ROTATE_AFTER_DAYS = 30
+ROTATE_EXPIRY_SAFETY_DAYS = 31
+LIST_EXPIRY_ALERT_DAYS = 16
 PRIVILEGE_FAILURE = "service accounts with extra groups"
 GH_REPO = os.environ.get("AUTHENTIK_SA_GH_REPO", "feocco/homelab-config")
 GH_ENV = "authentik-service-accounts"
@@ -164,9 +175,6 @@ def grace_seconds(grace: str) -> int:
     return int(m.group(2)) * (3600 if m.group(1) == "hours" else 60)
 
 
-MIN_ROTATE_AFTER_DAYS = 30
-EXPIRY_SAFETY_DAYS = 16
-
 
 def floored_rotate_after_days(value) -> int:
     return max(int(value), MIN_ROTATE_AFTER_DAYS)
@@ -187,7 +195,7 @@ def parse_expires(raw) -> dt.datetime | None:
     return expires
 
 
-def within_expiry_safety(expires, *, now: dt.datetime | None = None, days: int = EXPIRY_SAFETY_DAYS) -> bool:
+def within_expiry_safety(expires, *, now: dt.datetime | None = None, days: int = ROTATE_EXPIRY_SAFETY_DAYS) -> bool:
     expires = parse_expires(expires)
     if expires is None:
         return False
@@ -532,7 +540,7 @@ def issued_at(identifier):
 if action == "list":
     violations = []
     expiry_problems = []
-    safety = datetime.timedelta(days=int(os.environ.get("SA_EXPIRY_SAFETY_DAYS", "16")))
+    safety = datetime.timedelta(days=int(os.environ.get("SA_LIST_EXPIRY_ALERT_DAYS", "16")))
     for user in User.objects.filter(type="service_account"):
         tokens = [
             {"identifier": t.identifier, "intent": t.intent, "expires": t.expires, "expiring": t.expiring,
@@ -584,7 +592,7 @@ elif action == "rotate":
     grace = datetime.timedelta(seconds=int(os.environ["SA_GRACE_SECONDS"]))
     min_after = int(os.environ.get("SA_MIN_ROTATE_AFTER_DAYS", "30"))
     rotate_after = datetime.timedelta(days=max(int(os.environ["SA_ROTATE_AFTER_DAYS"]), min_after))
-    safety = datetime.timedelta(days=int(os.environ.get("SA_EXPIRY_SAFETY_DAYS", "16")))
+    safety = datetime.timedelta(days=int(os.environ.get("SA_ROTATE_EXPIRY_SAFETY_DAYS", "31")))
     existing = Token.objects.filter(identifier=identifier).first()
     if existing is not None:
         if existing.user_id != user.pk or existing.key != key:
@@ -652,7 +660,8 @@ def cmd_host_apply(args) -> int:
     env = {
         "SA_ACTION": args.action,
         "SA_MANAGED": MANAGED,
-        "SA_EXPIRY_SAFETY_DAYS": str(EXPIRY_SAFETY_DAYS),
+        "SA_LIST_EXPIRY_ALERT_DAYS": str(LIST_EXPIRY_ALERT_DAYS),
+        "SA_ROTATE_EXPIRY_SAFETY_DAYS": str(ROTATE_EXPIRY_SAFETY_DAYS),
         "SA_MIN_ROTATE_AFTER_DAYS": str(MIN_ROTATE_AFTER_DAYS),
     }
     if args.action in ("rotate", "revoke"):
@@ -1009,8 +1018,11 @@ import json, os, sys, urllib.request
 body = json.dumps({"title": os.environ["SA_NOTIFY_TITLE"], "message": os.environ["SA_NOTIFY_MESSAGE"],
                    "tag": os.environ["SA_NOTIFY_TAG"], "url": os.environ.get("SA_NOTIFY_URL") or None,
                    "feedback": False}).encode()
-port = os.environ.get("SERVICE_PORT", "8091")
-req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/notify/joe", data=body, method="POST", headers={
+if os.environ.get("SA_NOTIFY_VIA") == "remote":
+    target = os.environ["HOMELAB_FUNCTIONS_URL"].rstrip("/") + "/v1/notify/joe"
+else:
+    target = "http://127.0.0.1:" + os.environ.get("SERVICE_PORT", "8091") + "/v1/notify/joe"
+req = urllib.request.Request(target, data=body, method="POST", headers={
     "Authorization": "Bearer " + os.environ["HOMELAB_FUNCTIONS_TOKEN"], "Content-Type": "application/json"})
 with urllib.request.urlopen(req, timeout=20) as resp:
     status = json.loads(resp.read() or b"{}").get("status")
@@ -1022,7 +1034,7 @@ sys.exit(0 if resp.status == 200 and status == "sent" else 1)
 def failure_summary(log: str) -> str:
     """One line for the push: the host's own failure text, never a value (list prints none)."""
     for line in log.splitlines():
-        for marker in (EXPIRY_FAILURE, PRIVILEGE_FAILURE, "authentik-sa: "):
+        for marker in (EXPIRY_FAILURE, PRIVILEGE_FAILURE, "authentik-sa watchdog:", "authentik-sa: "):
             if marker in line:
                 return line[line.find(marker):].strip()[:400]
     return "the host job failed before it reported; runner, Docker or Authentik may be down"
@@ -1034,15 +1046,19 @@ def notify_message(summary: str) -> str:
 
 
 def cmd_host_notify(args) -> int:
-    """Runner side: push through the homelab-functions container, using the token
-    already in that container's environment. No secret reaches the workflow."""
+    """Runner side: push through a container that already holds the token.
+    The Mac mini weekly job uses homelab-functions (localhost). The NAS
+    watchdog job uses homelab-smoke-signal, which posts to HOMELAB_FUNCTIONS_URL.
+    No secret reaches the workflow."""
     log = pathlib.Path(args.log).read_text(errors="replace") if args.log and pathlib.Path(args.log).exists() else ""
+    container = getattr(args, "container", None) or FUNCTIONS_CONTAINER
     env = {"SA_NOTIFY_TITLE": args.title, "SA_NOTIFY_MESSAGE": notify_message(failure_summary(log)),
-           "SA_NOTIFY_TAG": NOTIFY_TAG, "SA_NOTIFY_URL": args.url or ""}
+           "SA_NOTIFY_TAG": NOTIFY_TAG, "SA_NOTIFY_URL": args.url or "",
+           "SA_NOTIFY_VIA": "remote" if container != FUNCTIONS_CONTAINER else "local"}
     cmd = ["docker", "exec", "-i"]
     for key in sorted(env):
         cmd += ["-e", key]
-    cmd += [FUNCTIONS_CONTAINER, "python", "-c", NOTIFY_CODE]
+    cmd += [container, "python", "-c", NOTIFY_CODE]
     return subprocess.run(cmd, env={**os.environ, **env}).returncode
 
 
@@ -1154,6 +1170,8 @@ def main(argv: list[str]) -> int:
     p.add_argument("--title", required=True)
     p.add_argument("--url", default="")
     p.add_argument("--log", default="")
+    p.add_argument("--container", default=FUNCTIONS_CONTAINER,
+                   help="container that already holds HOMELAB_FUNCTIONS_TOKEN")
     p.set_defaults(fn=cmd_host_notify)
     args = parser.parse_args(argv)
     args.failure = ""

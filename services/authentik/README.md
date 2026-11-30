@@ -136,15 +136,19 @@ There is one account per consumer, named `sa-<consumer>`.
   runs only for service accounts, so they cannot get an interactive session
   at `auth.home.feocco.com`, with or without their app password.
 - Credentials are app passwords: expiring, 45 days, rotated at day 30, with a
-  short grace window for the previous one. A weekly `rotate` check means a
-  password is replaced 30 to 36 days after it was issued, so a 1 February
-  issue is still replaced in the first week of March instead of waiting
-  until April. `rotate` is a no-op that reports `unchanged` when the current
+  short grace window for the previous one. Rotation runs on the 1st of each
+  month. `rotate` is a no-op that reports `unchanged` when the current
   managed app password is younger than `rotate_after_days` (never less than
-  30), unless Authentik's expiry is within 16 days or already past; then
+  30), unless Authentik's expiry is within 31 days or already past; then
   rotate proceeds as a safety override, even if the password is still under
-  30 days old. `list` exits non-zero and says why when any account's current
-  managed app password is within those 16 days or already expired.
+  30 days old. That 31-day override is what makes a 1 February issue get
+  replaced on 1 March (28 or 29 days later, 16 or 17 days of life left)
+  instead of waiting until April, when the password would already be dead.
+  `list` exits non-zero and says why when any account's current managed app
+  password is within 16 days of expiry or already expired. The weekly list
+  stays at 16 days so a healthy password does not fail and phone Joe during
+  the second half of its life. The monthly rotate, not the weekly list, is
+  what closes the short-month gap.
   Grace-window leftovers from a finished rotation are ignored. To replace a
   password early, `revoke` it first, then `rotate`. `rotate` first applies blueprint 50
   (a deploy does not restart Authentik, so a new blueprint would otherwise wait
@@ -177,19 +181,21 @@ reach Joe, never a success):
   not expiring, or an account with extra groups or roles) or the job fails
   before it lists, `host-notify` pushes one notification to Joe through the
   `homelab-functions` container, using the token already in that container.
-- `.github/workflows/authentik-sa-watchdog.yml` runs daily on a GitHub-hosted
-  runner, so it still works when the Mac mini, its runner or the tailnet is
-  down. `authentik-sa watchdog` fails when the weekly check has not passed in
-  8 days, its newest run failed, or a run has been queued or running for over
-  6 hours. A failed scheduled run reaches Joe as GitHub's failed-workflow
-  notification. If the whole Mac mini is down, homelab-smoke-signal on the
-  NAS also alerts.
+- `.github/workflows/authentik-sa-watchdog.yml` runs daily. A GitHub-hosted
+  job still evaluates the dead-man check when both home runners are down.
+  `authentik-sa watchdog` fails when the weekly check has not passed in 8
+  days, its newest run failed, or a run has been queued or running for over
+  6 hours. A second job on the nasfeo runner runs the same check and, on
+  failure, `host-notify --container homelab-smoke-signal` pushes to Joe
+  through that container's existing token. That is the missed-run alert:
+  Joe's Gmail filter archives GitHub's failed-workflow emails, so those do
+  not count. If the whole Mac mini is down, homelab-smoke-signal already
+  pages for the outage.
 - On the bot box, `rotate`, `list` and `watchdog` take `--notify`: on a
   non-zero exit they push to Joe with `$HOMELAB_FUNCTIONS_TOKEN`. Box `list`
   exits non-zero whenever the host run failed, and `rotate` refuses to mint a
   password when the host list it relies on failed or did not report the
-  account. The bot's rotation routine runs `rotate <name> --notify` and
-  `watchdog --notify`.
+  account. The rotation routine stays monthly on the 1st.
 
 `rotate` generates the value in-process, writes it to the
 `authentik-service-accounts` environment (main only) from stdin, and
