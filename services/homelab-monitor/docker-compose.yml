@@ -115,6 +115,31 @@ services:
         max-file: "1"
         compress: "false"
 
+  api-credit-exporter:
+    image: python:3.12-slim
+    container_name: homelab-monitor-api-credit-exporter
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      XAI_MANAGEMENT_KEY: ${XAI_MANAGEMENT_KEY:-}
+      XAI_TEAM_ID: ${XAI_TEAM_ID:-}
+      API_CREDIT_EXPORTER_PORT: ${API_CREDIT_EXPORTER_PORT:-9109}
+      API_CREDIT_CACHE_TTL_SECONDS: ${API_CREDIT_CACHE_TTL_SECONDS:-900}
+      HOMELAB_FUNCTIONS_URL: ${HOMELAB_FUNCTIONS_URL:-}
+      HOMELAB_FUNCTIONS_TOKEN: ${HOMELAB_FUNCTIONS_TOKEN:-}
+    command:
+      - python
+      - /app/exporters/api_credit_exporter.py
+    volumes:
+      - ./exporters:/app/exporters:ro
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "1"
+        compress: "false"
+
 volumes:
   prometheus_data:
   grafana_data:

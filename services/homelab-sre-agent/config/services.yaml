@@ -168,6 +168,7 @@ services:
       - homelab-monitor-blackbox-exporter
       - homelab-monitor-docker-stats-exporter
       - homelab-monitor-openai-cost-exporter
+      - homelab-monitor-api-credit-exporter
     images:
       - prom/prometheus:*
       - grafana/grafana:*
