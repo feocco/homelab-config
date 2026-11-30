@@ -1,0 +1,40 @@
+name: Authentik service-account watchdog
+run-name: authentik-sa watchdog
+
+# Verification and alerting only (charter: adding verification is normal tier).
+# Dead-man check for authentik-sa-weekly-check.yml, on a GitHub-hosted runner so
+# it keeps working when the Mac mini, its runner or the tailnet is down. Fails
+# when the weekly check has not passed in 8 days, its newest run failed, or a
+# run has sat queued or running for over 6 hours (runner offline). A failed
+# scheduled run is GitHub's failed-workflow notification to Joe. Success is
+# silent. It reads Actions run metadata only and touches no host.
+
+on:
+  schedule:
+    - cron: "41 15 * * *"  # daily 15:41 UTC (10:41 AM ET)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: authentik-sa-watchdog
+  cancel-in-progress: true
+
+jobs:
+  watchdog:
+    name: Weekly check is alive
+    if: github.repository == 'feocco/homelab-config'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Check the weekly run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/authentik-sa watchdog

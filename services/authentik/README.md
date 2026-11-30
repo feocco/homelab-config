@@ -162,10 +162,34 @@ Lifecycle, from the bot box:
 scripts/authentik-sa rotate sa-grok-bot   # issue or rotate, write the box secret, smoke test
 scripts/authentik-sa smoke sa-grok-bot    # HTTPS only; refuses http://
 scripts/authentik-sa fetch sa-grok-bot https://catchup.home.feocco.com/   # caller helper
-scripts/authentik-sa list                 # accounts, groups, token ids and expiry (no values); fails if a current password is within 16 days of expiry or already expired
+scripts/authentik-sa list                 # accounts, groups, token ids and expiry (no values); fails if a current password is within 16 days of expiry or already expired, or the host job failed
+scripts/authentik-sa watchdog             # dead-man: fails if the weekly check has not passed in 8 days, its newest run failed, or a run is stuck
 scripts/authentik-sa revoke sa-grok-bot   # delete every app password and session
 scripts/authentik-sa prune                # delete expired managed app passwords
 ```
+
+Weekly check and alerts (quiet: only failures, near-expiry and missed runs
+reach Joe, never a success):
+
+- `.github/workflows/authentik-sa-weekly-check.yml` runs `host-apply --action
+  list` on the macmini runner every Monday. It never rotates and reads no
+  secret. When the list fails (a password within 16 days of expiry, expired,
+  not expiring, or an account with extra groups or roles) or the job fails
+  before it lists, `host-notify` pushes one notification to Joe through the
+  `homelab-functions` container, using the token already in that container.
+- `.github/workflows/authentik-sa-watchdog.yml` runs daily on a GitHub-hosted
+  runner, so it still works when the Mac mini, its runner or the tailnet is
+  down. `authentik-sa watchdog` fails when the weekly check has not passed in
+  8 days, its newest run failed, or a run has been queued or running for over
+  6 hours. A failed scheduled run reaches Joe as GitHub's failed-workflow
+  notification. If the whole Mac mini is down, homelab-smoke-signal on the
+  NAS also alerts.
+- On the bot box, `rotate`, `list` and `watchdog` take `--notify`: on a
+  non-zero exit they push to Joe with `$HOMELAB_FUNCTIONS_TOKEN`. Box `list`
+  exits non-zero whenever the host run failed, and `rotate` refuses to mint a
+  password when the host list it relies on failed or did not report the
+  account. The bot's rotation routine runs `rotate <name> --notify` and
+  `watchdog --notify`.
 
 `rotate` generates the value in-process, writes it to the
 `authentik-service-accounts` environment (main only) from stdin, and
