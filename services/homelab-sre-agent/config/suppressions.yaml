@@ -20,4 +20,10 @@
 #     reason: Port scanners closing connections; no client impact (see the incident trail)
 #     expires: 2027-02-01
 #     owner: incident-worker
-suppressions: []
+suppressions:
+  - id: hello-nas-synthetic-pipeline-test
+    service: hello-nas
+    match: "ERROR pipeline test e2e-worker-1795987058: synthetic failure injected by Engineer Bot to prove worker triage"
+    reason: "One-off synthetic pipeline-test injection and the service stayed healthy. Family episode:hello-nas:47b05013c5d560a7e9d6c3171bdbab57a11a381024cda9cad6cead6c279bf1ea. https://github.com/feocco/hello-nas/issues/7"
+    expires: 2026-12-13
+    owner: incident-worker
