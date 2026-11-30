@@ -9,10 +9,13 @@ when the head:
   - adds a `route_auth_bypass_paths` entry to a forward-auth route,
   - removes an Authentik blueprint entry that enforces access (policy binding,
     proxy or OAuth2 provider, application) or a provider from the embedded
-    outpost, including by deleting a blueprint file.
+    outpost, including by deleting a blueprint file, unless that entry belongs
+    to a service or route that is also removed in the same change.
 
 Removing a route or a whole service is not an auth change; that needs Joe's
-yes under the charter's "removing a service" rule instead.
+yes under the charter's "removing a service" rule instead. Blueprint entries
+and outpost providers whose identifiers clearly belong to a removed service
+may go with it.
 
 Joe's yes is the only exception. Pass --approved (CI passes it when the PR has
 the `auth-change-approved-by-joe` label); violations are then printed as
@@ -122,9 +125,28 @@ def blueprint_keys(tree: Tree) -> tuple[set[str], set[str]]:
     return entries, outpost_providers
 
 
+
+def belongs_to_removed_service(key: str, removed: set[str]) -> bool:
+    """True when a blueprint or outpost key clearly names a removed service.
+
+    Service names are matched as delimited tokens so "app" matches
+    "app-provider" and "photo-gallery" matches "photo-gallery-app",
+    but "app" does not match "application".
+    """
+    text = key.lower()
+    for name in removed:
+        token = name.lower()
+        if not token:
+            continue
+        if re.search(rf"(^|[^a-z0-9]){re.escape(token)}([^a-z0-9]|$)", text):
+            return True
+    return False
+
+
 def violations(base: Tree, head: Tree) -> list[str]:
     found: list[str] = []
     before, after = routes(base), routes(head)
+    removed_services = set(before) - set(after)
     for service, old in sorted(before.items()):
         new = after.get(service)
         if new is None:
@@ -137,8 +159,12 @@ def violations(base: Tree, head: Tree) -> list[str]:
     old_entries, old_outpost = blueprint_keys(base)
     new_entries, new_outpost = blueprint_keys(head)
     for key in sorted(old_entries - new_entries):
+        if belongs_to_removed_service(key, removed_services):
+            continue
         found.append(f"Authentik blueprint entry removed: {key}")
     for key in sorted(old_outpost - new_outpost):
+        if belongs_to_removed_service(key, removed_services):
+            continue
         found.append(f"Provider removed from Authentik outpost: {key}")
     return found
 

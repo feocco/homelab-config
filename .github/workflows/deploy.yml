@@ -39,7 +39,6 @@ on:
           - homelab-monitor
           - homelab-smoke-signal
           - homelab-sre-agent
-          - honeymoon-planner
           - instacart-history-service
           - laundry-monitor
           - mealie

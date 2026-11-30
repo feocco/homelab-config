@@ -21,6 +21,7 @@ usage() {
   cat <<'EOF'
 Usage:
   homelab-deploy [--host HOST] --list
+  homelab-deploy [--host HOST] --list-removed
   homelab-deploy [--host HOST] --all [--dry-run] [--force-recreate] [--canary] [--allow-dirty]
   homelab-deploy [--host HOST] --changed [--dry-run] [--base-dir DIR] [--deploy-base-dir DIR]
   homelab-deploy [--host HOST] <service> [--dry-run] [--force-recreate] [--canary] [--allow-dirty] [--deploy-base-dir DIR]
@@ -48,6 +49,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --list)
       MODE="list"
+      shift
+      ;;
+    --list-removed)
+      MODE="list-removed"
       shift
       ;;
     --all)
@@ -364,6 +369,78 @@ service_path() {
 
 enabled_service_names() {
   service_entries | awk -F'|' '{ print $1 }' | sort
+}
+
+# Enabled service names from an arbitrary host services.yaml (before or after).
+enabled_service_names_from() {
+  local file="$1"
+  awk '
+    function emit() {
+      if (name != "" && enabled != "false") {
+        print name
+      }
+    }
+    /^services:[[:space:]]*$/ {
+      in_services=1
+      next
+    }
+    in_services && /^  [^[:space:]].*:[[:space:]]*$/ {
+      emit()
+      name=$1
+      sub(/:$/, "", name)
+      enabled="true"
+      next
+    }
+    in_services && /^    enabled:/ {
+      enabled=$2
+      next
+    }
+    END {
+      emit()
+    }
+  ' "${file}" | sort
+}
+
+# Services that were enabled on this host in BEFORE_SHA but are not enabled now.
+# Empty when BEFORE_SHA is missing so we do not guess and stop unrelated stacks.
+removed_host_services() {
+  local before_sha="${BEFORE_SHA:-}"
+  local before_file
+  if [[ -z "${before_sha}" || "${before_sha}" == "0000000000000000000000000000000000000000" ]]; then
+    return 0
+  fi
+  before_file="$(mktemp)"
+  if ! git -C "${BASE_DIR}" show "${before_sha}:hosts/${HOST}/services.yaml" > "${before_file}" 2>/dev/null; then
+    rm -f "${before_file}"
+    return 0
+  fi
+  comm -23 <(enabled_service_names_from "${before_file}") <(enabled_service_names)
+  rm -f "${before_file}"
+}
+
+stop_removed_services() {
+  local service service_dir compose_file
+  while read -r service; do
+    [[ -n "${service}" ]] || continue
+    service_dir="${DEPLOY_BASE_DIR}/services/${service}"
+    if [[ -f "${service_dir}/docker-compose.yml" ]]; then
+      compose_file="${service_dir}/docker-compose.yml"
+    elif [[ -f "${service_dir}/compose.yml" ]]; then
+      compose_file="${service_dir}/compose.yml"
+    else
+      echo "Removed service ${service} has no compose file under ${service_dir}; skipping stop."
+      continue
+    fi
+    if [[ "${DRY_RUN}" == "true" ]]; then
+      echo "DRY-RUN: would stop removed service ${service} on ${HOST} (${compose_file})"
+      continue
+    fi
+    echo "Stopping removed service ${service} on ${HOST}."
+    (
+      cd "${service_dir}"
+      compose down --remove-orphans
+    )
+  done < <(removed_host_services)
 }
 
 changed_files() {
@@ -717,14 +794,19 @@ case "${MODE}" in
   list)
     enabled_service_names
     ;;
+  list-removed)
+    removed_host_services
+    ;;
   all)
     require_deploy_allowed
+    stop_removed_services
     while read -r service; do
       [[ -n "${service}" ]] && deploy_service "${service}"
     done < <(enabled_service_names)
     ;;
   changed)
     require_deploy_allowed
+    stop_removed_services
     targets="$(changed_services | sort -u)"
     # The Caddyfile is generated from every service's routes, so route changes
     # in files outside services/caddy never mark caddy as changed. Compare the

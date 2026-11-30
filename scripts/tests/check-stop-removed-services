@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Fixture suite: --list-removed reports host services that left the catalog.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+DEPLOY="${ROOT}/scripts/homelab-deploy"
+tmp="$(mktemp -d)"
+trap 'rm -rf "${tmp}"' EXIT
+fail=0
+
+repo="${tmp}/repo"
+mkdir -p "${repo}/hosts/macmini" "${repo}/scripts" "${repo}/services/keep" "${repo}/services/gone"
+# homelab-deploy sources lib-service-secrets from its own SCRIPT_DIR, but
+# --base-dir points at this fixture repo for git + hosts/*. Copy the helper
+# is unnecessary if we invoke the real script with --base-dir "${repo}" and
+# a hosts file the real helper can find. service_secret_services_file lives
+# in the real scripts/ directory because SCRIPT_DIR is the real one. Good.
+
+cat >"${repo}/hosts/macmini/services.yaml" <<'YML'
+host:
+  name: macmini
+  deploy_base_dir: /tmp/does-not-matter
+
+services:
+  keep:
+    path: services/keep
+    enabled: true
+  gone:
+    path: services/gone
+    enabled: true
+YML
+
+git -C "${repo}" init -q -b main
+git -C "${repo}" -c user.name=t -c user.email=t@example.com add -A
+git -C "${repo}" -c user.name=t -c user.email=t@example.com commit -qm base
+before="$(git -C "${repo}" rev-parse HEAD)"
+
+# Drop "gone" from the catalog.
+python3 - "${repo}/hosts/macmini/services.yaml" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+text = p.read_text()
+old = """  gone:
+    path: services/gone
+    enabled: true
+"""
+if old not in text:
+    raise SystemExit("gone block missing")
+p.write_text(text.replace(old, "", 1))
+PY
+git -C "${repo}" -c user.name=t -c user.email=t@example.com commit -qam 'remove gone'
+
+after="$(git -C "${repo}" rev-parse HEAD)"
+got="$(
+  BEFORE_SHA="${before}" AFTER_SHA="${after}" \
+    "${DEPLOY}" --host macmini --list-removed --base-dir "${repo}" --deploy-base-dir "${tmp}/runtime"
+)"
+if [[ "${got}" != "gone" ]]; then
+  echo "FAIL list-removed: expected 'gone', got '${got}'"
+  fail=1
+else
+  echo "ok list-removed reports the service that left the host catalog"
+fi
+
+# No BEFORE_SHA means do not guess.
+got_empty="$(
+  "${DEPLOY}" --host macmini --list-removed --base-dir "${repo}" --deploy-base-dir "${tmp}/runtime" || true
+)"
+if [[ -n "${got_empty}" ]]; then
+  echo "FAIL list-removed without BEFORE_SHA should be empty, got '${got_empty}'"
+  fail=1
+else
+  echo "ok list-removed is empty without BEFORE_SHA"
+fi
+
+# Unchanged catalog should report nothing.
+got_none="$(
+  BEFORE_SHA="${after}" AFTER_SHA="${after}" \
+    "${DEPLOY}" --host macmini --list-removed --base-dir "${repo}" --deploy-base-dir "${tmp}/runtime"
+)"
+if [[ -n "${got_none}" ]]; then
+  echo "FAIL list-removed on unchanged catalog: '${got_none}'"
+  fail=1
+else
+  echo "ok list-removed is empty when the catalog is unchanged"
+fi
+
+exit "${fail}"
