@@ -181,8 +181,10 @@ if [[ "${cloudflare_dry_run}" == *"mealie.feocco.com"* ]]; then
   exit 1
 fi
 if [[ "${cloudflare_dry_run}" != *"Would upsert Cloudflare A reader.home.feocco.com -> 100.120.139.67 (DNS only)"* ]] || \
-   [[ "${cloudflare_dry_run}" != *"Would upsert Cloudflare A pirate-radio.home.feocco.com -> 100.120.139.67 (DNS only)"* ]]; then
-  echo "Cloudflare DNS dry-run should keep active and retired Pirate Radio hostnames on the service TailVIP" >&2
+   [[ "${cloudflare_dry_run}" != *"Would upsert Cloudflare A pirate-radio.home.feocco.com -> 100.120.139.67 (DNS only)"* ]] || \
+   [[ "${cloudflare_dry_run}" != *"Would upsert Cloudflare A homarr.home.feocco.com -> 100.81.237.11 (DNS only)"* ]] || \
+   [[ "${cloudflare_dry_run}" != *"Would upsert Cloudflare A mealie.home.feocco.com -> 100.81.237.11 (DNS only)"* ]]; then
+  echo "Cloudflare DNS dry-run should keep active, retired Pirate Radio, and retired redirect hostnames" >&2
   echo "${cloudflare_dry_run}" >&2
   exit 1
 fi
