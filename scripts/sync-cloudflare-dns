@@ -204,17 +204,24 @@ def desired_records(base_dir: pathlib.Path, host_name: str) -> list[dict[str, st
     if services.get("caddy", {}).get("enabled") is not False:
         for route in parse_retired_routes(base_dir / "services" / "caddy" / "retired-routes.yaml"):
             hostname = route["hostname"]
-            tailscale_service = route.get("tailscale_service", "")
-            if hostname in active_hostnames or not tailscale_service:
+            if hostname in active_hostnames:
                 continue
-            if tailscale_service not in named_services:
-                raise SystemExit(f"Retired route {hostname} links unknown or disabled Tailscale Service {tailscale_service}")
+            # Keep every documented retired hostname, not only those with a
+            # named Tailscale service. Otherwise prune would delete redirects
+            # such as homarr.home.feocco.com and mealie.home.feocco.com.
+            tailscale_service = route.get("tailscale_service", "")
+            if tailscale_service:
+                if tailscale_service not in named_services:
+                    raise SystemExit(f"Retired route {hostname} links unknown or disabled Tailscale Service {tailscale_service}")
+                value = named_services[tailscale_service]
+            else:
+                value = tailnet_addr
             records.append(
                 {
                     "service": "caddy-retired-route",
                     "type": "A",
                     "name": hostname,
-                    "value": named_services[tailscale_service],
+                    "value": value,
                 }
             )
     return records

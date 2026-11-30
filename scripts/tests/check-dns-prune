@@ -78,8 +78,14 @@ unifi = runpy.run_path(str(root / "scripts" / "sync-unifi-dns"))
 desired_cf = cf["desired_records"](root, "macmini")
 desired_unifi = unifi["desired_records"](root, "macmini")
 desired_names = {row["name"] for row in desired_cf}
-if "pirate-radio.home.feocco.com" not in desired_names:
-    raise SystemExit("expected retired pirate-radio hostname in the Cloudflare desired set")
+desired_unifi_names = {row["name"] for row in desired_unifi}
+retired = runpy.run_path(str(root / "scripts" / "sync-unifi-dns"))["parse_retired_routes"](
+    root / "services" / "caddy" / "retired-routes.yaml"
+)
+missing_cf = [row["hostname"] for row in retired if row["hostname"] not in desired_names]
+missing_unifi = [row["hostname"] for row in retired if row["hostname"] not in desired_unifi_names]
+if missing_cf or missing_unifi:
+    raise SystemExit(f"retired-routes missing from desired set: cloudflare={missing_cf} unifi={missing_unifi}")
 
 cf_result = [
     {
@@ -165,7 +171,7 @@ assert_plan() {
     bad "${label}: plan should delete tagged legacy.example.com leftover"
     printf '%s\n' "${out}" >&2
   fi
-  if grep -Eq 'Would delete.*( A feocco.com ->| mealie.feocco.com| pirate-radio.home.feocco.com| camera.home.arpa|v=spf1)' <<<"${out}"; then
+  if grep -Eq 'Would delete.*( A feocco.com ->| mealie.feocco.com| pirate-radio.home.feocco.com| homarr.home.feocco.com| mealie.home.feocco.com| camera.home.arpa|v=spf1)' <<<"${out}"; then
     bad "${label}: plan must not delete unmanaged, retired-route, or TXT records"
     printf '%s\n' "${out}" >&2
   fi

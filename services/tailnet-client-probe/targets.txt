@@ -5,6 +5,7 @@ docs.home.feocco.com
 grafana.home.feocco.com
 hass-janitor.home.feocco.com
 hello-nas.home.feocco.com
+homarr.home.feocco.com
 home-ops.home.feocco.com
 home.feocco.com
 homelab-functions.home.feocco.com
@@ -14,6 +15,7 @@ instacart-history-service.home.feocco.com
 inventory.home.feocco.com
 laundry-monitor.home.feocco.com
 mealie-planner.home.feocco.com
+mealie.home.feocco.com
 pirate-radio.home.feocco.com
 plant-monitor.home.feocco.com
 reader.home.feocco.com
