@@ -148,6 +148,66 @@ def grace_seconds(grace: str) -> int:
     return int(m.group(2)) * (3600 if m.group(1) == "hours" else 60)
 
 
+MIN_ROTATE_AFTER_DAYS = 30
+
+
+def issued_at(identifier: str, name: str) -> dt.datetime | None:
+    """Issuance time from a managed token id `{name}-{YYYYMMDDTHHMMSSZ}`."""
+    prefix = f"{name}-"
+    if not identifier.startswith(prefix):
+        return None
+    stamp = identifier[len(prefix):]
+    if not STAMP_RE.match(stamp):
+        return None
+    return dt.datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc)
+
+
+def younger_than_rotate_after(issued: dt.datetime, rotate_after_days: int, *, now: dt.datetime | None = None) -> bool:
+    now = now or dt.datetime.now(dt.timezone.utc)
+    if issued.tzinfo is None:
+        issued = issued.replace(tzinfo=dt.timezone.utc)
+    return (now - issued) < dt.timedelta(days=int(rotate_after_days))
+
+
+def last_issued_from_audit(name: str) -> dt.datetime | None:
+    """Newest successful rotate stamp for this account, or None after a later revoke."""
+    if not AUDIT_LOG.exists():
+        return None
+    last_rotate: dt.datetime | None = None
+    last_revoke: dt.datetime | None = None
+
+    def entry_time(entry: dict) -> dt.datetime | None:
+        raw = entry.get("time")
+        if not raw:
+            return None
+        try:
+            parsed = dt.datetime.fromisoformat(str(raw))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed
+
+    for line in AUDIT_LOG.read_text().splitlines():
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if entry.get("account") != name:
+            continue
+        action = entry.get("action")
+        if action == "rotate" and entry.get("result") != "unchanged":
+            token = entry.get("token")
+            issued = issued_at(str(token), name) if token else None
+            if issued is not None:
+                last_rotate = issued
+        elif action == "revoke":
+            last_revoke = entry_time(entry) or last_revoke
+    if last_revoke is not None and (last_rotate is None or last_revoke >= last_rotate):
+        return None
+    return last_rotate
+
+
 # ---------------------------------------------------------------- render
 
 def render_blueprint(accounts: list[dict]) -> str:
@@ -328,8 +388,16 @@ def check_invariants(accounts: list[dict], blueprint_dir: pathlib.Path) -> list[
             grace_seconds(acct.get("grace", ""))
         except Fail as exc:
             errors.append(f"{name}: {exc}")
-        if int(acct.get("rotate_after_days", 0)) >= int(acct.get("lifetime_days", 0)):
-            errors.append(f"{name}: rotate_after_days must be shorter than lifetime_days")
+        try:
+            lifetime_days = int(acct.get("lifetime_days", 0))
+            rotate_after_days = int(acct.get("rotate_after_days", 0))
+        except (TypeError, ValueError):
+            errors.append(f"{name}: lifetime_days and rotate_after_days must be integers")
+        else:
+            if rotate_after_days < MIN_ROTATE_AFTER_DAYS:
+                errors.append(f"{name}: rotate_after_days must be at least {MIN_ROTATE_AFTER_DAYS}")
+            if rotate_after_days >= lifetime_days:
+                errors.append(f"{name}: rotate_after_days must be shorter than lifetime_days")
     # An application with a provider and no binding admits every user,
     # which would include every service account.
     for slug, info in sorted(apps.items()):
@@ -389,6 +457,16 @@ def roles_of(obj):
         names.append(legacy.name)
     return names
 
+def issued_at(identifier):
+    prefix = name + "-"
+    if not identifier.startswith(prefix):
+        return None
+    stamp = identifier[len(prefix):]
+    try:
+        return datetime.datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+
 if action == "list":
     violations = []
     for user in User.objects.filter(type="service_account"):
@@ -419,24 +497,34 @@ elif action == "rotate":
     identifier = f"{name}-{stamp}"
     lifetime = datetime.timedelta(days=int(os.environ["SA_LIFETIME_DAYS"]))
     grace = datetime.timedelta(seconds=int(os.environ["SA_GRACE_SECONDS"]))
+    rotate_after = datetime.timedelta(days=int(os.environ["SA_ROTATE_AFTER_DAYS"]))
     existing = Token.objects.filter(identifier=identifier).first()
     if existing is not None:
         if existing.user_id != user.pk or existing.key != key:
             raise SystemExit(f"{identifier} already exists with different contents; refusing")
         emit(action="rotate", account=name, token=identifier, result="unchanged")
     else:
-        Token.objects.create(
-            identifier=identifier, user=user, intent=TokenIntents.INTENT_APP_PASSWORD, key=key,
-            expiring=True, expires=now + lifetime, description=managed,
-        )
-        emit(action="rotate", account=name, token=identifier, expires=now + lifetime, result="created")
-    for old in Token.objects.filter(user=user, intent=TokenIntents.INTENT_APP_PASSWORD).exclude(identifier=identifier):
-        cutoff = now + grace
-        if not old.expiring or old.expires is None or old.expires > cutoff:
-            old.expiring = True
-            old.expires = cutoff
-            old.save()
-            emit(action="rotate", account=name, token=old.identifier, expires=cutoff, result="grace")
+        newest = None
+        newest_id = None
+        for tok in Token.objects.filter(user=user, intent=TokenIntents.INTENT_APP_PASSWORD, description=managed):
+            issued = issued_at(tok.identifier)
+            if issued is not None and (newest is None or issued > newest):
+                newest, newest_id = issued, tok.identifier
+        if newest is not None and now - newest < rotate_after:
+            emit(action="rotate", account=name, token=newest_id, result="unchanged")
+        else:
+            Token.objects.create(
+                identifier=identifier, user=user, intent=TokenIntents.INTENT_APP_PASSWORD, key=key,
+                expiring=True, expires=now + lifetime, description=managed,
+            )
+            emit(action="rotate", account=name, token=identifier, expires=now + lifetime, result="created")
+            for old in Token.objects.filter(user=user, intent=TokenIntents.INTENT_APP_PASSWORD).exclude(identifier=identifier):
+                cutoff = now + grace
+                if not old.expiring or old.expires is None or old.expires > cutoff:
+                    old.expiring = True
+                    old.expires = cutoff
+                    old.save()
+                    emit(action="rotate", account=name, token=old.identifier, expires=cutoff, result="grace")
     for expired in Token.objects.filter(user=user, description=managed, expiring=True, expires__lt=now):
         emit(action="rotate", account=name, token=expired.identifier, result="pruned")
         expired.delete()
@@ -472,6 +560,7 @@ def cmd_host_apply(args) -> int:
         env.update(
             SA_STAMP=args.stamp,
             SA_LIFETIME_DAYS=str(int(acct["lifetime_days"])),
+            SA_ROTATE_AFTER_DAYS=str(int(acct["rotate_after_days"])),
             SA_GRACE_SECONDS=str(grace_seconds(acct["grace"])),
             SA_KEY=os.environ["SA_KEY"],
         )
@@ -573,24 +662,96 @@ def dispatch(action: str, name: str = "", stamp: str = "") -> str:
     return url
 
 
+def run_log(run_id: str) -> str:
+    return run(["gh", "run", "view", run_id, "-R", GH_REPO, "--log"], capture=True)
+
+
+def last_issued_from_list(name: str) -> dt.datetime | None:
+    """Read-only host list: newest managed token issuance for this account."""
+    url = dispatch("list")
+    run_id = url.rstrip("/").rsplit("/", 1)[-1]
+    newest = None
+    for line in run_log(run_id).splitlines():
+        marker = "authentik-sa "
+        idx = line.find(marker)
+        if idx < 0:
+            continue
+        payload = line[idx + len(marker):].strip()
+        if not payload.startswith("{"):
+            continue
+        try:
+            data = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        if data.get("user") != name:
+            continue
+        for token in data.get("tokens") or []:
+            if not token.get("managed"):
+                continue
+            issued = issued_at(str(token.get("identifier", "")), name)
+            if issued is not None and (newest is None or issued > newest):
+                newest = issued
+    return newest
+
+
+def host_rotate_created(url: str) -> bool:
+    run_id = url.rstrip("/").rsplit("/", 1)[-1]
+    for line in run_log(run_id).splitlines():
+        marker = "authentik-sa "
+        idx = line.find(marker)
+        if idx < 0:
+            continue
+        payload = line[idx + len(marker):].strip()
+        if not payload.startswith("{"):
+            continue
+        try:
+            data = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        if data.get("action") == "rotate" and data.get("result") == "created":
+            return True
+    return False
+
+
 def cmd_rotate(args) -> int:
     acct = account(args.name)
     if acct["retired"]:
         raise Fail(f"{args.name} is retired")
+    rotate_after = int(acct["rotate_after_days"])
+    issued = last_issued_from_audit(args.name)
+    if issued is None and box_file(args.name).exists():
+        # Local history is missing; ask the host before minting a new value.
+        issued = last_issued_from_list(args.name)
+    if issued is not None and younger_than_rotate_after(issued, rotate_after):
+        due = (issued + dt.timedelta(days=rotate_after)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        audit(action="rotate", account=args.name, result="unchanged", next_due=due)
+        print(f"authentik-sa rotate: {args.name} unchanged (younger than {rotate_after} days; next due {due})")
+        return 0
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     key = secrets.token_urlsafe(48)
     sname = secret_name(args.name)
     run(["gh", "secret", "set", sname, "--env", GH_ENV, "-R", GH_REPO], stdin=key)
     url = dispatch("rotate", args.name, stamp)
+    created = host_rotate_created(url)
     stored = []
-    if "box" in acct["stores"]:
+    if created and "box" in acct["stores"]:
         write_box_secret(args.name, key)
         stored.append("box")
     if "github_env" in acct["stores"]:
         stored.append("github_env")
+        if not created:
+            raise Fail(
+                f"host did not create a new token for {args.name}; "
+                "the environment secret may still hold the unused value. "
+                "Re-set it from the current box file or revoke and rotate."
+            )
     else:
         # Box-only account: the environment copy was only the channel to the host.
         run(["gh", "secret", "delete", sname, "--env", GH_ENV, "-R", GH_REPO])
+    if not created:
+        audit(action="rotate", account=args.name, result="unchanged", run=url)
+        print(f"authentik-sa rotate: {args.name} unchanged ({url})")
+        return 0
     smoke = smoke_call(acct, args.name, key) if acct.get("smoke_url") else "skipped"
     audit(action="rotate", account=args.name, token=f"{args.name}-{stamp}", run=url, stores=stored, smoke=smoke)
     print(f"authentik-sa rotate: {args.name} token {args.name}-{stamp} ({url}); smoke {smoke}")

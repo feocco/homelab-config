@@ -135,8 +135,11 @@ There is one account per consumer, named `sa-<consumer>`.
 - Blueprint 50 also adds a deny stage to `default-authentication-flow` that
   runs only for service accounts, so they cannot get an interactive session
   at `auth.home.feocco.com`, with or without their app password.
-- Credentials are app passwords: expiring, 90 days, rotated at day 60, with a
-  short grace window for the previous one. `rotate` first applies blueprint 50
+- Credentials are app passwords: expiring, 45 days, rotated at day 30, with a
+  short grace window for the previous one. `rotate` is a no-op that reports
+  `unchanged` when the current managed app password is younger than
+  `rotate_after_days` (never less than 30). To replace a password early,
+  `revoke` it first, then `rotate`. `rotate` first applies blueprint 50
   (a deploy does not restart Authentik, so a new blueprint would otherwise wait
   for the hourly discovery) and prunes the account's expired app passwords.
   Applying blueprint 50 also re-applies blueprint 40 (its required
