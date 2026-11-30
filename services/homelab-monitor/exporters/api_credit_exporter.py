@@ -145,7 +145,10 @@ def xai_request(
         with urllib.request.urlopen(req, timeout=timeout) as response:
             body = response.read()
     except urllib.error.HTTPError as exc:
-        exc.read()
+        try:
+            exc.read()
+        finally:
+            exc.close()
         raise RuntimeError(f"xai_http_{exc.code}") from None
     except urllib.error.URLError:
         raise RuntimeError("xai_unreachable") from None
@@ -236,7 +239,10 @@ def report_credit(balance: Decimal, burn: Decimal, observed: dt.datetime, timeou
         with urllib.request.urlopen(req, timeout=timeout) as response:
             response.read()
     except urllib.error.HTTPError as exc:
-        exc.read()
+        try:
+            exc.read()
+        finally:
+            exc.close()
         raise RuntimeError(f"report_http_{exc.code}") from None
     except urllib.error.URLError:
         raise RuntimeError("report_unreachable") from None
