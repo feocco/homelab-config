@@ -31,11 +31,9 @@ Enabled app repos, plus this repo:
 `feocco/homelab-log-watcher`, `feocco/mealie-planner`, `feocco/bedtime`,
 `feocco/plant-monitor`, `feocco/laundry-monitor`,
 `feocco/instacart-history-service`, `feocco/streaming-sessions`,
-`feocco/waiting`, `feocco/home-ops`, `feocco/honeymoon-planner`,
-`feocco/homelab-smoke-signal`.
+`feocco/waiting`, `feocco/home-ops`, `feocco/homelab-smoke-signal`.
 
-`honeymoon-planner` and `homelab-smoke-signal` were not on the expected
-candidate list. Both are enabled (`macmini` and `nasfeo`).
+`homelab-smoke-signal` was not on the expected candidate list. It is enabled on `nasfeo`.
 
 `dog-bowl-monitor` and `deploy-gate` were candidates and are excluded below.
 
@@ -57,7 +55,6 @@ candidate list. Both are enabled (`macmini` and `nasfeo`).
 | streaming-sessions | `tests/` is on `main`, including Docker-backed integration tests. `container.yml` only builds and pushes the image, on push to `main`. `monitoring: false`. No blackbox target. | CI tests, typecheck, a deployed health probe, Playwright, a `/verify` skill. | Behavior-bearing refactors are blocked. Comment-only deletions are not. |
 | waiting | `container.yml` runs pytest on pull requests and on pushes to `main` before the image build. `.cursor/skills/verify-waiting` drives the local demo inbox, including a Playwright screenshot. Blackbox probes port `8106/health`. | Ruff and pyright on `main`. | Behavior-bearing refactors are not blocked: use the verify skill. Comment-only deletions are not. Do not open another pytest/ruff/pyright pull request; [#5](https://github.com/feocco/waiting/pull/5) is open. Pytest already runs in `container.yml`. |
 | home-ops | Enabled on macmini. The Compose image is `ghcr.io/feocco/home-ops:f5c9570ed24ab82d73a1c037e1b768ec122903e7`, which is the head of open [pull request #1](https://github.com/feocco/home-ops/pull/1), not `main`. That commit has `tests/`, a `verify` extra that depends on Playwright, and `.cursor/skills/verify-home-ops`. Its `container.yml` only publishes the image. `main` is a stub README. `monitoring: false`. | CI tests, typecheck, a blackbox probe. The verify skill is not on `main`. | Behavior-bearing edits to commit `f5c9570` are not blocked if they use that skill. Comment-only deletions are not. `main` has no application code. |
-| honeymoon-planner | Enabled on macmini. `package.json` has `npm test` (`tsx --test src/lib/*.test.ts`). `container.yml` does not run it. The image build on push to `main` runs `npm run build` (Next). Blackbox probes port `43127/health`. No pull-request workflow. | A CI test job, Playwright, a `/verify` skill. Typecheck does not run on pull requests. | Behavior-bearing refactors are blocked. Comment-only deletions are not. |
 | homelab-smoke-signal | Enabled on nasfeo. `container.yml` runs pytest and then publishes the image, on push to `main` only. `monitoring: false`. No blackbox target. | A pull-request test job, typecheck, a deployed health probe, Playwright, a `/verify` skill. | Behavior-bearing refactors are blocked. Comment-only deletions are not. |
 
 ## Open verification pull requests

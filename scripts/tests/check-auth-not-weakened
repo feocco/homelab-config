@@ -89,6 +89,46 @@ expect fail "new bypass path"
 rm -rf "${repo}/services/app"
 expect pass "whole service removed is not an auth change"
 
+# Removing a service and only its Authentik entries from a shared blueprint
+# (other apps stay) is a decommission, not an auth weakening.
+python3 - "${repo}/services/authentik/blueprints/40-forward.yaml" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+text = p.read_text()
+text = text.replace(
+    "      providers:\n        - !KeyOf app-provider\n",
+    "      providers:\n        - !KeyOf other-provider\n",
+)
+text += """
+  - id: other-provider
+    model: authentik_providers_proxy.proxyprovider
+    identifiers:
+      name: other-forward-auth
+    attrs:
+      mode: forward_single
+  - id: other-app
+    model: authentik_core.application
+    identifiers:
+      slug: other
+    attrs:
+      provider: !KeyOf other-provider
+"""
+blocks = [
+    "  - id: app-provider\n    model: authentik_providers_proxy.proxyprovider\n    identifiers:\n      name: app-forward-auth\n    attrs:\n      mode: forward_single\n",
+    "  - id: app-app\n    model: authentik_core.application\n    identifiers:\n      slug: app\n    attrs:\n      provider: !KeyOf app-provider\n",
+    "  - model: authentik_policies.policybinding\n    identifiers:\n      target: !KeyOf app-app\n      group: !KeyOf owners\n      order: 0\n",
+]
+for block in blocks:
+    if block not in text:
+        raise SystemExit("missing block to remove")
+    text = text.replace(block, "", 1)
+p.write_text(text)
+PY
+rm -rf "${repo}/services/app"
+expect pass "service and its Authentik entries may be removed together"
+
+
 sed -i '/^route_hostname/d' "${repo}/services/app/ops.yaml"
 expect pass "route removed is not an auth change"
 
