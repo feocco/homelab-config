@@ -203,7 +203,8 @@ job_workflow_policy() {
         --deploy-workflow .github/workflows/deploy.yml \
         --deploy-workflow .github/workflows/authentik-service-accounts.yml \
         --no-persisted-credentials .github/workflows/authentik-service-accounts.yml \
-        --no-persisted-credentials .github/workflows/authentik-sa-weekly-check.yml &&
+        --no-persisted-credentials .github/workflows/authentik-sa-weekly-check.yml \
+        --no-persisted-credentials .github/workflows/authentik-sa-watchdog.yml &&
       scripts/tests/check-workflow-policy &&
       scripts/tests/check-route-auth &&
       scripts/tests/check-idp-isolation

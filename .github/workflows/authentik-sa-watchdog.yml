@@ -2,12 +2,17 @@ name: Authentik service-account watchdog
 run-name: authentik-sa watchdog
 
 # Verification and alerting only (charter: adding verification is normal tier).
-# Dead-man check for authentik-sa-weekly-check.yml, on a GitHub-hosted runner so
-# it keeps working when the Mac mini, its runner or the tailnet is down. Fails
-# when the weekly check has not passed in 8 days, its newest run failed, or a
-# run has sat queued or running for over 6 hours (runner offline). A failed
-# scheduled run is GitHub's failed-workflow notification to Joe. Success is
-# silent. It reads Actions run metadata only and touches no host.
+# Dead-man check for authentik-sa-weekly-check.yml. Two jobs share one schedule:
+#   watchdog  GitHub-hosted, so the check still runs when both home runners are
+#             down. It reads Actions metadata only and touches no host.
+#   phone     nasfeo runner. On a failed or cancelled check it pushes to Joe
+#             through the homelab-smoke-signal container's existing token, so
+#             no secret reaches this workflow. This is the alert path: Joe's
+#             Gmail filter archives GitHub's failed-workflow emails, so those
+#             do not count. If the whole Mac mini is down, functions may be
+#             unreachable and this push can fail; homelab-smoke-signal already
+#             pages for that outage.
+# Success is silent. It never rotates.
 
 on:
   schedule:
@@ -38,3 +43,32 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/authentik-sa watchdog
+
+  phone:
+    name: Tell Joe if the weekly check was missed
+    if: github.repository == 'feocco/homelab-config' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, nasfeo]
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Check the weekly run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          ./scripts/authentik-sa watchdog 2>&1 | tee "${RUNNER_TEMP}/authentik-sa-watchdog.log"
+
+      - name: Tell Joe (failure only)
+        if: failure() || cancelled()
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          ./scripts/authentik-sa host-notify \
+            --container homelab-smoke-signal \
+            --title "Authentik service-account check missed" \
+            --url "${RUN_URL}" \
+            --log "${RUNNER_TEMP}/authentik-sa-watchdog.log"
