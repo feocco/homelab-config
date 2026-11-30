@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Fail when a tracked env file holds a new identity fingerprint.
+
+Fingerprints are GitHub App ids, installation ids, diagnostic bucket names,
+and Home Assistant notify-entity ids. They belong in the host private overlay
+($HOME/homelab-private-config/<host>/<service>.env), not in this public repo.
+
+Keys already tracked when this check was added are a debt set of
+sha256(path + newline + key)[:16]. The set must match the real values exactly.
+A new real value fails. A debt entry whose value is now a placeholder fails
+too, so the allowlist cannot outlive the value it covers. Values are not
+printed. Debt hashes are not key names, so this file does not repeat one.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+KEY = re.compile(
+    r"^([A-Z0-9_]*(?:APP_ID|INSTALLATION_ID|S3_BUCKET|HA_NOTIFY_[A-Z0-9_]*SERVICE))=(\S+)\s*$",
+    re.M,
+)
+# Paths that already hold a non-placeholder fingerprint. Two keys on
+# services/waiting/.env.config, two on services/waiting/.env.example, one on
+# services/homelab-functions/.env.config, one on
+# services/homelab-functions/.env.example, and two on
+# services/laundry-monitor/.env.example.
+FINGERPRINT_DEBT = frozenset(
+    {
+        "7cba26e95493543c",
+        "f1d90fe5793f455b",
+        "4a29c326b671bc23",
+        "cf79c13db8de76c8",
+        "09618b4298784a86",
+        "d16df423d7739009",
+        "7f67e2acb6283c9c",
+        "fb01605621b42cae",
+    }
+)
+SCAN_ROOTS = ("services", "hosts", "github-runner")
+
+
+def debt_id(rel: str, key: str) -> str:
+    return hashlib.sha256(f"{rel}\n{key}".encode()).hexdigest()[:16]
+
+
+def placeholder(value: str) -> bool:
+    low = value.lower().strip("'\"")
+    return (
+        low in {"replace_me", "example", "changeme", "placeholder", "your-bucket", "your_bucket"}
+        or low.startswith("replace")
+        or "example" in low
+        or "your_" in low
+        or "your-" in low
+    )
+
+
+def fingerprint_files(repo: Path) -> list[Path]:
+    found: list[Path] = []
+    secrets = repo / "service-secrets.yaml"
+    if secrets.is_file():
+        found.append(secrets)
+    for top in SCAN_ROOTS:
+        root = repo / top
+        if not root.is_dir():
+            continue
+        found.extend(sorted(root.glob("*.env.config")))
+        found.extend(sorted(root.glob("*.env.example")))
+        found.extend(sorted(root.glob("*/*.env.config")))
+        found.extend(sorted(root.glob("*/*.env.example")))
+    workflow = repo / ".github" / "workflows"
+    if workflow.is_dir():
+        found.extend(sorted(workflow.glob("*.yml")))
+        found.extend(sorted(workflow.glob("*.yaml")))
+    return found
+
+
+def real_keys(repo: Path) -> dict[str, tuple[str, str]]:
+    found: dict[str, tuple[str, str]] = {}
+    for path in fingerprint_files(repo):
+        rel = path.relative_to(repo).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for key, value in KEY.findall(text):
+            if placeholder(value):
+                continue
+            found[debt_id(rel, key)] = (rel, key)
+    return found
+
+
+def fingerprint_errors(repo: Path, debt: frozenset[str] = FINGERPRINT_DEBT) -> list[str]:
+    found = real_keys(repo)
+    errors: list[str] = []
+    for digest, (rel, key) in sorted(found.items(), key=lambda item: item[1]):
+        if digest in debt:
+            continue
+        errors.append(
+            f"{rel} sets {key} to a real value. "
+            "Fix: set the tracked value to replace_me and put the real value in "
+            "$HOME/homelab-private-config/<host>/<service>.env. "
+            "Do not add it as a GitHub Actions secret. "
+            "Then delete any debt hash that covered this key."
+        )
+    for digest in sorted(debt - found.keys()):
+        errors.append(
+            f"fingerprint debt {digest} is stale. "
+            "Fix: delete that hash. Its tracked value is a placeholder, or the key is gone."
+        )
+    return errors
+
+
+def write(root: Path, rel: str, content: str) -> None:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+def self_test() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        write(root, "services/demo/.env.example", "DASHBOARD_GH_APP_ID=123456\n")
+        prefixed = fingerprint_errors(root, frozenset())
+        if not any("DASHBOARD_GH_APP_ID" in item and "123456" not in item for item in prefixed):
+            raise SystemExit("self-test: prefixed app id was not reported without its value")
+        write(root, "services/demo/.env.example", "HA_NOTIFY_DEMO_SERVICE=notify.mobile_app_demo\n")
+        entity = fingerprint_errors(root, frozenset())
+        if not any("HA_NOTIFY_DEMO_SERVICE" in item for item in entity):
+            raise SystemExit("self-test: notify entity was not reported")
+        write(root, "services/demo/.env.example", "EXAMPLE_APP_INSTALLATION_ID=123456\n")
+        install = fingerprint_errors(root, frozenset())
+        if not any("EXAMPLE_APP_INSTALLATION_ID" in item for item in install):
+            raise SystemExit("self-test: example installation id was not reported")
+        write(
+            root,
+            "services/demo/.env.config",
+            "GITHUB_APP_ID=replace_me\n"
+            "SRE_DIAGNOSTIC_S3_BUCKET=replace_me\n"
+            "HA_NOTIFY_DEMO_SERVICE=notify.mobile_app_your_phone\n",
+        )
+        write(root, "services/demo/.env.example", "GITHUB_APP_INSTALLATION_ID=replace_me\n")
+        if fingerprint_errors(root, frozenset()):
+            raise SystemExit("self-test: placeholders were reported")
+        digest = debt_id("services/demo/.env.example", "DASHBOARD_GH_APP_ID")
+        write(root, "services/demo/.env.example", "DASHBOARD_GH_APP_ID=123456\n")
+        if fingerprint_errors(root, frozenset({digest})):
+            raise SystemExit("self-test: a matching debt hash did not cover the key")
+        stale = fingerprint_errors(root, frozenset({digest, "0000000000000000"}))
+        if not any("0000000000000000" in item and "stale" in item for item in stale):
+            raise SystemExit("self-test: a stale debt hash was not reported")
+
+    live = fingerprint_errors(REPO)
+    if live:
+        raise SystemExit("self-test: current tree does not match the debt set:\n" + "\n".join(live))
+    # Drop one waiting app-id hash. The real file must fail, and the message
+    # must name the key without echoing the value.
+    waiting = REPO / "services" / "waiting" / ".env.config"
+    value = ""
+    for key, raw in KEY.findall(waiting.read_text(encoding="utf-8")):
+        if debt_id("services/waiting/.env.config", key) == "7cba26e95493543c":
+            value = raw
+            break
+    if not value:
+        raise SystemExit("self-test: waiting debt hash 7cba26e95493543c is not in the tree")
+    narrowed = fingerprint_errors(REPO, FINGERPRINT_DEBT - {"7cba26e95493543c"})
+    blob = "\n".join(narrowed)
+    if "services/waiting/.env.config" not in blob or "DASHBOARD_GH_APP_ID" not in blob:
+        raise SystemExit("self-test: removing a waiting debt hash did not fail the real file")
+    if value in blob:
+        raise SystemExit("self-test: the failure echoed the tracked value")
+
+
+def main() -> int:
+    self_test()
+    print(f"identity fingerprints: ok ({len(FINGERPRINT_DEBT)} debt)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

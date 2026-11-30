@@ -157,6 +157,7 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-nas-bind-dirs offline
   run_check check-no-file-binds offline
   run_check check-sre-suppressions offline
+  run_check check-identity-fingerprints offline
 fi
 
 if [[ "${SCOPE}" != "offline" ]]; then
