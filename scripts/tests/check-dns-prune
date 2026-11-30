@@ -32,28 +32,28 @@ existing = [
     {"type": "TXT", "name": "honeymoon-planner.home.feocco.com", "value": "v=spf1", "id": "leftover-txt"},
     {"type": "A", "name": "feocco.com", "value": "198.51.100.10", "id": "apex"},
     {"type": "A", "name": "mealie.feocco.com", "value": "198.51.100.20", "id": "public-mealie"},
-    {"type": "A", "name": "legacy.feocco.com", "value": "198.51.100.30", "id": "tagged", "comment": "managed-by:homelab-config"},
+    {"type": "A", "name": "legacy.example.com", "value": "198.51.100.30", "id": "tagged", "comment": "managed-by:homelab-config"},
     {"type": "A", "name": "printer.lan", "value": "192.168.1.50", "id": "lan"},
     {"type": "A", "name": "camera.home.arpa", "value": "192.168.1.60", "id": "arpa"},
 ]
 
 for label, mod in (("unifi", unifi), ("cloudflare", cloudflare)):
     assert mod["MANAGED_COMMENT"] == "managed-by:homelab-config", label
-    assert not mod["is_managed_record"]({"type": "A", "name": "feocco.com", "value": "1.2.3.4"}), label
-    assert not mod["is_managed_record"]({"type": "A", "name": "mealie.feocco.com", "value": "1.2.3.4"}), label
-    assert not mod["is_managed_record"]({"type": "A", "name": "printer.lan", "value": "1.2.3.4"}), label
-    assert not mod["is_managed_record"]({"type": "A", "name": "camera.home.arpa", "value": "1.2.3.4"}), label
+    assert not mod["is_managed_record"]({"type": "A", "name": "feocco.com", "value": "192.0.2.1"}), label
+    assert not mod["is_managed_record"]({"type": "A", "name": "mealie.feocco.com", "value": "192.0.2.1"}), label
+    assert not mod["is_managed_record"]({"type": "A", "name": "printer.lan", "value": "192.0.2.1"}), label
+    assert not mod["is_managed_record"]({"type": "A", "name": "camera.home.arpa", "value": "192.0.2.1"}), label
     assert not mod["is_managed_record"]({"type": "TXT", "name": "honeymoon-planner.home.feocco.com", "value": "v=spf1"}), label
-    assert mod["is_managed_record"]({"type": "A", "name": "honeymoon-planner.home.feocco.com", "value": "1.2.3.4"}), label
-    assert mod["is_managed_record"]({"type": "A", "name": "home.feocco.com", "value": "1.2.3.4"}), label
+    assert mod["is_managed_record"]({"type": "A", "name": "honeymoon-planner.home.feocco.com", "value": "192.0.2.1"}), label
+    assert mod["is_managed_record"]({"type": "A", "name": "home.feocco.com", "value": "192.0.2.1"}), label
     assert mod["is_managed_record"](
-        {"type": "A", "name": "legacy.feocco.com", "value": "1.2.3.4", "comment": "managed-by:homelab-config"}
+        {"type": "A", "name": "legacy.example.com", "value": "192.0.2.1", "comment": "managed-by:homelab-config"}
     ), label
     prunes = mod["records_to_prune"](existing, desired)
     keys = {(row["type"], row["name"]) for row in prunes}
     assert keys == {
         ("A", "honeymoon-planner.home.feocco.com"),
-        ("A", "legacy.feocco.com"),
+        ("A", "legacy.example.com"),
     }, (label, keys)
     # Desired / retired-route names stay even when they match the managed suffix.
     assert "pirate-radio.home.feocco.com" not in {name for _, name in keys}, label
@@ -111,7 +111,7 @@ cf_result = [
     {
         "id": "tagged",
         "type": "A",
-        "name": "legacy.feocco.com",
+        "name": "legacy.example.com",
         "content": "198.51.100.30",
         "proxied": False,
         "comment": "managed-by:homelab-config",
@@ -140,7 +140,7 @@ unifi_records = [
     {
         "id": "tagged",
         "type": "A_RECORD",
-        "domain": "legacy.feocco.com",
+        "domain": "legacy.example.com",
         "ipv4Address": "198.51.100.30",
         "comment": "managed-by:homelab-config",
     },
@@ -161,8 +161,8 @@ assert_plan() {
     bad "${label}: plan should delete honeymoon-planner leftover"
     printf '%s\n' "${out}" >&2
   fi
-  if ! grep -q 'Would delete.*legacy.feocco.com' <<<"${out}"; then
-    bad "${label}: plan should delete tagged legacy.feocco.com leftover"
+  if ! grep -q 'Would delete.*legacy.example.com' <<<"${out}"; then
+    bad "${label}: plan should delete tagged legacy.example.com leftover"
     printf '%s\n' "${out}" >&2
   fi
   if grep -Eq 'Would delete.*( A feocco.com ->| mealie.feocco.com| pirate-radio.home.feocco.com| camera.home.arpa|v=spf1)' <<<"${out}"; then
