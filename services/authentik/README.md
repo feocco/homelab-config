@@ -136,10 +136,17 @@ There is one account per consumer, named `sa-<consumer>`.
   runs only for service accounts, so they cannot get an interactive session
   at `auth.home.feocco.com`, with or without their app password.
 - Credentials are app passwords: expiring, 45 days, rotated at day 30, with a
-  short grace window for the previous one. `rotate` is a no-op that reports
-  `unchanged` when the current managed app password is younger than
-  `rotate_after_days` (never less than 30). To replace a password early,
-  `revoke` it first, then `rotate`. `rotate` first applies blueprint 50
+  short grace window for the previous one. A weekly `rotate` check means a
+  password is replaced 30 to 36 days after it was issued, so a 1 February
+  issue is still replaced in the first week of March instead of waiting
+  until April. `rotate` is a no-op that reports `unchanged` when the current
+  managed app password is younger than `rotate_after_days` (never less than
+  30), unless Authentik's expiry is within 16 days or already past; then
+  rotate proceeds as a safety override, even if the password is still under
+  30 days old. `list` exits non-zero and says why when any account's current
+  managed app password is within those 16 days or already expired.
+  Grace-window leftovers from a finished rotation are ignored. To replace a
+  password early, `revoke` it first, then `rotate`. `rotate` first applies blueprint 50
   (a deploy does not restart Authentik, so a new blueprint would otherwise wait
   for the hourly discovery) and prunes the account's expired app passwords.
   Applying blueprint 50 also re-applies blueprint 40 (its required
@@ -155,7 +162,7 @@ Lifecycle, from the bot box:
 scripts/authentik-sa rotate sa-grok-bot   # issue or rotate, write the box secret, smoke test
 scripts/authentik-sa smoke sa-grok-bot    # HTTPS only; refuses http://
 scripts/authentik-sa fetch sa-grok-bot https://catchup.home.feocco.com/   # caller helper
-scripts/authentik-sa list                 # accounts, groups, token ids and expiry (no values)
+scripts/authentik-sa list                 # accounts, groups, token ids and expiry (no values); fails if a current password is within 16 days of expiry or already expired
 scripts/authentik-sa revoke sa-grok-bot   # delete every app password and session
 scripts/authentik-sa prune                # delete expired managed app passwords
 ```
