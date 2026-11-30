@@ -29,7 +29,13 @@
   The author bot sets `Tier:` from it; CI does not enforce tiers yet.
 - Fill in every section of `.github/pull_request_template.md`. Required checks
   on main: `Validate workflow policy` and `PR evidence`. `Auth guard` and the
-  rest of `.github/workflows/gates.yml` also run on every PR.
+  rest of `.github/workflows/gates.yml` also run on every PR. Open the PR as a
+  draft and fill Tier, Changelog, Security, Blast radius, Rollback, and
+  Verification (with at least one openable http(s) link) before marking it
+  ready. The PR evidence check skips drafts and runs when the PR is marked
+  ready, edited, or synchronized. The pre-PR hook does not see
+  `ManagePullRequest`, so a Cloud Agent or Project cannot rely on the hook
+  to catch an empty body.
 - Adding auth is normal ops. Removing or weakening it is never done by a bot:
   `scripts/check-auth-not-weakened` fails the PR unless Joe adds the
   `auth-change-approved-by-joe` label.
