@@ -28,6 +28,11 @@ on:
         options:
           - check
           - apply
+      max_deletes:
+        description: Max managed DNS leftovers to delete in one apply. Default 2. Raise this only for a deliberate cleanup; it is the only way to raise the cap.
+        required: false
+        type: string
+        default: "2"
 
 permissions:
   contents: read
@@ -45,6 +50,7 @@ jobs:
           HOST_INPUT: ${{ inputs.host }}
           MODE_INPUT: ${{ inputs.mode }}
           PROVIDER_INPUT: ${{ inputs.provider }}
+          DNS_SYNC_MAX_DELETES: ${{ inputs.max_deletes }}
           UNIFI_API_KEY: ${{ secrets.UNIFI_API_KEY }}
           UNIFI_CONSOLE_ID: ${{ vars.UNIFI_CONSOLE_ID }}
           CADDY__CLOUDFLARE_API_TOKEN: ${{ secrets.CADDY__CLOUDFLARE_API_TOKEN }}

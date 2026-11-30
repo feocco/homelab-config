@@ -2,6 +2,11 @@
 """Sync homelab route hostnames into UniFi local DNS Host A records.
 
 Also prunes managed leftovers (see is_managed_record) that are absent from the desired set.
+
+Apply refuses to prune if the desired set is empty or failed to load, or if
+the number of deletes exceeds the cap (default 2). The cap can be raised only
+by the Route DNS workflow_dispatch input max_deletes (env DNS_SYNC_MAX_DELETES).
+There is no script CLI flag for the cap.
 """
 
 from __future__ import annotations
@@ -19,6 +24,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "lib"))
+from dns_prune_guard import (  # noqa: E402
+    load_desired_records,
+    over_delete_cap,
+    prune_cap_error,
+    write_apply_log,
+)
 
 
 CLOUD_API_BASE = "https://api.ui.com"
@@ -381,6 +394,8 @@ def upsert_record(api_base: str, site: str, record: dict[str, str], existing: di
             "ipv4Address": record["value"],
             "ttlSeconds": 300,
         }
+    if write_apply_log("UPSERT", record):
+        return
     if existing and existing.get("id"):
         request_json("PUT", f"{api_base}/sites/{site}/dns/policies/{existing['id']}", payload)
     else:
@@ -388,6 +403,8 @@ def upsert_record(api_base: str, site: str, record: dict[str, str], existing: di
 
 
 def delete_record(api_base: str, site: str, record: dict[str, str]) -> None:
+    if write_apply_log("DELETE", record):
+        return
     record_id = record.get("id") or ""
     if not record_id:
         raise SystemExit(f"Cannot delete UniFi {record['type']} {record['name']}: missing policy id")
@@ -414,7 +431,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--apply", action="store_true")
     args = parser.parse_args(argv)
 
-    records = desired_records(pathlib.Path(args.base_dir), args.host)
+    records = load_desired_records(lambda: desired_records(pathlib.Path(args.base_dir), args.host))
     fixture = os.environ.get("UNIFI_DNS_RECORDS_FIXTURE") or os.environ.get("UNIFI_DNS_PAGES_FIXTURE")
     if args.dry_run or not (args.check or args.apply):
         print_upsert_plan(records, args.host)
@@ -422,7 +439,7 @@ def main(argv: list[str] | None = None) -> int:
             print_delete_plan(records_to_prune(current_records("", "fixture"), records))
         return 0
 
-    if fixture and args.check:
+    if fixture and (args.check or os.environ.get("DNS_SYNC_APPLY_LOG")):
         api_base = ""
         site = os.environ.get("UNIFI_SITE_ID", "fixture")
     else:
@@ -437,11 +454,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.check:
             if not found or found.get("type") != record["type"] or found.get("value", "").lower().rstrip(".") != record["value"].lower().rstrip("."):
                 missing.append(f"{record['type']} {record['name']} -> {record['value']}")
-            continue
-        upsert_record(api_base, site, record, found)
-        print(f"Upserted {record['type']} {record['name']} -> {record['value']}")
 
     if args.apply:
+        print_delete_plan(prunes)
+        if over_delete_cap(prunes):
+            print(prune_cap_error(prunes), file=sys.stderr)
+            return 2
+        for record in records:
+            upsert_record(api_base, site, record, by_name.get(record["name"].lower()))
+            print(f"Upserted {record['type']} {record['name']} -> {record['value']}")
         for extra in prunes:
             delete_record(api_base, site, extra)
             print(f"Deleted {extra['type']} {extra['name']} -> {extra['value']} (managed leftover)")
@@ -456,6 +477,8 @@ def main(argv: list[str] | None = None) -> int:
         print("UniFi DNS has managed leftovers not in the desired set:", file=sys.stderr)
         for extra in prunes:
             print(f"  extra {extra['type']} {extra['name']} -> {extra['value']}", file=sys.stderr)
+    if over_delete_cap(prunes):
+        print(prune_cap_error(prunes), file=sys.stderr)
     if missing or prunes:
         return 1
     print("UniFi DNS records match route manifests.")

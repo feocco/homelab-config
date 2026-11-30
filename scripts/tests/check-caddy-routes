@@ -228,6 +228,22 @@ fi
 test -f "${REPO_DIR}/.github/workflows/route-dns.yml"
 assert_contains "${REPO_DIR}/.github/workflows/route-dns.yml" 'UNIFI_API_KEY: ${{ secrets.UNIFI_API_KEY }}'
 assert_contains "${REPO_DIR}/.github/workflows/route-dns.yml" 'CADDY__CLOUDFLARE_API_TOKEN: ${{ secrets.CADDY__CLOUDFLARE_API_TOKEN }}'
+assert_contains "${REPO_DIR}/.github/workflows/route-dns.yml" 'DNS_SYNC_MAX_DELETES: ${{ inputs.max_deletes }}'
+if grep -q -- '--max-deletes' "${REPO_DIR}/.github/workflows/route-dns.yml"; then
+  echo "Route DNS workflow must not pass --max-deletes to the sync scripts" >&2
+  exit 1
+fi
+raised_dispatch="$("${REPO_DIR}/scripts/dispatch-route-dns" --provider unifi --mode apply --max-deletes 5 --print)"
+if [[ "${raised_dispatch}" != *"max_deletes=5"* ]]; then
+  echo "dispatch-route-dns --max-deletes should set the workflow_dispatch input" >&2
+  echo "${raised_dispatch}" >&2
+  exit 1
+fi
+if [[ "${route_dns_dispatch}" == *"max_deletes="* ]]; then
+  echo "default dispatch-route-dns should leave max_deletes to the workflow default" >&2
+  echo "${route_dns_dispatch}" >&2
+  exit 1
+fi
 
 deploy_dry_run="$("${REPO_DIR}/scripts/homelab-deploy" --host macmini caddy --dry-run --deploy-base-dir "${REPO_DIR}")"
 if [[ "${deploy_dry_run}" != *"Would generate Caddy config"* ]]; then

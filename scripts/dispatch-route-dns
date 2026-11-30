@@ -7,12 +7,16 @@ PROVIDER="all"
 REF="main"
 PRINT="false"
 WATCH="false"
+MAX_DELETES=""
 
 usage() {
   cat <<'EOF'
 Usage:
   dispatch-route-dns [--host macmini] [--provider all|unifi|cloudflare|tailscale]
-                     [--mode check|apply] [--ref REF] [--print] [--watch]
+                     [--mode check|apply] [--max-deletes N] [--ref REF] [--print] [--watch]
+
+--max-deletes is passed only as the Route DNS workflow_dispatch input
+max_deletes. It is not a flag on the sync scripts.
 
 Examples:
   dispatch-route-dns --mode check --watch
@@ -28,6 +32,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --mode)
       MODE="${2:?--mode requires a value}"
+      shift 2
+      ;;
+    --max-deletes)
+      MAX_DELETES="${2:?--max-deletes requires a value}"
       shift 2
       ;;
     --provider)
@@ -65,6 +73,11 @@ done
   exit 2
 }
 
+if [[ -n "${MAX_DELETES}" && ! "${MAX_DELETES}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "--max-deletes must be a positive integer" >&2
+  exit 2
+fi
+
 cmd=(
   gh workflow run route-dns.yml
   --repo feocco/homelab-config
@@ -73,6 +86,9 @@ cmd=(
   -f "provider=${PROVIDER}"
   -f "mode=${MODE}"
 )
+if [[ -n "${MAX_DELETES}" ]]; then
+  cmd+=(-f "max_deletes=${MAX_DELETES}")
+fi
 
 printf_command() {
   printf '%q ' "${cmd[@]}"
