@@ -12,8 +12,11 @@ Secrets live in GitHub Actions secrets and the local ignored `.env` file:
 
 - `HA_URL`
 - `HA_LONG_LIVED_TOKEN`
-- `HA_NOTIFY_JOE_SERVICE`
-- `HA_NOTIFY_JESS_SERVICE`
+
+The two phone notify entity IDs are identity values, not credentials, so they
+are not Actions secrets. They live only in the Mac mini private overlay
+`~/homelab-private-config/macmini/laundry-monitor.env` (mode 600), which
+`scripts/render-service-env` adds to the rendered `.env`.
 
 Non-secret thresholds live in `.env.config`.
 
