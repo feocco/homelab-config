@@ -3,7 +3,7 @@ kind: app
 host: macmini
 source_repo: feocco/instacart-history-service
 image: ghcr.io/feocco/instacart-history-service:latest
-public_image: true
+public_image: false
 container: instacart-history-service
 http_port: 8100
 port_env: INSTACART_HISTORY_PORT

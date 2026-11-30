@@ -3,7 +3,7 @@ kind: app
 host: macmini
 source_repo: feocco/laundry-monitor
 image: ghcr.io/feocco/laundry-monitor:latest
-public_image: true
+public_image: false
 container: laundry-monitor
 http_port: 8102
 health_path: /health

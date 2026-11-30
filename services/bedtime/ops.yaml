@@ -3,7 +3,7 @@ kind: app
 host: macmini
 source_repo: feocco/bedtime
 image: ghcr.io/feocco/bedtime:latest
-public_image: true
+public_image: false
 container: bedtime
 http_port: 8104
 port_env: SERVICE_PORT
