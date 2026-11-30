@@ -12,6 +12,7 @@ permissions:
 jobs:
   pr-evidence:
     name: PR evidence
+    if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
