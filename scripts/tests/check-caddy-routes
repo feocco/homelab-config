@@ -53,8 +53,6 @@ assert "request_header -X-Homelab-Proxy-Auth" in waiting and "{env.WAITING_PROXY
 assert "{env.HOMELAB_FUNCTIONS_PROXY_SECRET}" not in waiting, "waiting must not reuse the homelab-functions proxy secret"
 catchup = re.search(r"^catchup\.home\.feocco\.com \{\n(.*?)^\}", text, re.M | re.S).group(1)
 assert "{env.FLEET_CATCHUP_PROXY_SECRET}" in catchup, "fleet-catchup must get its own proxy secret (HL-SEC-014)"
-honey = re.search(r"^honeymoon-planner\.home\.feocco\.com \{\n(.*?)^\}", text, re.M | re.S).group(1)
-assert "{env.HONEYMOON_PLANNER_PROXY_SECRET}" in honey, "honeymoon-planner must get its own proxy secret (HL-SEC-014)"
 sites = text.split("\n}\n", 1)[1]
 assert not re.search(r"^\s+log(\s|$)", sites, re.M), "a site-level log directive would bypass the global redaction filter"
 PY

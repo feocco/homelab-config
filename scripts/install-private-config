@@ -46,7 +46,6 @@ PRIVATE_KEYS=(
   "macmini|shared|HOMELAB_FUNCTIONS_PROXY_SECRET|Caddy-to-homelab-functions proxy secret (HL-SEC-011), read by caddy and homelab-functions"
   "macmini|shared|FLEET_CATCHUP_PROXY_SECRET|Caddy-to-fleet-catchup proxy secret (HL-SEC-014), read by caddy and fleet-catchup"
   "macmini|shared|WAITING_PROXY_SECRET|Caddy-to-waiting proxy secret (HL-SEC-014), read by caddy and waiting"
-  "macmini|shared|HONEYMOON_PLANNER_PROXY_SECRET|Caddy-to-honeymoon-planner proxy secret (HL-SEC-014), read by caddy and honeymoon-planner"
 )
 
 # Values that mean "not filled in" and must not be written as if real.
