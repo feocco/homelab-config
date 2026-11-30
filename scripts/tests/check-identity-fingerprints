@@ -26,9 +26,9 @@ KEY = re.compile(
 )
 # Paths that already hold a non-placeholder fingerprint. Two keys on
 # services/waiting/.env.config, two on services/waiting/.env.example, one on
-# services/homelab-functions/.env.config, one on
-# services/homelab-functions/.env.example, and two on
-# services/laundry-monitor/.env.example.
+# services/homelab-functions/.env.config, and one on
+# services/homelab-functions/.env.example. Laundry-monitor's notify entities
+# moved to the private overlay in #120, so they are not debt.
 FINGERPRINT_DEBT = frozenset(
     {
         "7cba26e95493543c",
@@ -37,8 +37,6 @@ FINGERPRINT_DEBT = frozenset(
         "cf79c13db8de76c8",
         "09618b4298784a86",
         "d16df423d7739009",
-        "7f67e2acb6283c9c",
-        "fb01605621b42cae",
     }
 )
 SCAN_ROOTS = ("services", "hosts", "github-runner")
