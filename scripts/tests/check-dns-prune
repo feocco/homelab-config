@@ -297,9 +297,32 @@ try:
     guard.max_deletes()
     raise SystemExit("max_deletes must reject 0")
 except SystemExit as exc:
-    if "positive integer" not in str(exc):
-        raise
+    if "effective cap" not in str(exc) or "10" not in str(exc):
+        raise SystemExit(f"0 refusal must print the effective cap, got: {exc}")
+os.environ["DNS_SYNC_MAX_DELETES"] = "11"
+try:
+    guard.max_deletes()
+    raise SystemExit("max_deletes must reject 11")
+except SystemExit as exc:
+    if "effective cap" not in str(exc) or "10" not in str(exc) or "11" not in str(exc):
+        raise SystemExit(f"11 refusal must print the effective cap, got: {exc}")
+os.environ["DNS_SYNC_MAX_DELETES"] = "999999"
+try:
+    guard.max_deletes()
+    raise SystemExit("max_deletes must reject 999999")
+except SystemExit as exc:
+    if "effective cap" not in str(exc) or "10" not in str(exc) or "999999" not in str(exc):
+        raise SystemExit(f"999999 refusal must print the effective cap, got: {exc}")
+os.environ["DNS_SYNC_MAX_DELETES"] = "not-a-number"
+try:
+    guard.max_deletes()
+    raise SystemExit("max_deletes must reject a non-integer")
+except SystemExit as exc:
+    if "effective cap" not in str(exc) or "10" not in str(exc):
+        raise SystemExit(f"non-integer refusal must print the effective cap, got: {exc}")
 os.environ.pop("DNS_SYNC_MAX_DELETES", None)
+assert guard.ABSOLUTE_MAX_DELETES == 10
+assert guard.max_deletes() == 2
 
 try:
     guard.require_desired_records([])
@@ -459,7 +482,7 @@ if [[ "${over_cf_rc}" -eq 0 ]]; then
 elif ! grep -q 'Would delete' "${tmp}/over-cf.out"; then
   bad "Cloudflare over-cap apply should print the delete plan"
   cat "${tmp}/over-cf.out" >&2
-elif ! grep -q 'exceed the cap of 2' "${tmp}/over-cf.err"; then
+elif ! grep -q 'exceed the effective cap of 2' "${tmp}/over-cf.err"; then
   bad "Cloudflare over-cap apply should fail clearly about the cap"
   cat "${tmp}/over-cf.err" >&2
 elif grep -q '^DELETE ' "${over_log}"; then
@@ -482,7 +505,7 @@ if [[ "${over_unifi_rc}" -eq 0 ]]; then
   bad "UniFi --apply must refuse more than 2 deletes at the default cap"
 elif ! grep -q 'Would delete' "${tmp}/over-unifi.out"; then
   bad "UniFi over-cap apply should print the delete plan"
-elif ! grep -q 'exceed the cap of 2' "${tmp}/over-unifi.err"; then
+elif ! grep -q 'exceed the effective cap of 2' "${tmp}/over-unifi.err"; then
   bad "UniFi over-cap apply should fail clearly about the cap"
   cat "${tmp}/over-unifi.err" >&2
 elif grep -q '^DELETE ' "${over_log}"; then
@@ -500,7 +523,7 @@ CLOUDFLARE_API_TOKEN=test-api-key CLOUDFLARE_ZONE_ID=test-zone \
   >"${tmp}/over-cf-check.out" 2>"${tmp}/over-cf-check.err"
 over_check_rc=$?
 set -e
-if [[ "${over_check_rc}" -eq 0 ]] || ! grep -q 'Would delete' "${tmp}/over-cf-check.out" || ! grep -q 'exceed the cap of 2' "${tmp}/over-cf-check.err"; then
+if [[ "${over_check_rc}" -eq 0 ]] || ! grep -q 'Would delete' "${tmp}/over-cf-check.out" || ! grep -q 'exceed the effective cap of 2' "${tmp}/over-cf-check.err"; then
   bad "Cloudflare --check should print the over-cap plan and fail clearly"
   cat "${tmp}/over-cf-check.out" "${tmp}/over-cf-check.err" >&2
 else
@@ -572,6 +595,28 @@ if [[ "${raised_rc}" -ne 0 ]] || [[ "$(grep -c '^DELETE ' "${raised_log}" || tru
 else
   ok "workflow env DNS_SYNC_MAX_DELETES=3 allows a 3-delete apply"
 fi
+
+# An override above the absolute cap (11 or 999999) is refused; print the
+# effective cap and write no DELETE lines.
+for bad_cap in 11 999999; do
+  bad_log="${tmp}/badcap-${bad_cap}.log"
+  : > "${bad_log}"
+  set +e
+  CLOUDFLARE_API_TOKEN=test-api-key CLOUDFLARE_ZONE_ID=test-zone     CLOUDFLARE_DNS_RECORDS_FIXTURE="${tmp}/cloudflare.json"     DNS_SYNC_APPLY_LOG="${bad_log}"     DNS_SYNC_MAX_DELETES="${bad_cap}"     "${ROOT}/scripts/sync-cloudflare-dns" --host macmini --apply     >"${tmp}/badcap-${bad_cap}.out" 2>"${tmp}/badcap-${bad_cap}.err"
+  bad_rc=$?
+  set -e
+  if [[ "${bad_rc}" -eq 0 ]]; then
+    bad "Cloudflare --apply must refuse DNS_SYNC_MAX_DELETES=${bad_cap}"
+  elif ! grep -q 'effective cap' "${tmp}/badcap-${bad_cap}.err" || ! grep -q '10' "${tmp}/badcap-${bad_cap}.err"; then
+    bad "Cloudflare refusal for cap ${bad_cap} should print the effective cap of 10"
+    cat "${tmp}/badcap-${bad_cap}.err" >&2
+  elif grep -q '^DELETE ' "${bad_log}"; then
+    bad "Cloudflare --apply with cap ${bad_cap} must not write DELETE calls"
+    cat "${bad_log}" >&2
+  else
+    ok "Cloudflare --apply refuses DNS_SYNC_MAX_DELETES=${bad_cap} and prints the effective cap"
+  fi
+done
 
 if [[ "${fail}" -ne 0 ]]; then
   echo "dns prune checks failed" >&2

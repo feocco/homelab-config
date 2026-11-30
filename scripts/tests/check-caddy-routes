@@ -244,6 +244,10 @@ if [[ "${route_dns_dispatch}" == *"max_deletes="* ]]; then
   echo "${route_dns_dispatch}" >&2
   exit 1
 fi
+if "${REPO_DIR}/scripts/dispatch-route-dns" --provider unifi --mode apply --max-deletes 11 --print >/dev/null 2>&1; then
+  echo "dispatch-route-dns must refuse --max-deletes above 10" >&2
+  exit 1
+fi
 
 deploy_dry_run="$("${REPO_DIR}/scripts/homelab-deploy" --host macmini caddy --dry-run --deploy-base-dir "${REPO_DIR}")"
 if [[ "${deploy_dry_run}" != *"Would generate Caddy config"* ]]; then

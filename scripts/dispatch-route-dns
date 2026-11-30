@@ -16,7 +16,7 @@ Usage:
                      [--mode check|apply] [--max-deletes N] [--ref REF] [--print] [--watch]
 
 --max-deletes is passed only as the Route DNS workflow_dispatch input
-max_deletes. It is not a flag on the sync scripts.
+max_deletes. It is not a flag on the sync scripts. The value must be 1-10.
 
 Examples:
   dispatch-route-dns --mode check --watch
@@ -73,9 +73,11 @@ done
   exit 2
 }
 
-if [[ -n "${MAX_DELETES}" && ! "${MAX_DELETES}" =~ ^[1-9][0-9]*$ ]]; then
-  echo "--max-deletes must be a positive integer" >&2
-  exit 2
+if [[ -n "${MAX_DELETES}" ]]; then
+  if [[ ! "${MAX_DELETES}" =~ ^[1-9][0-9]*$ ]] || [[ "${MAX_DELETES}" -gt 10 ]]; then
+    echo "--max-deletes must be an integer from 1 to 10 (the effective cap is at most 10)" >&2
+    exit 2
+  fi
 fi
 
 cmd=(

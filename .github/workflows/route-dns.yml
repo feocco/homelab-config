@@ -29,7 +29,7 @@ on:
           - check
           - apply
       max_deletes:
-        description: Max managed DNS leftovers to delete in one apply. Default 2. Raise this only for a deliberate cleanup; it is the only way to raise the cap.
+        description: Max managed DNS leftovers to delete in one apply. Default 2, maximum 10. Raise this only for a deliberate cleanup; it is the only way to raise the cap.
         required: false
         type: string
         default: "2"

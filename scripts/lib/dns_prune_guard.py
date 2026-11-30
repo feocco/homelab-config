@@ -3,7 +3,9 @@
 The default cap is 2 deletions per apply. The only supported way to raise it
 is the Route DNS workflow_dispatch input `max_deletes`, which the workflow
 copies into DNS_SYNC_MAX_DELETES. There is no script CLI flag for the cap,
-so CI cannot raise it on its own.
+so CI cannot raise it on its own. The env value must be an integer from 1 to
+ABSOLUTE_MAX_DELETES (10); values above that, and non-positive or non-integer
+values, are refused. Refusal messages print the effective cap.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ from collections.abc import Callable, Sequence
 from typing import Any, TypeVar
 
 DEFAULT_MAX_DELETES = 2
+ABSOLUTE_MAX_DELETES = 10
 MAX_DELETES_ENV = "DNS_SYNC_MAX_DELETES"
 APPLY_LOG_ENV = "DNS_SYNC_APPLY_LOG"
 
@@ -20,15 +23,24 @@ Record = TypeVar("Record", bound=dict[str, Any])
 
 
 def max_deletes() -> int:
+    """Return the effective prune cap, or refuse an invalid override."""
     raw = os.environ.get(MAX_DELETES_ENV, "").strip()
     if raw == "":
         return DEFAULT_MAX_DELETES
     try:
         value = int(raw)
     except ValueError as exc:
-        raise SystemExit(f"{MAX_DELETES_ENV} must be a positive integer") from exc
-    if value < 1:
-        raise SystemExit(f"{MAX_DELETES_ENV} must be a positive integer")
+        raise SystemExit(
+            f"Refusing to apply: {MAX_DELETES_ENV}={raw!r} is not an integer. "
+            f"The effective cap must be an integer from 1 to {ABSOLUTE_MAX_DELETES}. "
+            "Delete nothing."
+        ) from exc
+    if value < 1 or value > ABSOLUTE_MAX_DELETES:
+        raise SystemExit(
+            f"Refusing to apply: {MAX_DELETES_ENV}={value} is outside the allowed "
+            f"range. The effective cap must be an integer from 1 to {ABSOLUTE_MAX_DELETES}. "
+            "Delete nothing."
+        )
     return value
 
 
@@ -52,12 +64,14 @@ def load_desired_records(loader: Callable[[], Sequence[Record] | None]) -> list[
 
 
 def prune_cap_error(prunes: Sequence[Record], limit: int | None = None) -> str:
-    cap = DEFAULT_MAX_DELETES if limit is None else limit
+    cap = max_deletes() if limit is None else limit
     return (
-        f"Refusing to apply: {len(prunes)} managed leftovers exceed the cap of {cap}. "
+        f"Refusing to apply: {len(prunes)} managed leftovers exceed the effective cap of {cap} "
+        f"(maximum allowed cap is {ABSOLUTE_MAX_DELETES}). "
         "The delete plan is printed above. Delete nothing. "
         "To raise the cap, start the Route DNS workflow with the max_deletes "
-        "workflow_dispatch input (not a script CLI flag)."
+        "workflow_dispatch input (not a script CLI flag), at most "
+        f"{ABSOLUTE_MAX_DELETES}."
     )
 
 

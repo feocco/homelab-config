@@ -5,8 +5,8 @@ Also prunes managed leftovers (see is_managed_record) that are absent from the d
 
 Apply refuses to prune if the desired set is empty or failed to load, or if
 the number of deletes exceeds the cap (default 2). The cap can be raised only
-by the Route DNS workflow_dispatch input max_deletes (env DNS_SYNC_MAX_DELETES).
-There is no script CLI flag for the cap.
+by the Route DNS workflow_dispatch input max_deletes (env DNS_SYNC_MAX_DELETES),
+at most 10. There is no script CLI flag for the cap.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ from typing import Any
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "lib"))
 from dns_prune_guard import (  # noqa: E402
     load_desired_records,
+    max_deletes,
     over_delete_cap,
     prune_cap_error,
     write_apply_log,
@@ -430,6 +431,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--apply", action="store_true")
     args = parser.parse_args(argv)
+    max_deletes()  # refuse invalid DNS_SYNC_MAX_DELETES before any mutation
 
     records = load_desired_records(lambda: desired_records(pathlib.Path(args.base_dir), args.host))
     fixture = os.environ.get("UNIFI_DNS_RECORDS_FIXTURE") or os.environ.get("UNIFI_DNS_PAGES_FIXTURE")
