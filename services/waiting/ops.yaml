@@ -20,6 +20,8 @@ route_auth: authentik_forward_auth
 route_auth_bypass_paths:
   - /v1/*
   - /health
+# HL-SEC-014 sibling: same proxy-secret pattern as homelab-functions / fleet-catchup.
+route_proxy_secret_env: WAITING_PROXY_SECRET
 route_target_port: 8106
 route_https: true
 route_dns: unifi

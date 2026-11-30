@@ -45,9 +45,14 @@ bypass_handle = body.split("handle @idp_bypass {")[1].split("\t}")[0]
 auth_handle = body.split("\thandle {")[1]
 assert "request_header -X-Homelab-Proxy-Auth" in body.split("handle")[0], "client proxy-auth copies must be stripped at site level"
 assert "Authorization" not in bypass_handle and "X-Homelab-Proxy-Auth" not in bypass_handle, "bearer bypass keeps Authorization and never gets the proxy secret"
+fa_body = re.search(r"forward_auth .*?\{(.*?)\n\t\t\}", auth_handle, re.S).group(1)
+assert "header_up X-Forwarded-Host {host}" in fa_body, "forward_auth must pin X-Forwarded-Host to {host} (NV-1)"
 assert auth_handle.index("forward_auth") < auth_handle.index("request_header -Authorization") < auth_handle.index("request_header X-Homelab-Proxy-Auth {env.HOMELAB_FUNCTIONS_PROXY_SECRET}") < auth_handle.index("reverse_proxy"), "authenticated handle: forward_auth, drop Authorization, add proxy secret, then proxy"
 waiting = re.search(r"^waiting\.home\.feocco\.com \{\n(.*?)^\}", text, re.M | re.S).group(1)
-assert "request_header -X-Homelab-Proxy-Auth" in waiting and "{env.HOMELAB_FUNCTIONS_PROXY_SECRET}" not in waiting, "only routes that opt in get the proxy secret"
+assert "request_header -X-Homelab-Proxy-Auth" in waiting and "{env.WAITING_PROXY_SECRET}" in waiting, "waiting must get its own proxy secret (HL-SEC-014)"
+assert "{env.HOMELAB_FUNCTIONS_PROXY_SECRET}" not in waiting, "waiting must not reuse the homelab-functions proxy secret"
+catchup = re.search(r"^catchup\.home\.feocco\.com \{\n(.*?)^\}", text, re.M | re.S).group(1)
+assert "{env.FLEET_CATCHUP_PROXY_SECRET}" in catchup, "fleet-catchup must get its own proxy secret (HL-SEC-014)"
 sites = text.split("\n}\n", 1)[1]
 assert not re.search(r"^\s+log(\s|$)", sites, re.M), "a site-level log directive would bypass the global redaction filter"
 PY
