@@ -276,6 +276,348 @@ else
   ok "UniFi --check passes on a matching fixture"
 fi
 
+# --- prune apply guards (empty keep-list, over-cap, normal 1-2 deletes) ---
+PYTHONPATH="${ROOT}/scripts/lib" ROOT="${ROOT}" python3 - <<'PY'
+import os
+import importlib.util
+from pathlib import Path
+
+root = Path(os.environ["ROOT"])
+spec = importlib.util.spec_from_file_location("dns_prune_guard", root / "scripts" / "lib" / "dns_prune_guard.py")
+guard = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(guard)
+
+assert guard.DEFAULT_MAX_DELETES == 2
+os.environ.pop("DNS_SYNC_MAX_DELETES", None)
+assert guard.max_deletes() == 2
+os.environ["DNS_SYNC_MAX_DELETES"] = "5"
+assert guard.max_deletes() == 5
+os.environ["DNS_SYNC_MAX_DELETES"] = "0"
+try:
+    guard.max_deletes()
+    raise SystemExit("max_deletes must reject 0")
+except SystemExit as exc:
+    if "effective cap" not in str(exc) or "10" not in str(exc):
+        raise SystemExit(f"0 refusal must print the effective cap, got: {exc}")
+os.environ["DNS_SYNC_MAX_DELETES"] = "11"
+try:
+    guard.max_deletes()
+    raise SystemExit("max_deletes must reject 11")
+except SystemExit as exc:
+    if "effective cap" not in str(exc) or "10" not in str(exc) or "11" not in str(exc):
+        raise SystemExit(f"11 refusal must print the effective cap, got: {exc}")
+os.environ["DNS_SYNC_MAX_DELETES"] = "999999"
+try:
+    guard.max_deletes()
+    raise SystemExit("max_deletes must reject 999999")
+except SystemExit as exc:
+    if "effective cap" not in str(exc) or "10" not in str(exc) or "999999" not in str(exc):
+        raise SystemExit(f"999999 refusal must print the effective cap, got: {exc}")
+os.environ["DNS_SYNC_MAX_DELETES"] = "not-a-number"
+try:
+    guard.max_deletes()
+    raise SystemExit("max_deletes must reject a non-integer")
+except SystemExit as exc:
+    if "effective cap" not in str(exc) or "10" not in str(exc):
+        raise SystemExit(f"non-integer refusal must print the effective cap, got: {exc}")
+os.environ.pop("DNS_SYNC_MAX_DELETES", None)
+assert guard.ABSOLUTE_MAX_DELETES == 10
+assert guard.max_deletes() == 2
+
+try:
+    guard.require_desired_records([])
+    raise SystemExit("empty desired set must be refused")
+except SystemExit as exc:
+    if "empty" not in str(exc):
+        raise
+try:
+    guard.require_desired_records(None)
+    raise SystemExit("missing desired set must be refused")
+except SystemExit as exc:
+    if "failed to load" not in str(exc):
+        raise
+assert guard.require_desired_records([{"name": "x"}])[0]["name"] == "x"
+
+two = [{"name": "a"}, {"name": "b"}]
+three = two + [{"name": "c"}]
+assert not guard.over_delete_cap(two)
+assert guard.over_delete_cap(three)
+assert not guard.over_delete_cap(three, limit=3)
+print("ok prune guard unit checks")
+PY
+
+# Scripts must not grow a --max-deletes CLI flag that CI could pass.
+if "${ROOT}/scripts/sync-cloudflare-dns" --dry-run --max-deletes 99 >/dev/null 2>&1; then
+  bad "sync-cloudflare-dns must not accept --max-deletes"
+else
+  ok "sync-cloudflare-dns rejects --max-deletes"
+fi
+if "${ROOT}/scripts/sync-unifi-dns" --dry-run --max-deletes 99 >/dev/null 2>&1; then
+  bad "sync-unifi-dns must not accept --max-deletes"
+else
+  ok "sync-unifi-dns rejects --max-deletes"
+fi
+
+# Empty keep-list: a catalog with no enabled services must fail apply and
+# write no DELETE lines, even when the current-zone fixture is full of
+# managed *.home.feocco.com records.
+empty_base="${tmp}/empty-catalog"
+mkdir -p "${empty_base}/hosts/macmini" "${empty_base}/services/caddy"
+cat > "${empty_base}/hosts/macmini/services.yaml" <<'YML'
+host:
+  name: macmini
+  bind_addr: 192.168.1.43
+  tailnet_addr: 100.81.237.11
+
+services:
+  caddy:
+    path: services/caddy
+    enabled: false
+YML
+# Cloudflare desired_records always reads tailscale-serve.yaml. Keep the
+# catalog loadable so this case is an empty keep-list, not a failed load.
+: > "${empty_base}/hosts/macmini/tailscale-serve.yaml"
+
+empty_log="${tmp}/empty-apply.log"
+: > "${empty_log}"
+set +e
+CLOUDFLARE_API_TOKEN=test-api-key CLOUDFLARE_ZONE_ID=test-zone \
+  CLOUDFLARE_DNS_RECORDS_FIXTURE="${tmp}/cloudflare.json" \
+  DNS_SYNC_APPLY_LOG="${empty_log}" \
+  "${ROOT}/scripts/sync-cloudflare-dns" --base-dir "${empty_base}" --host macmini --apply \
+  >"${tmp}/empty-cf.out" 2>"${tmp}/empty-cf.err"
+empty_cf_rc=$?
+set -e
+if [[ "${empty_cf_rc}" -eq 0 ]]; then
+  bad "Cloudflare --apply must refuse an empty desired set"
+elif ! grep -q 'desired DNS set is empty' "${tmp}/empty-cf.err"; then
+  bad "Cloudflare empty desired set should say so clearly"
+  cat "${tmp}/empty-cf.err" >&2
+elif grep -q '^DELETE ' "${empty_log}"; then
+  bad "Cloudflare empty desired set must not write DELETE calls"
+  cat "${empty_log}" >&2
+else
+  ok "Cloudflare --apply refuses an empty desired set and deletes nothing"
+fi
+
+: > "${empty_log}"
+set +e
+UNIFI_BASE_URL=https://unifi.example.invalid UNIFI_SITE_ID=fixture UNIFI_API_KEY=test-api-key \
+  UNIFI_DNS_RECORDS_FIXTURE="${tmp}/unifi.json" \
+  DNS_SYNC_APPLY_LOG="${empty_log}" \
+  "${ROOT}/scripts/sync-unifi-dns" --base-dir "${empty_base}" --host macmini --apply \
+  >"${tmp}/empty-unifi.out" 2>"${tmp}/empty-unifi.err"
+empty_unifi_rc=$?
+set -e
+if [[ "${empty_unifi_rc}" -eq 0 ]]; then
+  bad "UniFi --apply must refuse an empty desired set"
+elif ! grep -q 'desired DNS set is empty' "${tmp}/empty-unifi.err"; then
+  bad "UniFi empty desired set should say so clearly"
+  cat "${tmp}/empty-unifi.err" >&2
+elif grep -q '^DELETE ' "${empty_log}"; then
+  bad "UniFi empty desired set must not write DELETE calls"
+  cat "${empty_log}" >&2
+else
+  ok "UniFi --apply refuses an empty desired set and deletes nothing"
+fi
+
+# Failed load: missing catalog, no DELETE calls.
+: > "${empty_log}"
+set +e
+CLOUDFLARE_API_TOKEN=test-api-key CLOUDFLARE_ZONE_ID=test-zone \
+  CLOUDFLARE_DNS_RECORDS_FIXTURE="${tmp}/cloudflare.json" \
+  DNS_SYNC_APPLY_LOG="${empty_log}" \
+  "${ROOT}/scripts/sync-cloudflare-dns" --base-dir "${tmp}/missing-catalog" --host macmini --apply \
+  >"${tmp}/missing-cf.out" 2>"${tmp}/missing-cf.err"
+missing_rc=$?
+set -e
+if [[ "${missing_rc}" -eq 0 ]] || ! grep -q 'failed to load' "${tmp}/missing-cf.err"; then
+  bad "Cloudflare --apply must refuse a catalog that failed to load"
+  cat "${tmp}/missing-cf.err" >&2
+elif grep -q '^DELETE ' "${empty_log}"; then
+  bad "failed catalog load must not write DELETE calls"
+else
+  ok "Cloudflare --apply refuses a failed desired-set load and deletes nothing"
+fi
+
+# Over-cap: 3 managed leftovers at the default cap of 2. --apply prints the
+# plan, fails, and writes no DELETE lines.
+python3 - "${tmp}/cloudflare.json" "${tmp}/cloudflare-overcap.json" \
+  "${tmp}/unifi.json" "${tmp}/unifi-overcap.json" <<'PY'
+import json, sys
+from pathlib import Path
+cf_src, cf_dst, unifi_src, unifi_dst = map(Path, sys.argv[1:5])
+cf = json.loads(cf_src.read_text())
+cf["result"].append({
+    "id": "leftover-third",
+    "type": "A",
+    "name": "other-retired.home.feocco.com",
+    "content": "100.81.237.11",
+    "proxied": False,
+})
+cf_dst.write_text(json.dumps(cf, indent=2))
+unifi = json.loads(unifi_src.read_text())
+unifi["records"].append({
+    "id": "leftover-third",
+    "type": "A_RECORD",
+    "domain": "other-retired.home.feocco.com",
+    "ipv4Address": "192.168.1.43",
+})
+unifi_dst.write_text(json.dumps(unifi, indent=2))
+PY
+
+over_log="${tmp}/overcap-apply.log"
+: > "${over_log}"
+unset DNS_SYNC_MAX_DELETES || true
+set +e
+CLOUDFLARE_API_TOKEN=test-api-key CLOUDFLARE_ZONE_ID=test-zone \
+  CLOUDFLARE_DNS_RECORDS_FIXTURE="${tmp}/cloudflare-overcap.json" \
+  DNS_SYNC_APPLY_LOG="${over_log}" \
+  "${ROOT}/scripts/sync-cloudflare-dns" --host macmini --apply \
+  >"${tmp}/over-cf.out" 2>"${tmp}/over-cf.err"
+over_cf_rc=$?
+set -e
+if [[ "${over_cf_rc}" -eq 0 ]]; then
+  bad "Cloudflare --apply must refuse more than 2 deletes at the default cap"
+elif ! grep -q 'Would delete' "${tmp}/over-cf.out"; then
+  bad "Cloudflare over-cap apply should print the delete plan"
+  cat "${tmp}/over-cf.out" >&2
+elif ! grep -q 'exceed the effective cap of 2' "${tmp}/over-cf.err"; then
+  bad "Cloudflare over-cap apply should fail clearly about the cap"
+  cat "${tmp}/over-cf.err" >&2
+elif grep -q '^DELETE ' "${over_log}"; then
+  bad "Cloudflare over-cap apply must not write DELETE calls"
+  cat "${over_log}" >&2
+else
+  ok "Cloudflare --apply refuses 3 deletes at the default cap and deletes nothing"
+fi
+
+: > "${over_log}"
+set +e
+UNIFI_BASE_URL=https://unifi.example.invalid UNIFI_SITE_ID=fixture UNIFI_API_KEY=test-api-key \
+  UNIFI_DNS_RECORDS_FIXTURE="${tmp}/unifi-overcap.json" \
+  DNS_SYNC_APPLY_LOG="${over_log}" \
+  "${ROOT}/scripts/sync-unifi-dns" --host macmini --apply \
+  >"${tmp}/over-unifi.out" 2>"${tmp}/over-unifi.err"
+over_unifi_rc=$?
+set -e
+if [[ "${over_unifi_rc}" -eq 0 ]]; then
+  bad "UniFi --apply must refuse more than 2 deletes at the default cap"
+elif ! grep -q 'Would delete' "${tmp}/over-unifi.out"; then
+  bad "UniFi over-cap apply should print the delete plan"
+elif ! grep -q 'exceed the effective cap of 2' "${tmp}/over-unifi.err"; then
+  bad "UniFi over-cap apply should fail clearly about the cap"
+  cat "${tmp}/over-unifi.err" >&2
+elif grep -q '^DELETE ' "${over_log}"; then
+  bad "UniFi over-cap apply must not write DELETE calls"
+  cat "${over_log}" >&2
+else
+  ok "UniFi --apply refuses 3 deletes at the default cap and deletes nothing"
+fi
+
+# Over-cap --check also prints the plan and the cap message.
+set +e
+CLOUDFLARE_API_TOKEN=test-api-key CLOUDFLARE_ZONE_ID=test-zone \
+  CLOUDFLARE_DNS_RECORDS_FIXTURE="${tmp}/cloudflare-overcap.json" \
+  "${ROOT}/scripts/sync-cloudflare-dns" --host macmini --check \
+  >"${tmp}/over-cf-check.out" 2>"${tmp}/over-cf-check.err"
+over_check_rc=$?
+set -e
+if [[ "${over_check_rc}" -eq 0 ]] || ! grep -q 'Would delete' "${tmp}/over-cf-check.out" || ! grep -q 'exceed the effective cap of 2' "${tmp}/over-cf-check.err"; then
+  bad "Cloudflare --check should print the over-cap plan and fail clearly"
+  cat "${tmp}/over-cf-check.out" "${tmp}/over-cf-check.err" >&2
+else
+  ok "Cloudflare --check prints the over-cap plan and fails clearly"
+fi
+
+# Normal 1-2 delete case: the existing leftover fixture has 2 managed extras,
+# which is at the cap and must still apply (pruning stays on).
+normal_log="${tmp}/normal-apply.log"
+: > "${normal_log}"
+set +e
+CLOUDFLARE_API_TOKEN=test-api-key CLOUDFLARE_ZONE_ID=test-zone \
+  CLOUDFLARE_DNS_RECORDS_FIXTURE="${tmp}/cloudflare.json" \
+  DNS_SYNC_APPLY_LOG="${normal_log}" \
+  "${ROOT}/scripts/sync-cloudflare-dns" --host macmini --apply \
+  >"${tmp}/normal-cf.out" 2>"${tmp}/normal-cf.err"
+normal_cf_rc=$?
+set -e
+deletes="$(grep -c '^DELETE ' "${normal_log}" || true)"
+if [[ "${normal_cf_rc}" -ne 0 ]]; then
+  bad "Cloudflare --apply should delete 2 managed leftovers at the default cap"
+  cat "${tmp}/normal-cf.out" "${tmp}/normal-cf.err" >&2
+elif [[ "${deletes}" != "2" ]]; then
+  bad "Cloudflare normal apply expected 2 DELETE lines, got ${deletes}"
+  cat "${normal_log}" >&2
+elif ! grep -q 'honeymoon-planner.home.feocco.com' "${normal_log}" || ! grep -q 'legacy.example.com' "${normal_log}"; then
+  bad "Cloudflare normal apply should delete the two managed leftovers only"
+  cat "${normal_log}" >&2
+else
+  ok "Cloudflare --apply deletes exactly 2 managed leftovers at the default cap"
+fi
+
+: > "${normal_log}"
+set +e
+UNIFI_BASE_URL=https://unifi.example.invalid UNIFI_SITE_ID=fixture UNIFI_API_KEY=test-api-key \
+  UNIFI_DNS_RECORDS_FIXTURE="${tmp}/unifi.json" \
+  DNS_SYNC_APPLY_LOG="${normal_log}" \
+  "${ROOT}/scripts/sync-unifi-dns" --host macmini --apply \
+  >"${tmp}/normal-unifi.out" 2>"${tmp}/normal-unifi.err"
+normal_unifi_rc=$?
+set -e
+deletes="$(grep -c '^DELETE ' "${normal_log}" || true)"
+if [[ "${normal_unifi_rc}" -ne 0 ]]; then
+  bad "UniFi --apply should delete 2 managed leftovers at the default cap"
+  cat "${tmp}/normal-unifi.out" "${tmp}/normal-unifi.err" >&2
+elif [[ "${deletes}" != "2" ]]; then
+  bad "UniFi normal apply expected 2 DELETE lines, got ${deletes}"
+  cat "${normal_log}" >&2
+else
+  ok "UniFi --apply deletes exactly 2 managed leftovers at the default cap"
+fi
+
+# Raising the cap is an env the Route DNS workflow_dispatch input sets, not a
+# script flag. With the cap at 3, the over-cap fixture may apply.
+raised_log="${tmp}/raised-apply.log"
+: > "${raised_log}"
+set +e
+CLOUDFLARE_API_TOKEN=test-api-key CLOUDFLARE_ZONE_ID=test-zone \
+  CLOUDFLARE_DNS_RECORDS_FIXTURE="${tmp}/cloudflare-overcap.json" \
+  DNS_SYNC_APPLY_LOG="${raised_log}" \
+  DNS_SYNC_MAX_DELETES=3 \
+  "${ROOT}/scripts/sync-cloudflare-dns" --host macmini --apply \
+  >"${tmp}/raised-cf.out" 2>"${tmp}/raised-cf.err"
+raised_rc=$?
+set -e
+if [[ "${raised_rc}" -ne 0 ]] || [[ "$(grep -c '^DELETE ' "${raised_log}" || true)" != "3" ]]; then
+  bad "DNS_SYNC_MAX_DELETES=3 should allow a 3-delete apply"
+  cat "${tmp}/raised-cf.out" "${tmp}/raised-cf.err" "${raised_log}" >&2
+else
+  ok "workflow env DNS_SYNC_MAX_DELETES=3 allows a 3-delete apply"
+fi
+
+# An override above the absolute cap (11 or 999999) is refused; print the
+# effective cap and write no DELETE lines.
+for bad_cap in 11 999999; do
+  bad_log="${tmp}/badcap-${bad_cap}.log"
+  : > "${bad_log}"
+  set +e
+  CLOUDFLARE_API_TOKEN=test-api-key CLOUDFLARE_ZONE_ID=test-zone     CLOUDFLARE_DNS_RECORDS_FIXTURE="${tmp}/cloudflare.json"     DNS_SYNC_APPLY_LOG="${bad_log}"     DNS_SYNC_MAX_DELETES="${bad_cap}"     "${ROOT}/scripts/sync-cloudflare-dns" --host macmini --apply     >"${tmp}/badcap-${bad_cap}.out" 2>"${tmp}/badcap-${bad_cap}.err"
+  bad_rc=$?
+  set -e
+  if [[ "${bad_rc}" -eq 0 ]]; then
+    bad "Cloudflare --apply must refuse DNS_SYNC_MAX_DELETES=${bad_cap}"
+  elif ! grep -q 'effective cap' "${tmp}/badcap-${bad_cap}.err" || ! grep -q '10' "${tmp}/badcap-${bad_cap}.err"; then
+    bad "Cloudflare refusal for cap ${bad_cap} should print the effective cap of 10"
+    cat "${tmp}/badcap-${bad_cap}.err" >&2
+  elif grep -q '^DELETE ' "${bad_log}"; then
+    bad "Cloudflare --apply with cap ${bad_cap} must not write DELETE calls"
+    cat "${bad_log}" >&2
+  else
+    ok "Cloudflare --apply refuses DNS_SYNC_MAX_DELETES=${bad_cap} and prints the effective cap"
+  fi
+done
+
 if [[ "${fail}" -ne 0 ]]; then
   echo "dns prune checks failed" >&2
   exit 1

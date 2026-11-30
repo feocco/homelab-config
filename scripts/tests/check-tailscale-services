@@ -10,6 +10,7 @@ mkdir -p "${fixture}/repo/scripts/lib" "${fixture}/repo/hosts/macmini" "${fixtur
 cp "${REPO_DIR}/scripts/apply-tailscale-serve" "${fixture}/repo/scripts/apply-tailscale-serve"
 cp "${REPO_DIR}/scripts/sync-cloudflare-dns" "${fixture}/repo/scripts/sync-cloudflare-dns"
 cp "${REPO_DIR}/scripts/lib/homelab_catalog.py" "${fixture}/repo/scripts/lib/homelab_catalog.py"
+cp "${REPO_DIR}/scripts/lib/dns_prune_guard.py" "${fixture}/repo/scripts/lib/dns_prune_guard.py"
 
 cat >"${fixture}/repo/hosts/macmini/services.yaml" <<'EOF'
 host:
