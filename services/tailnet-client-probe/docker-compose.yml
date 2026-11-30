@@ -11,6 +11,7 @@ services:
       PROBE_TARGETS_PATH: /src/targets.txt
     command:
       - python
+      - -u
       - /src/probe.py
     volumes:
       - .:/src:ro

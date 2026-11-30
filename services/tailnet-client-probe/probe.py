@@ -12,6 +12,9 @@ Every PROBE_INTERVAL_SECONDS, for each target hostname:
 
 After FAILURES_BEFORE_ALERT consecutive failing runs it notifies Joe through
 homelab-functions, and sends an all-clear on the first passing run after that.
+
+The hostname list is read from disk on every cycle. A deploy that only updates
+targets.txt applies on the next cycle while this process keeps running.
 """
 
 from __future__ import annotations
@@ -158,21 +161,47 @@ def load_targets(path: pathlib.Path) -> list[str]:
     return [line.strip() for line in path.read_text().splitlines() if line.strip() and not line.startswith("#")]
 
 
+def run_loop(
+    targets_path: pathlib.Path,
+    state_path: pathlib.Path,
+    resolve: Resolver,
+    fetch: Fetcher,
+    notify: Notifier,
+    *,
+    once: bool,
+    interval: int,
+    timeout: float,
+    failures_before_alert: int,
+    sleep: Callable[[float], None] = time.sleep,
+    max_cycles: int | None = None,
+) -> int:
+    cycle = 0
+    while True:
+        targets = load_targets(targets_path)
+        state = State.load(state_path)
+        log.info("targets: %s", " ".join(targets))
+        run_once(targets, state, resolve, fetch, notify, failures_before_alert, timeout)
+        state.save(state_path)
+        cycle += 1
+        if once or (max_cycles is not None and cycle >= max_cycles):
+            return 0
+        sleep(interval)
+
+
 def main() -> int:
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
-    targets = load_targets(pathlib.Path(os.environ.get("PROBE_TARGETS_PATH", "/app/targets.txt")))
-    state_path = pathlib.Path(os.environ.get("STATE_PATH", "/app/data/state.json"))
-    interval = int(os.environ.get("PROBE_INTERVAL_SECONDS", "900"))
     timeout = float(os.environ.get("REQUEST_TIMEOUT_SECONDS", "10"))
-    notify = homelab_functions_notifier(os.environ["HOMELAB_FUNCTIONS_URL"], os.environ["HOMELAB_FUNCTIONS_TOKEN"], timeout)
-    once = "--once" in sys.argv
-    while True:
-        state = State.load(state_path)
-        run_once(targets, state, system_resolve, https_status, notify, int(os.environ.get("FAILURES_BEFORE_ALERT", "2")), timeout)
-        state.save(state_path)
-        if once:
-            return 0
-        time.sleep(interval)
+    return run_loop(
+        pathlib.Path(os.environ.get("PROBE_TARGETS_PATH", "/app/targets.txt")),
+        pathlib.Path(os.environ.get("STATE_PATH", "/app/data/state.json")),
+        system_resolve,
+        https_status,
+        homelab_functions_notifier(os.environ["HOMELAB_FUNCTIONS_URL"], os.environ["HOMELAB_FUNCTIONS_TOKEN"], timeout),
+        once="--once" in sys.argv,
+        interval=int(os.environ.get("PROBE_INTERVAL_SECONDS", "900")),
+        timeout=timeout,
+        failures_before_alert=int(os.environ.get("FAILURES_BEFORE_ALERT", "2")),
+    )
 
 
 if __name__ == "__main__":

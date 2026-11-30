@@ -89,6 +89,36 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(len(notes.sent), 2)
         self.assertFalse(state.alerted)
 
+    def test_each_cycle_reads_the_target_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = pathlib.Path(tmp)
+            targets = directory / "targets.txt"
+            state = directory / "state.json"
+            targets.write_text("home.feocco.com\n")
+            seen: list[str] = []
+
+            def resolve(hostname):
+                seen.append(hostname)
+                return ["100.81.237.11"]
+
+            def sleep(_seconds):
+                targets.write_text("reader.home.feocco.com\n")
+
+            probe.run_loop(
+                targets,
+                state,
+                resolve,
+                fetch_status(200),
+                Notifications(),
+                once=False,
+                interval=0,
+                timeout=1,
+                failures_before_alert=2,
+                sleep=sleep,
+                max_cycles=2,
+            )
+            self.assertEqual(seen, ["home.feocco.com", "reader.home.feocco.com"])
+
     def test_state_survives_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "state.json"
