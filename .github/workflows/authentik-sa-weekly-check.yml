@@ -1,0 +1,53 @@
+name: Authentik service-account weekly check
+run-name: authentik-sa weekly check
+
+# Verification and alerting only (charter: adding verification is normal tier).
+# Every Monday the Mac mini runner lists the Authentik service accounts read-only
+# (scripts/authentik-sa host-apply --action list). The list fails when a managed
+# token is expired, inside the 16-day safety margin or not expiring, or when an
+# account gained extra groups or roles. On any failure, including a step that
+# never reached Authentik, the job pushes one notification to Joe through the
+# homelab-functions container's own token, so no secret reaches this workflow.
+# Success is silent. It never rotates: rotation stays on the bot box
+# (scripts/authentik-sa rotate, a no-op before day 30).
+# A missed or stuck run is caught by authentik-sa-watchdog.yml on a
+# GitHub-hosted runner, which does not depend on this runner or host.
+
+on:
+  schedule:
+    - cron: "23 14 * * 1"  # Mondays 14:23 UTC (9:23 AM ET)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: authentik-sa-weekly-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Expiry and least-privilege check
+    if: github.repository == 'feocco/homelab-config' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, macmini]
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: List service accounts
+        run: |
+          set -o pipefail
+          ./scripts/authentik-sa host-apply --action list 2>&1 | tee "${RUNNER_TEMP}/authentik-sa-list.log"
+
+      - name: Tell Joe (failure only)
+        if: failure() || cancelled()
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          ./scripts/authentik-sa host-notify \
+            --title "Authentik service-account check failed" \
+            --url "${RUN_URL}" \
+            --log "${RUNNER_TEMP}/authentik-sa-list.log"

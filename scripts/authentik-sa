@@ -7,11 +7,19 @@ Repo side (no credentials):
 Bot box side (needs gh; never prints a credential):
   rotate <name>           new app password -> env secret -> host-apply -> box file
   revoke <name>           delete every app password, the env secret and box file
-  list | prune            dispatch the host action and show its output
+  list | prune            dispatch the host action and show its output; list exits 1
+                          when the host job fails for any reason
+  watchdog                dead-man check: fail when the weekly check has not passed
+                          within 8 days, its newest run failed, or a run is stuck
+  (rotate, list and watchdog take --notify: on failure, push to Joe through
+   homelab-functions with $HOMELAB_FUNCTIONS_TOKEN; never on success)
   smoke <name>            call the account's smoke_url (HTTPS only) with Basic auth
   fetch <name> <url>      the caller helper: HTTPS-only GET as the account, body to stdout
 Mac mini runner side (called by .github/workflows/authentik-service-accounts.yml):
   host-apply --action list|rotate|revoke|prune [--account NAME] [--stamp STAMP]
+  host-notify --title T --url RUN_URL [--log FILE]
+                          failure push through the homelab-functions container's own
+                          token (called by .github/workflows/authentik-sa-weekly-check.yml)
 
 Values only ever travel through stdin, a 600 file in a 700 dir, or an
 environment variable passed to `docker exec -e NAME` by name.
@@ -40,6 +48,14 @@ BLUEPRINT_DIR = REPO_DIR / "services/authentik/blueprints"
 BLUEPRINT = BLUEPRINT_DIR / "50-service-accounts.yaml"
 WORKFLOW = REPO_DIR / ".github/workflows/authentik-service-accounts.yml"
 WORKFLOW_FILE = WORKFLOW.name
+WEEKLY_WORKFLOW_FILE = "authentik-sa-weekly-check.yml"
+WATCHDOG_MAX_AGE_DAYS = 8
+WATCHDOG_MAX_PENDING_HOURS = 6
+FUNCTIONS_CONTAINER = os.environ.get("HOMELAB_FUNCTIONS_CONTAINER", "homelab-functions")
+FUNCTIONS_URL = os.environ.get("HOMELAB_FUNCTIONS_URL", "http://maclabs-mac-mini.taildf3445.ts.net:8091")
+NOTIFY_TAG = "authentik-sa"
+EXPIRY_FAILURE = "managed tokens expired or within 16-day safety margin"
+PRIVILEGE_FAILURE = "service accounts with extra groups"
 GH_REPO = os.environ.get("AUTHENTIK_SA_GH_REPO", "feocco/homelab-config")
 GH_ENV = "authentik-service-accounts"
 SECRETS_ROOT = pathlib.Path(os.environ.get("AUTHENTIK_SA_SECRETS_ROOT", "/home/box/agent-data/secrets"))
@@ -728,7 +744,8 @@ def run_title(action: str, name: str, stamp: str) -> str:
     return f"authentik-sa {action} {name} {stamp}"
 
 
-def dispatch(action: str, name: str = "", stamp: str = "", *, require_success: bool = True) -> str:
+def dispatch_run(action: str, name: str = "", stamp: str = "") -> tuple[str, bool]:
+    """Dispatch host-apply on main, follow its own run, return (url, run succeeded)."""
     # The account input is required by the workflow; list and prune ignore it.
     name = name or next(a["name"] for a in load_accounts() if not a["retired"])
     stamp = stamp or dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -749,7 +766,12 @@ def dispatch(action: str, name: str = "", stamp: str = "", *, require_success: b
         raise Fail("dispatched run did not appear")
     url = f"https://github.com/{GH_REPO}/actions/runs/{run_id}"
     proc = subprocess.run(["gh", "run", "watch", run_id, "-R", GH_REPO, "--exit-status"], capture_output=True, text=True)
-    if proc.returncode != 0 and require_success:
+    return url, proc.returncode == 0
+
+
+def dispatch(action: str, name: str = "", stamp: str = "") -> str:
+    url, ok = dispatch_run(action, name, stamp)
+    if not ok:
         raise Fail(f"host-apply run failed: {url}")
     return url
 
@@ -776,16 +798,23 @@ def parse_emit_lines(log: str):
 def current_managed_from_list(name: str) -> tuple[dt.datetime | None, dt.datetime | None, bool]:
     """Read-only host list: (issued, expires, unparseable_managed) for this account.
 
-    List may exit non-zero when a token is inside the safety margin; still parse it.
+    List exits non-zero when a token is inside the safety margin; that run is
+    still parsed. Any other host failure raises: a run that never listed the
+    account must not read as "no token", which would mint one early.
     """
-    url = dispatch("list", require_success=False)
+    url, ok = dispatch_run("list")
     run_id = url.rstrip("/").rsplit("/", 1)[-1]
+    log = run_log(run_id)
+    if not ok and EXPIRY_FAILURE not in log:
+        raise Fail(f"host list failed before reporting {name}; not rotating: {url}")
     newest = None
     expires = None
     unparseable = False
-    for data in parse_emit_lines(run_log(run_id)):
+    seen = False
+    for data in parse_emit_lines(log):
         if data.get("user") != name:
             continue
+        seen = True
         for token in data.get("tokens") or []:
             if not token.get("managed"):
                 continue
@@ -796,6 +825,8 @@ def current_managed_from_list(name: str) -> tuple[dt.datetime | None, dt.datetim
             if newest is None or issued > newest:
                 newest = issued
                 expires = parse_expires(token.get("expires"))
+    if not seen:
+        raise Fail(f"host list did not report {name}; not rotating: {url}")
     return newest, expires, unparseable and newest is None
 
 
@@ -871,7 +902,10 @@ def cmd_rotate(args) -> int:
     audit(action="rotate", account=args.name, token=f"{args.name}-{stamp}", run=url, stores=stored, smoke=smoke,
           expires=expires_at.strftime("%Y-%m-%dT%H:%M:%SZ"), reason=reason)
     print(f"authentik-sa rotate: {args.name} token {args.name}-{stamp} ({url}); smoke {smoke}")
-    return 0 if smoke in ("ok", "skipped") else 1
+    if smoke not in ("ok", "skipped"):
+        args.failure = f"{args.name} rotated but the new token's smoke test returned {smoke}: {url}"
+        return 1
+    return 0
 
 
 def cmd_revoke(args) -> int:
@@ -895,21 +929,28 @@ def cmd_simple(action: str):
             audit(action=action, run=url)
             print(f"authentik-sa {action}: {url}")
             return 0
-        url = dispatch("list", require_success=False)
+        url, ok = dispatch_run("list")
         run_id = url.rstrip("/").rsplit("/", 1)[-1]
         log = run_log(run_id)
-        failed = False
+        reasons = []
         for line in log.splitlines():
             # Host emits and SystemExit text; never print values (list has none).
             if "authentik-sa " in line or "managed tokens expired" in line or "16-day safety margin" in line:
                 print(line[line.find("authentik-sa "):] if "authentik-sa " in line else line.strip())
-            if "managed tokens expired or within 16-day safety margin" in line:
-                failed = True
-            if "service accounts with extra groups" in line:
-                failed = True
-        audit(action="list", run=url, result="failed" if failed else "ok")
+            if EXPIRY_FAILURE in line and "expiry" not in reasons:
+                reasons.append("expiry")
+            if PRIVILEGE_FAILURE in line and "privilege" not in reasons:
+                reasons.append("privilege")
+        if not ok and not reasons:
+            # The host job itself failed (runner, docker, ak shell, timeout).
+            reasons.append("host job failed")
+        audit(action="list", run=url, result="failed" if reasons else "ok", reasons=reasons)
         print(f"authentik-sa list: {url}")
-        return 1 if failed else 0
+        if reasons:
+            args.failure = f"list failed ({', '.join(reasons)}): {url}"
+            print(f"authentik-sa list: FAILED ({', '.join(reasons)})", file=sys.stderr)
+            return 1
+        return 0
     return handler
 
 
@@ -961,6 +1002,132 @@ def cmd_fetch(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- alerting
+
+NOTIFY_CODE = r'''
+import json, os, sys, urllib.request
+body = json.dumps({"title": os.environ["SA_NOTIFY_TITLE"], "message": os.environ["SA_NOTIFY_MESSAGE"],
+                   "tag": os.environ["SA_NOTIFY_TAG"], "url": os.environ.get("SA_NOTIFY_URL") or None,
+                   "feedback": False}).encode()
+port = os.environ.get("SERVICE_PORT", "8091")
+req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/notify/joe", data=body, method="POST", headers={
+    "Authorization": "Bearer " + os.environ["HOMELAB_FUNCTIONS_TOKEN"], "Content-Type": "application/json"})
+with urllib.request.urlopen(req, timeout=20) as resp:
+    status = json.loads(resp.read() or b"{}").get("status")
+print(f"notify: {resp.status} {status}")
+sys.exit(0 if resp.status == 200 and status == "sent" else 1)
+'''
+
+
+def failure_summary(log: str) -> str:
+    """One line for the push: the host's own failure text, never a value (list prints none)."""
+    for line in log.splitlines():
+        for marker in (EXPIRY_FAILURE, PRIVILEGE_FAILURE, "authentik-sa: "):
+            if marker in line:
+                return line[line.find(marker):].strip()[:400]
+    return "the host job failed before it reported; runner, Docker or Authentik may be down"
+
+
+def notify_message(summary: str) -> str:
+    return (f"{summary}. Rotation is due every 30 days and a token expires at 45. "
+            "Open the run for details.")[:600]
+
+
+def cmd_host_notify(args) -> int:
+    """Runner side: push through the homelab-functions container, using the token
+    already in that container's environment. No secret reaches the workflow."""
+    log = pathlib.Path(args.log).read_text(errors="replace") if args.log and pathlib.Path(args.log).exists() else ""
+    env = {"SA_NOTIFY_TITLE": args.title, "SA_NOTIFY_MESSAGE": notify_message(failure_summary(log)),
+           "SA_NOTIFY_TAG": NOTIFY_TAG, "SA_NOTIFY_URL": args.url or ""}
+    cmd = ["docker", "exec", "-i"]
+    for key in sorted(env):
+        cmd += ["-e", key]
+    cmd += [FUNCTIONS_CONTAINER, "python", "-c", NOTIFY_CODE]
+    return subprocess.run(cmd, env={**os.environ, **env}).returncode
+
+
+def notify_joe(title: str, message: str, url: str = "") -> bool:
+    """Box side: POST /v1/notify/joe with $HOMELAB_FUNCTIONS_TOKEN. Never prints the token."""
+    token = os.environ.get("HOMELAB_FUNCTIONS_TOKEN", "")
+    if not token:
+        print("authentik-sa: WARNING HOMELAB_FUNCTIONS_TOKEN is not set; could not notify Joe", file=sys.stderr)
+        return False
+    body = json.dumps({"title": title, "message": message[:600], "tag": NOTIFY_TAG, "url": url or None,
+                       "feedback": False}).encode()
+    req = urllib.request.Request(FUNCTIONS_URL.rstrip("/") + "/v1/notify/joe", data=body, method="POST",
+                                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            sent = resp.status == 200 and json.loads(resp.read() or b"{}").get("status") == "sent"
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        print(f"authentik-sa: WARNING could not notify Joe ({type(exc).__name__})", file=sys.stderr)
+        return False
+    if not sent:
+        print("authentik-sa: WARNING homelab-functions did not confirm the notification", file=sys.stderr)
+    return sent
+
+
+def parse_time(raw) -> dt.datetime | None:
+    if not raw:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
+
+
+PENDING_STATUSES = {"queued", "waiting", "pending", "requested", "in_progress"}
+
+
+def watchdog_problems(runs: list[dict], *, now: dt.datetime | None = None,
+                      max_age_days: int = WATCHDOG_MAX_AGE_DAYS,
+                      max_pending_hours: int = WATCHDOG_MAX_PENDING_HOURS) -> list[str]:
+    """Dead-man verdict over the weekly check's runs on main. Empty list means healthy."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    runs = [r for r in runs if r.get("headBranch", "main") == "main"
+            and r.get("event") in ("schedule", "workflow_dispatch")]
+    runs.sort(key=lambda r: parse_time(r.get("createdAt")) or dt.datetime.min.replace(tzinfo=dt.timezone.utc),
+              reverse=True)
+    problems = []
+    successes = [parse_time(r.get("createdAt")) for r in runs
+                 if r.get("status") == "completed" and r.get("conclusion") == "success"]
+    successes = [t for t in successes if t is not None]
+    newest_ok = max(successes) if successes else None
+    if newest_ok is None or now - newest_ok > dt.timedelta(days=max_age_days):
+        since = newest_ok.strftime("%Y-%m-%d %H:%M UTC") if newest_ok else "ever"
+        problems.append(f"no passing weekly check in {max_age_days} days (last pass: {since})")
+    completed = [r for r in runs if r.get("status") == "completed"]
+    if completed and completed[0].get("conclusion") != "success":
+        problems.append(f"newest weekly check ended {completed[0].get('conclusion')}: {completed[0].get('url', '')}")
+    for r in runs:
+        started = parse_time(r.get("createdAt"))
+        if r.get("status") in PENDING_STATUSES and started and now - started > dt.timedelta(hours=max_pending_hours):
+            problems.append(f"weekly check {r.get('status')} for over {max_pending_hours} h (runner or host down?): "
+                            f"{r.get('url', '')}")
+    return problems
+
+
+def cmd_watchdog(args) -> int:
+    out = run(["gh", "run", "list", "-R", GH_REPO, "--workflow", WEEKLY_WORKFLOW_FILE, "--branch", "main",
+               "--json", "databaseId,status,conclusion,createdAt,event,headBranch,url", "-L", "20"], capture=True)
+    problems = watchdog_problems(json.loads(out or "[]"))
+    if not problems:
+        print("authentik-sa watchdog: ok")
+        return 0
+    for problem in problems:
+        print(f"authentik-sa watchdog: {problem}", file=sys.stderr)
+    args.failure = "; ".join(problems)
+    return 1
+
+
+NOTIFY_TITLES = {
+    "rotate": "Authentik service-account rotation failed",
+    "list": "Authentik service-account check failed",
+    "watchdog": "Authentik service-account check missed",
+}
+
+
 # ---------------------------------------------------------------- main
 
 def main(argv: list[str]) -> int:
@@ -969,9 +1136,11 @@ def main(argv: list[str]) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("render"); p.add_argument("--check", action="store_true"); p.set_defaults(fn=cmd_render)
     sub.add_parser("check").set_defaults(fn=cmd_check)
-    p = sub.add_parser("rotate"); p.add_argument("name"); p.set_defaults(fn=cmd_rotate)
+    p = sub.add_parser("rotate"); p.add_argument("name"); p.add_argument("--notify", action="store_true")
+    p.set_defaults(fn=cmd_rotate)
     p = sub.add_parser("revoke"); p.add_argument("name"); p.set_defaults(fn=cmd_revoke)
-    sub.add_parser("list").set_defaults(fn=cmd_simple("list"))
+    p = sub.add_parser("list"); p.add_argument("--notify", action="store_true"); p.set_defaults(fn=cmd_simple("list"))
+    p = sub.add_parser("watchdog"); p.add_argument("--notify", action="store_true"); p.set_defaults(fn=cmd_watchdog)
     sub.add_parser("prune").set_defaults(fn=cmd_simple("prune"))
     p = sub.add_parser("smoke"); p.add_argument("name"); p.add_argument("--url"); p.set_defaults(fn=cmd_smoke)
     p = sub.add_parser("fetch"); p.add_argument("name"); p.add_argument("url"); p.add_argument("--output")
@@ -981,12 +1150,23 @@ def main(argv: list[str]) -> int:
     p.add_argument("--account", default="")
     p.add_argument("--stamp", default="")
     p.set_defaults(fn=cmd_host_apply)
+    p = sub.add_parser("host-notify")
+    p.add_argument("--title", required=True)
+    p.add_argument("--url", default="")
+    p.add_argument("--log", default="")
+    p.set_defaults(fn=cmd_host_notify)
     args = parser.parse_args(argv)
+    args.failure = ""
     try:
-        return args.fn(args)
+        rc = args.fn(args)
     except Fail as exc:
         print(f"authentik-sa: {exc}", file=sys.stderr)
-        return 1
+        args.failure, rc = str(exc), 1
+    if rc != 0 and getattr(args, "notify", False):
+        # Quiet by design: only failures, near-expiry and missed runs reach Joe.
+        summary = args.failure or f"{args.cmd} exited {rc}"
+        notify_joe(NOTIFY_TITLES.get(args.cmd, "Authentik service-account job failed"), notify_message(summary))
+    return rc
 
 
 if __name__ == "__main__":
