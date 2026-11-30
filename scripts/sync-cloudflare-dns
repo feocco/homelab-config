@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Sync homelab route hostnames into Cloudflare public DNS A records."""
+"""Sync homelab route hostnames into Cloudflare public DNS A records.
+
+Also prunes managed leftovers (see is_managed_record) that are absent from the desired set.
+"""
 
 from __future__ import annotations
 
@@ -261,6 +264,52 @@ def zone_id() -> str:
     return str(zones[0]["id"])
 
 
+MANAGED_COMMENT = "managed-by:homelab-config"
+MANAGED_NAME_SUFFIXES = (".home.feocco.com",)
+PRUNEABLE_TYPES = frozenset({"A", "CNAME"})
+
+
+def record_key(record: dict[str, Any]) -> tuple[str, str]:
+    return (str(record["type"]).upper(), str(record["name"]).lower().rstrip("."))
+
+
+def is_managed_record(record: dict[str, Any]) -> bool:
+    """True when this tooling owns the record and may prune it if undesired.
+
+    Ownership is a managed comment, or an A/CNAME under *.home.feocco.com
+    (including home.feocco.com). Other names in the feocco.com zone are left
+    alone unless tagged. Non-A/CNAME types are never pruned.
+    """
+    if str(record.get("type") or "").upper() not in PRUNEABLE_TYPES:
+        return False
+    comment = str(record.get("comment") or "")
+    if MANAGED_COMMENT in comment:
+        return True
+    name = str(record.get("name") or "").lower().rstrip(".")
+    return any(name == suffix.lstrip(".") or name.endswith(suffix) for suffix in MANAGED_NAME_SUFFIXES)
+
+
+def records_to_prune(existing: list[dict[str, Any]], desired: list[dict[str, str]]) -> list[dict[str, Any]]:
+    wanted = {record_key(record) for record in desired}
+    extras = [row for row in existing if record_key(row) not in wanted and is_managed_record(row)]
+    extras.sort(key=lambda row: (str(row["name"]).lower(), str(row["type"]).upper()))
+    return extras
+
+
+def format_delete_plan(record: dict[str, Any]) -> str:
+    return f"Would delete Cloudflare {record['type']} {record['name']} -> {record['value']} (managed leftover)"
+
+
+def print_upsert_plan(records: list[dict[str, str]]) -> None:
+    for record in records:
+        print(f"Would upsert Cloudflare A {record['name']} -> {record['value']} (DNS only)")
+
+
+def print_delete_plan(prunes: list[dict[str, Any]]) -> None:
+    for record in prunes:
+        print(format_delete_plan(record))
+
+
 def normalize_records(payload: Any) -> list[dict[str, Any]]:
     items = payload.get("result") if isinstance(payload, dict) else payload
     records: list[dict[str, Any]] = []
@@ -269,28 +318,45 @@ def normalize_records(payload: Any) -> list[dict[str, Any]]:
         name = str(item.get("name") or "")
         value = str(item.get("content") or item.get("value") or "")
         if record_type and name:
-            records.append(
-                {
-                    "id": str(item.get("id") or ""),
-                    "type": record_type,
-                    "name": name.rstrip("."),
-                    "value": value,
-                    "proxied": bool(item.get("proxied")),
-                }
-            )
+            row = {
+                "id": str(item.get("id") or ""),
+                "type": record_type,
+                "name": name.rstrip("."),
+                "value": value,
+                "proxied": bool(item.get("proxied")),
+            }
+            comment = str(item.get("comment") or "")
+            if comment:
+                row["comment"] = comment
+            records.append(row)
     return records
 
 
-def current_records(zone: str, records: list[dict[str, str]]) -> list[dict[str, Any]]:
+def current_records(zone: str, records: list[dict[str, str]] | None = None) -> list[dict[str, Any]]:
+    """List zone records so managed leftovers are visible.
+
+    The records argument is unused for live listing; it remains so existing
+    callers can keep passing the desired set. A fixture still wins when set.
+    """
     fixture = os.environ.get("CLOUDFLARE_DNS_RECORDS_FIXTURE")
     if fixture:
         return normalize_records(json.loads(pathlib.Path(fixture).read_text()))
-    current: list[dict[str, Any]] = []
-    for record in records:
-        query = urllib.parse.urlencode({"type": record["type"], "name": record["name"]})
+    listed: list[dict[str, Any]] = []
+    page = 1
+    per_page = 100
+    while True:
+        query = urllib.parse.urlencode({"per_page": per_page, "page": page})
         payload = request_json("GET", f"{API_BASE}/zones/{zone}/dns_records?{query}")
-        current.extend(normalize_records(payload))
-    return current
+        listed.extend(normalize_records(payload))
+        info = payload.get("result_info") if isinstance(payload, dict) else None
+        total_pages = 1
+        if isinstance(info, dict):
+            total_pages = int(info.get("total_pages") or 1)
+        page_len = len((payload.get("result") if isinstance(payload, dict) else None) or [])
+        if page >= max(total_pages, 1) or page_len < per_page:
+            break
+        page += 1
+    return listed
 
 
 def upsert_record(zone: str, record: dict[str, str], existing: dict[str, Any] | None) -> None:
@@ -300,11 +366,19 @@ def upsert_record(zone: str, record: dict[str, str], existing: dict[str, Any] | 
         "content": record["value"],
         "ttl": 300,
         "proxied": False,
+        "comment": MANAGED_COMMENT,
     }
     if existing and existing.get("id"):
         request_json("PUT", f"{API_BASE}/zones/{zone}/dns_records/{existing['id']}", payload)
     else:
         request_json("POST", f"{API_BASE}/zones/{zone}/dns_records", payload)
+
+
+def delete_record(zone: str, record: dict[str, Any]) -> None:
+    record_id = str(record.get("id") or "")
+    if not record_id:
+        raise SystemExit(f"Cannot delete Cloudflare {record['type']} {record['name']}: missing record id")
+    request_json("DELETE", f"{API_BASE}/zones/{zone}/dns_records/{record_id}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -318,9 +392,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     records = desired_records(pathlib.Path(args.base_dir), args.host)
+    fixture = os.environ.get("CLOUDFLARE_DNS_RECORDS_FIXTURE")
     if args.dry_run or not (args.check or args.apply):
-        for record in records:
-            print(f"Would upsert Cloudflare A {record['name']} -> {record['value']} (DNS only)")
+        print_upsert_plan(records)
+        if fixture:
+            print_delete_plan(records_to_prune(current_records(""), records))
         return 0
 
     zone = zone_id()
@@ -330,6 +406,7 @@ def main(argv: list[str] | None = None) -> int:
         for record in existing_records
         if record.get("type") and record.get("name")
     }
+    prunes = records_to_prune(existing_records, records)
 
     mismatches: list[str] = []
     for record in records:
@@ -345,10 +422,16 @@ def main(argv: list[str] | None = None) -> int:
             mismatches.append(f"proxied must be false for {record['type']} {record['name']}")
 
     if args.check:
+        print_delete_plan(prunes)
         if mismatches:
             print("Cloudflare DNS records do not match route manifests:", file=sys.stderr)
             for mismatch in mismatches:
                 print(f"- {mismatch}", file=sys.stderr)
+        if prunes:
+            print("Cloudflare DNS has managed leftovers not in the desired set:", file=sys.stderr)
+            for extra in prunes:
+                print(f"- extra {extra['type']} {extra['name']} -> {extra['value']}", file=sys.stderr)
+        if mismatches or prunes:
             return 1
         print("Cloudflare DNS records match route manifests.")
         return 0
@@ -356,6 +439,9 @@ def main(argv: list[str] | None = None) -> int:
     for record in records:
         upsert_record(zone, record, existing_by_name.get((record["type"], record["name"])))
         print(f"Upserted Cloudflare A {record['name']} -> {record['value']} (DNS only)")
+    for extra in prunes:
+        delete_record(zone, extra)
+        print(f"Deleted Cloudflare {extra['type']} {extra['name']} -> {extra['value']} (managed leftover)")
     return 0
 
 
