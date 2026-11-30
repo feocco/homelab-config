@@ -149,6 +149,50 @@ def grace_seconds(grace: str) -> int:
 
 
 MIN_ROTATE_AFTER_DAYS = 30
+EXPIRY_SAFETY_DAYS = 16
+
+
+def floored_rotate_after_days(value) -> int:
+    return max(int(value), MIN_ROTATE_AFTER_DAYS)
+
+
+def parse_expires(raw) -> dt.datetime | None:
+    if raw is None:
+        return None
+    if isinstance(raw, dt.datetime):
+        expires = raw
+    else:
+        try:
+            expires = dt.datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=dt.timezone.utc)
+    return expires
+
+
+def within_expiry_safety(expires, *, now: dt.datetime | None = None, days: int = EXPIRY_SAFETY_DAYS) -> bool:
+    expires = parse_expires(expires)
+    if expires is None:
+        return False
+    now = now or dt.datetime.now(dt.timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=dt.timezone.utc)
+    return expires <= now + dt.timedelta(days=int(days))
+
+
+def rotation_decision(issued, expires, rotate_after_days, *, now: dt.datetime | None = None,
+                      unparseable_managed: bool = False) -> tuple[bool, str]:
+    """Return (should_rotate, reason): due, expiry-safety, young, or unparseable."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    rotate_after_days = floored_rotate_after_days(rotate_after_days)
+    if within_expiry_safety(expires, now=now):
+        return True, "expiry-safety"
+    if unparseable_managed and issued is None:
+        return False, "unparseable"
+    if issued is not None and younger_than_rotate_after(issued, rotate_after_days, now=now):
+        return False, "young"
+    return True, "due"
 
 
 def issued_at(identifier: str, name: str) -> dt.datetime | None:
@@ -169,11 +213,12 @@ def younger_than_rotate_after(issued: dt.datetime, rotate_after_days: int, *, no
     return (now - issued) < dt.timedelta(days=int(rotate_after_days))
 
 
-def last_issued_from_audit(name: str) -> dt.datetime | None:
-    """Newest successful rotate stamp for this account, or None after a later revoke."""
+def last_rotation_from_audit(name: str) -> tuple[dt.datetime | None, dt.datetime | None]:
+    """Newest successful rotate stamp and recorded expiry, or (None, None) after a later revoke."""
     if not AUDIT_LOG.exists():
-        return None
+        return None, None
     last_rotate: dt.datetime | None = None
+    last_expires: dt.datetime | None = None
     last_revoke: dt.datetime | None = None
 
     def entry_time(entry: dict) -> dt.datetime | None:
@@ -201,11 +246,12 @@ def last_issued_from_audit(name: str) -> dt.datetime | None:
             issued = issued_at(str(token), name) if token else None
             if issued is not None:
                 last_rotate = issued
+                last_expires = parse_expires(entry.get("expires"))
         elif action == "revoke":
             last_revoke = entry_time(entry) or last_revoke
     if last_revoke is not None and (last_rotate is None or last_revoke >= last_rotate):
-        return None
-    return last_rotate
+        return None, None
+    return last_rotate, last_expires
 
 
 # ---------------------------------------------------------------- render
@@ -469,6 +515,8 @@ def issued_at(identifier):
 
 if action == "list":
     violations = []
+    expiry_problems = []
+    safety = datetime.timedelta(days=int(os.environ.get("SA_EXPIRY_SAFETY_DAYS", "16")))
     for user in User.objects.filter(type="service_account"):
         tokens = [
             {"identifier": t.identifier, "intent": t.intent, "expires": t.expires, "expiring": t.expiring,
@@ -486,8 +534,29 @@ if action == "list":
             violations.append(f"{user.username}: in {', '.join(bad)}")
         emit(user=user.username, active=user.is_active, groups=sorted(g.name for g in groups), tokens=tokens,
              violations=bad)
+        managed_tokens = [t for t in Token.objects.filter(user=user) if t.description == managed]
+        current = None
+        current_issued = None
+        for tok in managed_tokens:
+            issued = issued_at(tok.identifier)
+            if issued is not None and (current_issued is None or issued > current_issued):
+                current, current_issued = tok, issued
+        if current is None and managed_tokens:
+            current = max(managed_tokens, key=lambda t: (t.expires is not None, t.expires or now))
+        if current is None:
+            continue
+        if not current.expiring or current.expires is None:
+            expiry_problems.append(f"{user.username}: managed token {current.identifier} is not expiring")
+        elif current.expires <= now:
+            expiry_problems.append(f"{user.username}: managed token {current.identifier} expired {current.expires}")
+        elif current.expires <= now + safety:
+            expiry_problems.append(
+                f"{user.username}: managed token {current.identifier} expires {current.expires}, within 16-day safety margin"
+            )
     if violations:
         raise SystemExit("service accounts with extra groups, privileged groups or roles: " + "; ".join(violations))
+    if expiry_problems:
+        raise SystemExit("managed tokens expired or within 16-day safety margin: " + "; ".join(expiry_problems))
 elif action == "rotate":
     user = sa_user()
     key = os.environ.get("SA_KEY", "")
@@ -497,7 +566,9 @@ elif action == "rotate":
     identifier = f"{name}-{stamp}"
     lifetime = datetime.timedelta(days=int(os.environ["SA_LIFETIME_DAYS"]))
     grace = datetime.timedelta(seconds=int(os.environ["SA_GRACE_SECONDS"]))
-    rotate_after = datetime.timedelta(days=int(os.environ["SA_ROTATE_AFTER_DAYS"]))
+    min_after = int(os.environ.get("SA_MIN_ROTATE_AFTER_DAYS", "30"))
+    rotate_after = datetime.timedelta(days=max(int(os.environ["SA_ROTATE_AFTER_DAYS"]), min_after))
+    safety = datetime.timedelta(days=int(os.environ.get("SA_EXPIRY_SAFETY_DAYS", "16")))
     existing = Token.objects.filter(identifier=identifier).first()
     if existing is not None:
         if existing.user_id != user.pk or existing.key != key:
@@ -505,19 +576,35 @@ elif action == "rotate":
         emit(action="rotate", account=name, token=identifier, result="unchanged")
     else:
         newest = None
-        newest_id = None
-        for tok in Token.objects.filter(user=user, intent=TokenIntents.INTENT_APP_PASSWORD, description=managed):
+        newest_tok = None
+        unparseable = False
+        managed_toks = list(Token.objects.filter(user=user, intent=TokenIntents.INTENT_APP_PASSWORD, description=managed))
+        for tok in managed_toks:
             issued = issued_at(tok.identifier)
-            if issued is not None and (newest is None or issued > newest):
-                newest, newest_id = issued, tok.identifier
-        if newest is not None and now - newest < rotate_after:
-            emit(action="rotate", account=name, token=newest_id, result="unchanged")
+            if issued is None:
+                unparseable = True
+            elif newest is None or issued > newest:
+                newest, newest_tok = issued, tok
+        if newest_tok is None and managed_toks:
+            newest_tok = max(managed_toks, key=lambda t: (t.expires is not None, t.expires or now))
+        expires = newest_tok.expires if newest_tok is not None else None
+        expiring = newest_tok.expiring if newest_tok is not None else True
+        due_to_expiry = newest_tok is not None and ((not expiring) or expires is None or expires <= now + safety)
+        if due_to_expiry:
+            reason = "expiry-safety"
+            skip = False
+        elif newest is not None and now - newest < rotate_after:
+            reason, skip = "young", True
+        else:
+            reason, skip = "due", False
+        if skip:
+            emit(action="rotate", account=name, token=newest_tok.identifier, result="unchanged", reason=reason)
         else:
             Token.objects.create(
                 identifier=identifier, user=user, intent=TokenIntents.INTENT_APP_PASSWORD, key=key,
                 expiring=True, expires=now + lifetime, description=managed,
             )
-            emit(action="rotate", account=name, token=identifier, expires=now + lifetime, result="created")
+            emit(action="rotate", account=name, token=identifier, expires=now + lifetime, result="created", reason=reason)
             for old in Token.objects.filter(user=user, intent=TokenIntents.INTENT_APP_PASSWORD).exclude(identifier=identifier):
                 cutoff = now + grace
                 if not old.expiring or old.expires is None or old.expires > cutoff:
@@ -546,7 +633,12 @@ else:
 
 
 def cmd_host_apply(args) -> int:
-    env = {"SA_ACTION": args.action, "SA_MANAGED": MANAGED}
+    env = {
+        "SA_ACTION": args.action,
+        "SA_MANAGED": MANAGED,
+        "SA_EXPIRY_SAFETY_DAYS": str(EXPIRY_SAFETY_DAYS),
+        "SA_MIN_ROTATE_AFTER_DAYS": str(MIN_ROTATE_AFTER_DAYS),
+    }
     if args.action in ("rotate", "revoke"):
         acct = account(args.account)
         if acct["retired"] and args.action == "rotate":
@@ -560,7 +652,7 @@ def cmd_host_apply(args) -> int:
         env.update(
             SA_STAMP=args.stamp,
             SA_LIFETIME_DAYS=str(int(acct["lifetime_days"])),
-            SA_ROTATE_AFTER_DAYS=str(int(acct["rotate_after_days"])),
+            SA_ROTATE_AFTER_DAYS=str(floored_rotate_after_days(acct["rotate_after_days"])),
             SA_GRACE_SECONDS=str(grace_seconds(acct["grace"])),
             SA_KEY=os.environ["SA_KEY"],
         )
@@ -636,7 +728,7 @@ def run_title(action: str, name: str, stamp: str) -> str:
     return f"authentik-sa {action} {name} {stamp}"
 
 
-def dispatch(action: str, name: str = "", stamp: str = "") -> str:
+def dispatch(action: str, name: str = "", stamp: str = "", *, require_success: bool = True) -> str:
     # The account input is required by the workflow; list and prune ignore it.
     name = name or next(a["name"] for a in load_accounts() if not a["retired"])
     stamp = stamp or dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -657,7 +749,7 @@ def dispatch(action: str, name: str = "", stamp: str = "") -> str:
         raise Fail("dispatched run did not appear")
     url = f"https://github.com/{GH_REPO}/actions/runs/{run_id}"
     proc = subprocess.run(["gh", "run", "watch", run_id, "-R", GH_REPO, "--exit-status"], capture_output=True, text=True)
-    if proc.returncode != 0:
+    if proc.returncode != 0 and require_success:
         raise Fail(f"host-apply run failed: {url}")
     return url
 
@@ -666,12 +758,8 @@ def run_log(run_id: str) -> str:
     return run(["gh", "run", "view", run_id, "-R", GH_REPO, "--log"], capture=True)
 
 
-def last_issued_from_list(name: str) -> dt.datetime | None:
-    """Read-only host list: newest managed token issuance for this account."""
-    url = dispatch("list")
-    run_id = url.rstrip("/").rsplit("/", 1)[-1]
-    newest = None
-    for line in run_log(run_id).splitlines():
+def parse_emit_lines(log: str):
+    for line in log.splitlines():
         marker = "authentik-sa "
         idx = line.find(marker)
         if idx < 0:
@@ -680,18 +768,35 @@ def last_issued_from_list(name: str) -> dt.datetime | None:
         if not payload.startswith("{"):
             continue
         try:
-            data = json.loads(payload)
+            yield json.loads(payload)
         except json.JSONDecodeError:
             continue
+
+
+def current_managed_from_list(name: str) -> tuple[dt.datetime | None, dt.datetime | None, bool]:
+    """Read-only host list: (issued, expires, unparseable_managed) for this account.
+
+    List may exit non-zero when a token is inside the safety margin; still parse it.
+    """
+    url = dispatch("list", require_success=False)
+    run_id = url.rstrip("/").rsplit("/", 1)[-1]
+    newest = None
+    expires = None
+    unparseable = False
+    for data in parse_emit_lines(run_log(run_id)):
         if data.get("user") != name:
             continue
         for token in data.get("tokens") or []:
             if not token.get("managed"):
                 continue
             issued = issued_at(str(token.get("identifier", "")), name)
-            if issued is not None and (newest is None or issued > newest):
+            if issued is None:
+                unparseable = True
+                continue
+            if newest is None or issued > newest:
                 newest = issued
-    return newest
+                expires = parse_expires(token.get("expires"))
+    return newest, expires, unparseable and newest is None
 
 
 def host_rotate_created(url: str) -> bool:
@@ -717,14 +822,22 @@ def cmd_rotate(args) -> int:
     acct = account(args.name)
     if acct["retired"]:
         raise Fail(f"{args.name} is retired")
-    rotate_after = int(acct["rotate_after_days"])
-    issued = last_issued_from_audit(args.name)
+    rotate_after = floored_rotate_after_days(acct["rotate_after_days"])
+    issued, expires = last_rotation_from_audit(args.name)
+    unparseable = False
     if issued is None and box_file(args.name).exists():
         # Local history is missing; ask the host before minting a new value.
-        issued = last_issued_from_list(args.name)
-    if issued is not None and younger_than_rotate_after(issued, rotate_after):
-        due = (issued + dt.timedelta(days=rotate_after)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        audit(action="rotate", account=args.name, result="unchanged", next_due=due)
+        issued, expires, unparseable = current_managed_from_list(args.name)
+    elif issued is not None and younger_than_rotate_after(issued, rotate_after) and not within_expiry_safety(expires):
+        if expires is None:
+            _issued, expires, unparseable = current_managed_from_list(args.name)
+            issued = issued or _issued
+    should, reason = rotation_decision(issued, expires, rotate_after, unparseable_managed=unparseable)
+    if not should:
+        if reason == "unparseable":
+            raise Fail(f"{args.name}: managed token id does not parse; refusing to rotate")
+        due = (issued + dt.timedelta(days=rotate_after)).strftime("%Y-%m-%dT%H:%M:%SZ") if issued else "unknown"
+        audit(action="rotate", account=args.name, result="unchanged", reason=reason, next_due=due)
         print(f"authentik-sa rotate: {args.name} unchanged (younger than {rotate_after} days; next due {due})")
         return 0
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -752,8 +865,11 @@ def cmd_rotate(args) -> int:
         audit(action="rotate", account=args.name, result="unchanged", run=url)
         print(f"authentik-sa rotate: {args.name} unchanged ({url})")
         return 0
+    issued_at_stamp = issued_at(f"{args.name}-{stamp}", args.name)
+    expires_at = (issued_at_stamp or dt.datetime.now(dt.timezone.utc)) + dt.timedelta(days=int(acct["lifetime_days"]))
     smoke = smoke_call(acct, args.name, key) if acct.get("smoke_url") else "skipped"
-    audit(action="rotate", account=args.name, token=f"{args.name}-{stamp}", run=url, stores=stored, smoke=smoke)
+    audit(action="rotate", account=args.name, token=f"{args.name}-{stamp}", run=url, stores=stored, smoke=smoke,
+          expires=expires_at.strftime("%Y-%m-%dT%H:%M:%SZ"), reason=reason)
     print(f"authentik-sa rotate: {args.name} token {args.name}-{stamp} ({url}); smoke {smoke}")
     return 0 if smoke in ("ok", "skipped") else 1
 
@@ -774,10 +890,26 @@ def cmd_revoke(args) -> int:
 
 def cmd_simple(action: str):
     def handler(args) -> int:
-        url = dispatch(action)
-        audit(action=action, run=url)
-        print(f"authentik-sa {action}: {url}")
-        return 0
+        if action != "list":
+            url = dispatch(action)
+            audit(action=action, run=url)
+            print(f"authentik-sa {action}: {url}")
+            return 0
+        url = dispatch("list", require_success=False)
+        run_id = url.rstrip("/").rsplit("/", 1)[-1]
+        log = run_log(run_id)
+        failed = False
+        for line in log.splitlines():
+            # Host emits and SystemExit text; never print values (list has none).
+            if "authentik-sa " in line or "managed tokens expired" in line or "16-day safety margin" in line:
+                print(line[line.find("authentik-sa "):] if "authentik-sa " in line else line.strip())
+            if "managed tokens expired or within 16-day safety margin" in line:
+                failed = True
+            if "service accounts with extra groups" in line:
+                failed = True
+        audit(action="list", run=url, result="failed" if failed else "ok")
+        print(f"authentik-sa list: {url}")
+        return 1 if failed else 0
     return handler
 
 
