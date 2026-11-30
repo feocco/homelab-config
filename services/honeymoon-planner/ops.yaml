@@ -14,6 +14,8 @@ monitoring: true
 sre: false
 route_hostname: honeymoon-planner.home.feocco.com
 route_auth: authentik_forward_auth
+# HL-SEC-014 sibling: same proxy-secret pattern as homelab-functions / fleet-catchup.
+route_proxy_secret_env: HONEYMOON_PLANNER_PROXY_SECRET
 route_target_port: 43127
 route_https: true
 route_dns: unifi

@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Fail if a generated Authentik forward_auth block can forward a client X-Forwarded-Host.
+
+NV-1: under OrbStack the peer is private_ranges, so Caddy keeps client
+X-Forwarded-* unless header_up overwrites X-Forwarded-Host with {host}.
+Every authentik_forward_auth route must emit that pin. Mealie and other
+non-forward_auth routes are out of scope.
+"""
+from __future__ import annotations
+
+import pathlib
+import re
+import sys
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "scripts"))
+from lib import homelab_catalog  # noqa: E402
+
+failures: list[str] = []
+
+# 1. The generator helper itself.
+block = homelab_catalog.authentik_forward_auth_block(8091, [], "HOMELAB_FUNCTIONS_PROXY_SECRET")
+if "header_up X-Forwarded-Host {host}" not in block:
+    failures.append("authentik_forward_auth_block missing header_up X-Forwarded-Host {host}")
+if re.search(r"header_up X-Forwarded-Host \{http\.request\.header\.x-forwarded-host\}", block, re.I):
+    failures.append("forward_auth must not forward the client X-Forwarded-Host")
+# Pin must sit inside the forward_auth block, not after it.
+fa = re.search(r"forward_auth .*?\{(.*?)\n\t\t\}", block, re.S)
+if not fa or "header_up X-Forwarded-Host {host}" not in fa.group(1):
+    failures.append("header_up X-Forwarded-Host {host} is not inside the forward_auth block")
+
+# 2. Full generated Caddyfile for macmini: every forward_auth has the pin.
+caddy = homelab_catalog.caddy_config(REPO, "macmini")
+blocks = list(re.finditer(r"forward_auth .*?\{(.*?)\n\t\t\}", caddy, re.S))
+if not blocks:
+    failures.append("generated Caddyfile has no forward_auth blocks")
+for i, m in enumerate(blocks, 1):
+    body = m.group(1)
+    if "header_up X-Forwarded-Host {host}" not in body:
+        failures.append(f"forward_auth block {i} missing host pin")
+    if re.search(r"header_up X-Forwarded-Host \{http\.request\.header", body, re.I):
+        failures.append(f"forward_auth block {i} forwards a client X-Forwarded-Host")
+
+# 3. Mutation: if the pin is removed from the helper, this check must fail.
+# (exercised by the offline suite / hand mutation; the assertions above are the gate)
+
+if failures:
+    print("\n".join(f"FAIL: {f}" for f in failures), file=sys.stderr)
+    sys.exit(1)
+print(f"forward-auth host pin: ok ({len(blocks)} blocks)")

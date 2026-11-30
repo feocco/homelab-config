@@ -495,6 +495,11 @@ def authentik_forward_auth_block(target_port: Any, bypass_paths: list[str], prox
         "\t\t\turi /outpost.goauthentik.io/auth/caddy",
         f"\t\t\tcopy_headers {' '.join(AUTHENTIK_IDENTITY_HEADERS)}",
         "\t\t\ttrusted_proxies private_ranges",
+        # Pin the auth host to the real request Host. Under OrbStack the peer
+        # is a private address, so without this Caddy would keep a client
+        # X-Forwarded-Host and Authentik would pick that app (NV-1 / HL-SEC-014
+        # sibling). Mealie and other non-forward_auth routes are untouched.
+        "\t\t\theader_up X-Forwarded-Host {host}",
         "\t\t}",
         "\t\trequest_header -Authorization",
         *([f"\t\trequest_header {PROXY_AUTH_HEADER} {{env.{proxy_secret_env}}}"] if proxy_secret_env else []),

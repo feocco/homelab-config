@@ -17,6 +17,9 @@ route_auth: authentik_forward_auth
 route_auth_bypass_paths:
   - /health
   - /v1/*
+# HL-SEC-014: Caddy proves the authenticated path to the app with this secret,
+# so a caller on host.docker.internal:8787 can't forge X-Authentik-* headers.
+route_proxy_secret_env: FLEET_CATCHUP_PROXY_SECRET
 route_target_port: 8787
 route_https: true
 route_dns: unifi
