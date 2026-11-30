@@ -1,0 +1,277 @@
+#!/usr/bin/env bash
+# Fixture suite: DNS sync prunes only managed leftovers, never unmanaged zone records.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+tmp="$(mktemp -d)"
+trap 'rm -rf "${tmp}"' EXIT
+fail=0
+
+ok() { echo "ok $*"; }
+bad() { echo "FAIL $*" >&2; fail=1; }
+
+PYTHONPATH="${ROOT}/scripts/lib" python3 - "${ROOT}" <<'PY'
+import json
+import runpy
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+unifi = runpy.run_path(str(root / "scripts" / "sync-unifi-dns"))
+cloudflare = runpy.run_path(str(root / "scripts" / "sync-cloudflare-dns"))
+
+desired = [
+    {"type": "A", "name": "waiting.home.feocco.com", "value": "100.81.237.11"},
+    {"type": "A", "name": "pirate-radio.home.feocco.com", "value": "100.81.237.11"},
+    {"type": "A", "name": "home.feocco.com", "value": "100.81.237.11"},
+]
+
+existing = [
+    *desired,
+    {"type": "A", "name": "honeymoon-planner.home.feocco.com", "value": "100.81.237.11", "id": "leftover-a"},
+    {"type": "TXT", "name": "honeymoon-planner.home.feocco.com", "value": "v=spf1", "id": "leftover-txt"},
+    {"type": "A", "name": "feocco.com", "value": "198.51.100.10", "id": "apex"},
+    {"type": "A", "name": "mealie.feocco.com", "value": "198.51.100.20", "id": "public-mealie"},
+    {"type": "A", "name": "legacy.example.com", "value": "198.51.100.30", "id": "tagged", "comment": "managed-by:homelab-config"},
+    {"type": "A", "name": "printer.lan", "value": "192.168.1.50", "id": "lan"},
+    {"type": "A", "name": "camera.home.arpa", "value": "192.168.1.60", "id": "arpa"},
+]
+
+for label, mod in (("unifi", unifi), ("cloudflare", cloudflare)):
+    assert mod["MANAGED_COMMENT"] == "managed-by:homelab-config", label
+    assert not mod["is_managed_record"]({"type": "A", "name": "feocco.com", "value": "192.0.2.1"}), label
+    assert not mod["is_managed_record"]({"type": "A", "name": "mealie.feocco.com", "value": "192.0.2.1"}), label
+    assert not mod["is_managed_record"]({"type": "A", "name": "printer.lan", "value": "192.0.2.1"}), label
+    assert not mod["is_managed_record"]({"type": "A", "name": "camera.home.arpa", "value": "192.0.2.1"}), label
+    assert not mod["is_managed_record"]({"type": "TXT", "name": "honeymoon-planner.home.feocco.com", "value": "v=spf1"}), label
+    assert mod["is_managed_record"]({"type": "A", "name": "honeymoon-planner.home.feocco.com", "value": "192.0.2.1"}), label
+    assert mod["is_managed_record"]({"type": "A", "name": "home.feocco.com", "value": "192.0.2.1"}), label
+    assert mod["is_managed_record"](
+        {"type": "A", "name": "legacy.example.com", "value": "192.0.2.1", "comment": "managed-by:homelab-config"}
+    ), label
+    prunes = mod["records_to_prune"](existing, desired)
+    keys = {(row["type"], row["name"]) for row in prunes}
+    assert keys == {
+        ("A", "honeymoon-planner.home.feocco.com"),
+        ("A", "legacy.example.com"),
+    }, (label, keys)
+    # Desired / retired-route names stay even when they match the managed suffix.
+    assert "pirate-radio.home.feocco.com" not in {name for _, name in keys}, label
+    assert "home.feocco.com" not in {name for _, name in keys}, label
+
+print("ok planner keeps unmanaged zone records and retired-route names")
+PY
+
+# CLI: a leftover *.home.feocco.com name is planned for delete; unmanaged
+# apex/public names and desired retired-route names are not.
+PYTHONPATH="${ROOT}/scripts/lib" python3 - "${ROOT}" "${tmp}" <<'PY'
+import json
+import runpy
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+tmp = Path(sys.argv[2])
+cf = runpy.run_path(str(root / "scripts" / "sync-cloudflare-dns"))
+unifi = runpy.run_path(str(root / "scripts" / "sync-unifi-dns"))
+
+desired_cf = cf["desired_records"](root, "macmini")
+desired_unifi = unifi["desired_records"](root, "macmini")
+desired_names = {row["name"] for row in desired_cf}
+if "pirate-radio.home.feocco.com" not in desired_names:
+    raise SystemExit("expected retired pirate-radio hostname in the Cloudflare desired set")
+
+cf_result = [
+    {
+        "id": f"desired-{i}",
+        "type": row["type"],
+        "name": row["name"],
+        "content": row["value"],
+        "proxied": False,
+        "comment": "managed-by:homelab-config",
+    }
+    for i, row in enumerate(desired_cf)
+] + [
+    {
+        "id": "leftover-honeymoon",
+        "type": "A",
+        "name": "honeymoon-planner.home.feocco.com",
+        "content": "100.81.237.11",
+        "proxied": False,
+    },
+    {
+        "id": "leftover-txt",
+        "type": "TXT",
+        "name": "honeymoon-planner.home.feocco.com",
+        "content": "v=spf1",
+        "proxied": False,
+    },
+    {"id": "apex", "type": "A", "name": "feocco.com", "content": "198.51.100.10", "proxied": False},
+    {"id": "mealie", "type": "A", "name": "mealie.feocco.com", "content": "198.51.100.20", "proxied": False},
+    {
+        "id": "tagged",
+        "type": "A",
+        "name": "legacy.example.com",
+        "content": "198.51.100.30",
+        "proxied": False,
+        "comment": "managed-by:homelab-config",
+    },
+]
+(tmp / "cloudflare.json").write_text(json.dumps({"result": cf_result}, indent=2))
+
+unifi_records = [
+    {
+        "id": f"desired-{i}",
+        "type": "A_RECORD" if row["type"] == "A" else "CNAME_RECORD",
+        "domain": row["name"],
+        "ipv4Address": row["value"] if row["type"] == "A" else "",
+        "targetDomain": row["value"] if row["type"] != "A" else "",
+    }
+    for i, row in enumerate(desired_unifi)
+] + [
+    {
+        "id": "leftover-honeymoon",
+        "type": "A_RECORD",
+        "domain": "honeymoon-planner.home.feocco.com",
+        "ipv4Address": "100.81.237.11",
+    },
+    {"id": "apex", "type": "A_RECORD", "domain": "feocco.com", "ipv4Address": "198.51.100.10"},
+    {"id": "mealie", "type": "A_RECORD", "domain": "mealie.feocco.com", "ipv4Address": "198.51.100.20"},
+    {
+        "id": "tagged",
+        "type": "A_RECORD",
+        "domain": "legacy.example.com",
+        "ipv4Address": "198.51.100.30",
+        "comment": "managed-by:homelab-config",
+    },
+    {"id": "arpa", "type": "A_RECORD", "domain": "camera.home.arpa", "ipv4Address": "192.168.1.60"},
+]
+(tmp / "unifi.json").write_text(json.dumps({"records": unifi_records}, indent=2))
+
+# Matching fixture: desired set only, so --check still passes.
+(tmp / "cloudflare-match.json").write_text(json.dumps({"result": cf_result[:-5]}, indent=2))
+(tmp / "unifi-match.json").write_text(json.dumps({"records": unifi_records[:-5]}, indent=2))
+print(f"wrote fixtures with {len(desired_cf)} Cloudflare and {len(desired_unifi)} UniFi desired records")
+PY
+
+assert_plan() {
+  local out="$1"
+  local label="$2"
+  if ! grep -q 'Would delete.*honeymoon-planner.home.feocco.com' <<<"${out}"; then
+    bad "${label}: plan should delete honeymoon-planner leftover"
+    printf '%s\n' "${out}" >&2
+  fi
+  if ! grep -q 'Would delete.*legacy.example.com' <<<"${out}"; then
+    bad "${label}: plan should delete tagged legacy.example.com leftover"
+    printf '%s\n' "${out}" >&2
+  fi
+  if grep -Eq 'Would delete.*( A feocco.com ->| mealie.feocco.com| pirate-radio.home.feocco.com| camera.home.arpa|v=spf1)' <<<"${out}"; then
+    bad "${label}: plan must not delete unmanaged, retired-route, or TXT records"
+    printf '%s\n' "${out}" >&2
+  fi
+  # Count delete lines: exactly the two managed leftovers.
+  local deletes
+  deletes="$(grep -c 'Would delete' <<<"${out}" || true)"
+  if [[ "${deletes}" != "2" ]]; then
+    bad "${label}: expected exactly 2 Would delete lines, got ${deletes}"
+    printf '%s\n' "${out}" >&2
+  fi
+}
+
+cf_env=(
+  CLOUDFLARE_API_TOKEN=test-api-key
+  CLOUDFLARE_ZONE_ID=test-zone
+  CLOUDFLARE_DNS_RECORDS_FIXTURE="${tmp}/cloudflare.json"
+)
+unifi_env=(
+  UNIFI_BASE_URL=https://unifi.example.invalid
+  UNIFI_SITE_ID=fixture
+  UNIFI_API_KEY=test-api-key
+  UNIFI_DNS_RECORDS_FIXTURE="${tmp}/unifi.json"
+)
+
+cf_dry="$(
+  env "${cf_env[@]}" "${ROOT}/scripts/sync-cloudflare-dns" --host macmini --dry-run
+)"
+if [[ "${cf_dry}" != *"Would upsert Cloudflare A pirate-radio.home.feocco.com ->"* ]]; then
+  bad "Cloudflare dry-run lost desired upsert lines"
+  printf '%s\n' "${cf_dry}" >&2
+else
+  ok "Cloudflare dry-run still prints desired upserts"
+fi
+assert_plan "${cf_dry}" "Cloudflare dry-run"
+
+unifi_dry="$(
+  env "${unifi_env[@]}" "${ROOT}/scripts/sync-unifi-dns" --host macmini --dry-run
+)"
+if [[ "${unifi_dry}" != *"Would upsert A pirate-radio.home.feocco.com ->"* ]]; then
+  bad "UniFi dry-run lost desired upsert lines"
+  printf '%s\n' "${unifi_dry}" >&2
+else
+  ok "UniFi dry-run still prints desired upserts"
+fi
+assert_plan "${unifi_dry}" "UniFi dry-run"
+
+# Offline dry-run (no fixture) must not invent delete lines — parsers such as
+# check-tailnet-client-probe only expect upsert lines.
+offline_cf="$("${ROOT}/scripts/sync-cloudflare-dns" --host macmini --dry-run)"
+if grep -q 'Would delete' <<<"${offline_cf}"; then
+  bad "offline Cloudflare dry-run should not print delete lines without a fixture"
+else
+  ok "offline Cloudflare dry-run stays upsert-only"
+fi
+
+cf_check_out="${tmp}/cf-check.out"
+cf_check_err="${tmp}/cf-check.err"
+set +e
+env "${cf_env[@]}" "${ROOT}/scripts/sync-cloudflare-dns" --host macmini --check >"${cf_check_out}" 2>"${cf_check_err}"
+cf_rc=$?
+set -e
+if [[ "${cf_rc}" -eq 0 ]]; then
+  bad "Cloudflare --check should fail when managed leftovers exist"
+else
+  ok "Cloudflare --check fails on managed leftovers"
+fi
+assert_plan "$(cat "${cf_check_out}")" "Cloudflare --check stdout"
+if ! grep -q 'honeymoon-planner.home.feocco.com' "${cf_check_err}"; then
+  bad "Cloudflare --check should mention the leftover on stderr"
+fi
+if grep -Eq 'mealie.feocco.com|pirate-radio.home.feocco.com' "${cf_check_err}"; then
+  bad "Cloudflare --check stderr should not treat unmanaged or retired names as leftovers"
+  cat "${cf_check_err}" >&2
+fi
+
+unifi_check_out="${tmp}/unifi-check.out"
+unifi_check_err="${tmp}/unifi-check.err"
+set +e
+env "${unifi_env[@]}" "${ROOT}/scripts/sync-unifi-dns" --host macmini --check >"${unifi_check_out}" 2>"${unifi_check_err}"
+unifi_rc=$?
+set -e
+if [[ "${unifi_rc}" -eq 0 ]]; then
+  bad "UniFi --check should fail when managed leftovers exist"
+else
+  ok "UniFi --check fails on managed leftovers"
+fi
+assert_plan "$(cat "${unifi_check_out}")" "UniFi --check stdout"
+
+# Matching fixtures still pass --check (no extras).
+if ! CLOUDFLARE_API_TOKEN=test-api-key CLOUDFLARE_ZONE_ID=test-zone \
+  CLOUDFLARE_DNS_RECORDS_FIXTURE="${tmp}/cloudflare-match.json" \
+  "${ROOT}/scripts/sync-cloudflare-dns" --host macmini --check >/dev/null; then
+  bad "Cloudflare --check should still pass when the fixture matches the desired set"
+else
+  ok "Cloudflare --check passes on a matching fixture"
+fi
+if ! UNIFI_BASE_URL=https://unifi.example.invalid UNIFI_SITE_ID=fixture UNIFI_API_KEY=test-api-key \
+  UNIFI_DNS_RECORDS_FIXTURE="${tmp}/unifi-match.json" \
+  "${ROOT}/scripts/sync-unifi-dns" --host macmini --check >/dev/null; then
+  bad "UniFi --check should still pass when the fixture matches the desired set"
+else
+  ok "UniFi --check passes on a matching fixture"
+fi
+
+if [[ "${fail}" -ne 0 ]]; then
+  echo "dns prune checks failed" >&2
+  exit 1
+fi
+echo "dns prune checks passed"
