@@ -34,7 +34,9 @@ For each hostname in `targets.txt`:
 ## Targets
 
 `targets.txt` is every DNS-only route name from
-`scripts/sync-cloudflare-dns --dry-run`. `scripts/tests/check-tailnet-client-probe`
+`scripts/sync-cloudflare-dns --dry-run`. The probe reads that file at the
+start of every cycle, so a deploy that updates it applies on the next cycle
+even when Compose leaves the container running. `scripts/tests/check-tailnet-client-probe`
 fails CI when it drifts. Regenerate with:
 
 ```sh
