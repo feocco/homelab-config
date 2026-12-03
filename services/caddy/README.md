@@ -79,7 +79,7 @@ Caddy uses Automatic HTTPS with the Cloudflare DNS-01 provider module. This
 keeps the Mac mini private: Let's Encrypt validates temporary
 `_acme-challenge` TXT records in Cloudflare, not inbound access to the Mac mini.
 
-The deployed image is `ghcr.io/feocco/homelab-caddy:2.11.4-cloudflare`, built
+The deployed image is `ghcr.io/feocco/homelab-caddy:2.11.9-cloudflare`, built
 from `services/caddy/Dockerfile`. The image version and tag live in
 `services/caddy/.env.config`; use `scripts/caddy-image-env` to load the same
 metadata in workflows. The image workflow verifies `dns.providers.cloudflare`
