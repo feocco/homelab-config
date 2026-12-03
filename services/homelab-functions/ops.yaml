@@ -43,6 +43,7 @@ secrets:
   - HOMELAB_FUNCTIONS_TOKEN
   - PEBBLE_RING_TOKEN
   - GROK_PEBBLE_WEBHOOK_KEY
+  - GROK_PEBBLE_WEBHOOK_URL
   - XAI_API_KEY
 # Stores backed up nightly by homelab-backup. Format: sqlite:<path in service dir>
 # or postgres:<container>:<database>:<user>. See docs/storage-guide.md.
