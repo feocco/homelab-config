@@ -49,6 +49,17 @@ if [[ "${ops_yaml_checks}" -lt 2 ]]; then
   echo "Found ${ops_yaml_checks}. Do not replace that check with a hand-kept case list." >&2
   exit 1
 fi
+sync_calls="$(grep -F -c "scripts/sync-runtime-checkout" "${deploy_workflow}" || true)"
+if [[ "${sync_calls}" -lt 2 ]]; then
+  echo "deploy.yml must sync both nasfeo and macmini through scripts/sync-runtime-checkout." >&2
+  echo "Found ${sync_calls} call(s). A raw tar extract leaves deleted git files on the host." >&2
+  exit 1
+fi
+if grep -nE 'tar[[:space:]].*\|.*tar[[:space:]].*-xf' "${deploy_workflow}"; then
+  echo "deploy.yml still copies the checkout with a raw tar extract, which cannot delete stale files." >&2
+  echo "Use scripts/sync-runtime-checkout so files removed from git leave the runtime tree." >&2
+  exit 1
+fi
 assert_contains "${REPO_DIR}/.github/workflows/caddy-image.yml" "scripts/caddy-image-env"
 
 python3 - \
