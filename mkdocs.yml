@@ -59,4 +59,3 @@ nav:
   - Working Reports:
       - Overview: docs/reports/index.md
       - Service Docs Migration Review: docs/reports/service-docs-migration-review.md
-      - Setup Status (historical): docs/reports/setup-status.md
