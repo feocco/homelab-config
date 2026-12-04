@@ -3,7 +3,7 @@ kind: multi-container
 host: macmini
 source_repo: feocco/homelab-config
 images:
-  - ghcr.io/goauthentik/server:2026.5.4
+  - ghcr.io/goauthentik/server:2026.5.9@sha256:1b666c92d20546db0a32ce20f6c37276bae50687c35e96fc6fd8c3a0d4599308
   - postgres:16-alpine
 public_image: true
 containers:
