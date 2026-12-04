@@ -22,7 +22,7 @@ services:
         compress: "false"
 
   authentik-server:
-    image: ghcr.io/goauthentik/server:2026.5.9
+    image: ghcr.io/goauthentik/server:2026.5.9@sha256:1b666c92d20546db0a32ce20f6c37276bae50687c35e96fc6fd8c3a0d4599308
     container_name: authentik-server
     restart: unless-stopped
     command: server
@@ -52,7 +52,7 @@ services:
       options: *logging
 
   authentik-worker:
-    image: ghcr.io/goauthentik/server:2026.5.9
+    image: ghcr.io/goauthentik/server:2026.5.9@sha256:1b666c92d20546db0a32ce20f6c37276bae50687c35e96fc6fd8c3a0d4599308
     container_name: authentik-worker
     restart: unless-stopped
     command: worker
