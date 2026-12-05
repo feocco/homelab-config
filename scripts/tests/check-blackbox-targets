@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Blackbox HTTP targets match the service port, health path, and bind address."""
+"""Blackbox targets and the restart alert match ops.yaml monitoring."""
 
 from __future__ import annotations
 
@@ -8,36 +8,22 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "scripts" / "lib"))
+
+from homelab_catalog import (  # noqa: E402
+    blackbox_target_url,
+    declared_blackbox_targets,
+    monitor_proof_queries,
+    ops_monitored_rows,
+    restart_alert_containers,
+)
+
 PROM = REPO / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml"
-
-MACMINI = ("streaming-sessions", "home-ops")
-NASFEO = (
-    "homelab-smoke-signal",
-    "homelab-log-watcher",
-)
-KEPT = (
-    ("homepage", "macmini", "http://host.docker.internal:7576/"),
-    ("homelab-log-watcher", "macmini", "http://host.docker.internal:8093/health"),
-    ("pi-hole", "nasfeo", "http://192.168.1.191:8181/admin/"),
-)
+RULES = REPO / "services" / "homelab-monitor" / "grafana" / "provisioning" / "alerting" / "rules.yml"
+HEALTH = REPO / "scripts" / "check-macmini-monitor-health"
 
 
-def env_value(path: Path, key: str) -> str:
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.startswith(f"{key}="):
-            return line.split("=", 1)[1].strip()
-    return ""
-
-
-def ops_value(service: str, key: str) -> str:
-    text = (REPO / "services" / service / "ops.yaml").read_text(encoding="utf-8")
-    match = re.search(rf"^{key}:\s*(\S+)\s*$", text, re.M)
-    if not match:
-        raise SystemExit(f"{service}: missing {key}")
-    return match.group(1).strip("\"'")
-
-
-def targets(text: str) -> list[tuple[str, str, str]]:
+def prometheus_targets(text: str) -> list[tuple[str, str, str]]:
     job = text.split("job_name: blackbox-http", 1)
     if len(job) != 2:
         raise SystemExit("prometheus.yml has no blackbox-http job")
@@ -49,52 +35,92 @@ def targets(text: str) -> list[tuple[str, str, str]]:
     return [(service, host, url) for url, service, host in found]
 
 
-def bind_addr(service: str, host: str) -> str:
-    candidates = [REPO / "services" / service / ".env.config"]
-    if host == "nasfeo":
-        candidates.insert(0, REPO / "hosts" / "nasfeo" / f"{service}.env.config")
-    for path in candidates:
-        if not path.exists():
-            continue
-        value = env_value(path, "HOST_BIND_ADDR")
-        if value:
-            return value
-    raise SystemExit(f"{service}: HOST_BIND_ADDR is missing for {host}")
+def expand_alternation(expr: str) -> set[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for char in expr:
+        if char == "(":
+            depth += 1
+            buf.append(char)
+        elif char == ")":
+            depth -= 1
+            buf.append(char)
+        elif char == "|" and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(char)
+    if buf:
+        parts.append("".join(buf))
+    names: set[str] = set()
+    for part in parts:
+        match = re.fullmatch(r"(.+)\(([^()]+)\)", part)
+        if match:
+            prefix, inner = match.groups()
+            names.update(prefix + item for item in inner.split("|"))
+        elif part:
+            names.add(part)
+    return names
 
 
-def expected_url(service: str, host: str) -> str:
-    port = ops_value(service, "http_port")
-    health = ops_value(service, "health_path")
-    if not health.startswith("/"):
-        raise SystemExit(f"{service}: health_path must start with /")
-    if host == "macmini":
-        return f"http://host.docker.internal:{port}{health}"
-    if host == "nasfeo":
-        return f"http://{bind_addr(service, host)}:{port}{health}"
-    raise SystemExit(f"unsupported host {host}")
+def restart_names(text: str) -> set[str]:
+    match = re.search(
+        r'homelab_docker_container_start_time_seconds\{name=~"([^"]+)"\}',
+        text,
+    )
+    if not match:
+        raise SystemExit("restart alert has no container name matcher")
+    return expand_alternation(match.group(1))
 
 
 def main() -> int:
-    found = targets(PROM.read_text(encoding="utf-8"))
-    pairs = [(service, host) for service, host, _url in found]
     errors: list[str] = []
+    found = prometheus_targets(PROM.read_text(encoding="utf-8"))
+    pairs = [(service, host) for service, host, _url in found]
     if len(pairs) != len(set(pairs)):
         errors.append("duplicate blackbox service/host pair")
-    expected: list[tuple[str, str, str]] = []
-    for service in MACMINI:
-        bind = bind_addr(service, "macmini")
-        if bind != "127.0.0.1":
-            errors.append(f"{service}: HOST_BIND_ADDR is {bind}, want 127.0.0.1")
-        expected.append((service, "macmini", expected_url(service, "macmini")))
-    for service in NASFEO:
-        expected.append((service, "nasfeo", expected_url(service, "nasfeo")))
-    for item in (*expected, *KEPT):
-        if item not in found:
+    expected = declared_blackbox_targets(REPO)
+    found_set = set(found)
+    for item in expected:
+        if item not in found_set:
             errors.append(f"missing blackbox target {item[0]} {item[1]} {item[2]}")
+    unmapped = [
+        f"{row['service']} {row['host']}"
+        for row in ops_monitored_rows(REPO)
+        if row.get("health_path") and isinstance(row.get("http_port"), int) and not blackbox_target_url(row)
+    ]
+    if unmapped:
+        errors.append("no blackbox URL rule for " + ", ".join(unmapped))
+    rules_names = restart_names(RULES.read_text(encoding="utf-8"))
+    catalog_names = set(restart_alert_containers(REPO))
+    if rules_names != catalog_names:
+        extra_names = sorted(rules_names - catalog_names)
+        missing_names = sorted(catalog_names - rules_names)
+        detail = ""
+        if extra_names:
+            detail += f"; extra {extra_names}"
+        if missing_names:
+            detail += f"; missing {missing_names}"
+        errors.append("restart alert containers differ from ops.yaml monitoring" + detail)
+    health = HEALTH.read_text(encoding="utf-8")
+    if "monitor_proof_queries" not in health:
+        errors.append("check-macmini-monitor-health must call monitor_proof_queries")
+    elif re.search(r"check_promql 'probe_success\{", health):
+        errors.append("check-macmini-monitor-health still has hand-written probe queries")
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
-    print(f"blackbox targets: ok ({len(found)} probes, {len(expected)} new)")
+    outside = sorted(found_set - set(expected))
+    print(
+        f"blackbox targets: ok ({len(found)} prometheus probes, "
+        f"{len(expected)} from ops.yaml monitoring)"
+    )
+    print(f"restart alert containers: ok ({len(rules_names)})")
+    print(f"monitor proof queries: {len(monitor_proof_queries(REPO))}")
+    if outside:
+        rendered = ", ".join(f"{service}/{host}" for service, host, _url in outside)
+        print(f"prometheus probes outside ops.yaml monitoring: {rendered}")
     return 0
 
 
