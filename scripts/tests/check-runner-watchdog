@@ -402,6 +402,107 @@ def installer(host: str, action: str, *args: str, stdin: str = "") -> subprocess
     )
 
 
+
+def test_wifi_self_heal(tmp: Path, broker) -> None:
+    """Power-cycle Wi-Fi only after N failed runs when Wi-Fi is the default route."""
+    setup = Setup(tmp / "wifi", broker.url)
+    setup.set_state({"incidents": {}, "resolved": {}})
+    conf = setup.dir / "watchdog.conf"
+    conf.write_text(
+        conf.read_text()
+        + "\n".join(
+            [
+                "WIFI_SELF_HEAL=1",
+                "WIFI_FAIL_THRESHOLD=3",
+                "WIFI_CYCLE_COOLDOWN=1800",
+                "WIFI_OFF_WAIT=0",
+                "WIFI_INET_TARGET=1.1.1.1",
+            ]
+        )
+        + "\n"
+    )
+    bin_dir = setup.bin
+    ping_mode = bin_dir / "ping.mode"
+    route_mode = bin_dir / "route.mode"
+    net_log = bin_dir / "networksetup.log"
+    ping_mode.write_text("fail")
+    route_mode.write_text("wifi")
+    write_exe(
+        bin_dir / "ping",
+        f'mode=$(cat "{ping_mode}")\n'
+        '[ "$mode" = ok ] && exit 0\n'
+        "exit 1\n",
+    )
+    write_exe(
+        bin_dir / "route",
+        f'mode=$(cat "{route_mode}")\n'
+        'if [ "$mode" = wifi ]; then\n'
+        "  echo '    gateway: 192.168.1.1'\n"
+        "  echo '  interface: en1'\n"
+        "else\n"
+        "  echo '    gateway: 192.168.1.1'\n"
+        "  echo '  interface: en0'\n"
+        "fi\n",
+    )
+    write_exe(
+        bin_dir / "networksetup",
+        f'echo "$@" >> "{net_log}"\n'
+        'if [ "$1" = -listallhardwareports ]; then\n'
+        "  printf '%s\\n' 'Hardware Port: Ethernet' 'Device: en0' '' 'Hardware Port: Wi-Fi' 'Device: en1'\n"
+        "fi\n"
+        "exit 0\n",
+    )
+    env = {"WATCHDOG_PATH_PREFIX": str(bin_dir)}
+
+    first = setup.run(**env)
+    expect(first.returncode == 0, f"wifi first run failed: {first.stdout}{first.stderr}")
+    logged = net_log.read_text() if net_log.exists() else ""
+    expect("setairportpower" not in logged, f"must not cycle on the first failure: {logged}")
+    expect((setup.dir / "attempts" / "wifi-fail-count").read_text().strip() == "1", "fail count should be 1")
+
+    setup.run(**env)
+    third = setup.run(**env)
+    expect(third.returncode == 0, f"wifi third run failed: {third.stdout}{third.stderr}")
+    log = net_log.read_text() if net_log.exists() else ""
+    expect(
+        log.count("setairportpower en1 off") == 1 and log.count("setairportpower en1 on") == 1,
+        f"expected one off/on cycle after 3 failures, got {log!r}\n{third.stdout}",
+    )
+    expect(not (setup.dir / "attempts" / "wifi-fail-count").exists(), "fail count should clear after a cycle")
+
+    net_log.write_text("")
+    setup.run(**env)
+    setup.run(**env)
+    setup.run(**env)
+    expect("setairportpower" not in (net_log.read_text() if net_log.exists() else ""), "cooldown must hold off a second cycle")
+
+    net_log.write_text("")
+    (setup.dir / "attempts" / "wifi-fail-count").unlink(missing_ok=True)
+    (setup.dir / "attempts" / "wifi-last-cycle").unlink(missing_ok=True)
+    route_mode.write_text("ethernet")
+    for _ in range(3):
+        setup.run(**env)
+    expect("setairportpower" not in (net_log.read_text() if net_log.exists() else ""), "must not cycle when Ethernet is primary")
+
+    route_mode.write_text("wifi")
+    ping_mode.write_text("ok")
+    net_log.write_text("")
+    (setup.dir / "attempts" / "wifi-fail-count").unlink(missing_ok=True)
+    for _ in range(3):
+        setup.run(**env)
+    expect("setairportpower" not in (net_log.read_text() if net_log.exists() else ""), "must not cycle when pings succeed")
+
+    other = Setup(tmp / "wifi-off", broker.url)
+    other.set_state({"incidents": {}, "resolved": {}})
+    ping_mode.write_text("fail")
+    quiet = other.run(**env)
+    expect(quiet.returncode == 0, f"default run failed: {quiet.stdout}{quiet.stderr}")
+    expect(
+        not (other.dir / "attempts" / "wifi-fail-count").exists(),
+        "WIFI_SELF_HEAL off must not write wifi state",
+    )
+
+
 def test_installer() -> None:
     if os_is_mac():
         mac = installer("macmini", "authorize-key", "--dry-run", "--from", "192.0.2.1", stdin=PUBLIC_KEY + "\n")
@@ -420,6 +521,12 @@ def test_installer() -> None:
         expect(rejected.returncode == 2 and "stdin must be" in rejected.stderr, f"bad key accepted: {bad!r}")
     plan = installer("nasfeo", "install", "--dry-run")
     expect(plan.returncode == 0 and "DSM task hl-runner-watchdog" in plan.stdout, f"nas dry run wrong:\n{plan.stdout}{plan.stderr}")
+    expect("WIFI_SELF_HEAL" not in plan.stdout, f"NAS install must not enable Wi-Fi self-heal:\n{plan.stdout}")
+    mac_plan = installer("macmini", "install", "--dry-run")
+    expect(
+        mac_plan.returncode == 0 and "WIFI_SELF_HEAL=1" in mac_plan.stdout,
+        f"macmini dry run should enable Wi-Fi self-heal:\n{mac_plan.stdout}{mac_plan.stderr}",
+    )
     expect(installer("nowhere", "install").returncode == 2, "an unknown host must be refused")
 
 
@@ -440,6 +547,7 @@ def main() -> None:
             test_maintenance_and_local_start(tmp, broker)
             test_restart_macos(tmp)
             test_restart_docker(tmp)
+            test_wifi_self_heal(tmp, broker)
             test_installer()
     finally:
         broker.close()

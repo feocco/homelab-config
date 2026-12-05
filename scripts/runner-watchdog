@@ -18,9 +18,15 @@
 # Mac mini runner, so the NAS side is the one that tells Joe when it is down.
 #
 # Config: watchdog.conf next to this script (install-runner-watchdog writes it).
+# On the Mac mini, WIFI_SELF_HEAL=1 also power-cycles Wi-Fi when the default
+# route is the Wi-Fi interface and both the gateway and the internet stay
+# unreachable for WIFI_FAIL_THRESHOLD runs (default 3, 15 minutes at the
+# usual 5-minute interval). It does nothing when Ethernet is the primary
+# route. This is a host-network change; install it only after audited review.
 
 set -u
-PATH=/usr/local/bin:/usr/syno/bin:/usr/bin:/bin:/usr/sbin:/sbin
+# WATCHDOG_PATH_PREFIX lets tests inject stubs; production leaves it empty.
+PATH="${WATCHDOG_PATH_PREFIX:+$WATCHDOG_PATH_PREFIX:}/usr/local/bin:/usr/syno/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export PATH
 
 DIR=$(cd "$(dirname "$0")" && pwd)
@@ -48,6 +54,92 @@ STATE_FILE="${STATE_FILE:-}"
 LOG_FILE="${LOG_FILE:-}"
 
 log() { printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*"; }
+
+wifi_hw_device() {
+  networksetup -listallhardwareports 2>/dev/null | awk '
+    /Hardware Port: Wi-Fi/ {wifi=1; next}
+    wifi && /Device:/ {print $2; exit}
+  '
+}
+
+default_iface() {
+  route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}'
+}
+
+default_gateway() {
+  route -n get default 2>/dev/null | awk '/gateway:/{print $2; exit}'
+}
+
+ping_ok() {
+  # macOS ping -W is milliseconds. This only runs on the Mac mini, or under
+  # tests that stub ping.
+  ping -c 2 -W 2000 "$1" >/dev/null 2>&1
+}
+
+wifi_self_heal() {
+  [ "${WIFI_SELF_HEAL:-0}" = "1" ] || return 0
+  wifi_if=$(wifi_hw_device)
+  def_if=$(default_iface)
+  gw=$(default_gateway)
+  fail_file="$STATE_DIR/wifi-fail-count"
+  last_file="$STATE_DIR/wifi-last-cycle"
+  threshold="${WIFI_FAIL_THRESHOLD:-3}"
+  cooldown="${WIFI_CYCLE_COOLDOWN:-1800}"
+  inet_target="${WIFI_INET_TARGET:-1.1.1.1}"
+  off_wait="${WIFI_OFF_WAIT:-3}"
+
+  if [ -z "$wifi_if" ] || [ -z "$def_if" ]; then
+    log "wifi self-heal: could not read interfaces; skipping"
+    return 0
+  fi
+  if [ "$def_if" != "$wifi_if" ]; then
+    rm -f "$fail_file"
+    return 0
+  fi
+
+  gw_ok=1
+  inet_ok=1
+  if [ -n "$gw" ] && ping_ok "$gw"; then
+    gw_ok=0
+  fi
+  if ping_ok "$inet_target"; then
+    inet_ok=0
+  fi
+  # Cycle only when the gateway and the internet are both unreachable.
+  if [ "$gw_ok" -eq 0 ] || [ "$inet_ok" -eq 0 ]; then
+    rm -f "$fail_file"
+    return 0
+  fi
+
+  fails=0
+  if [ -f "$fail_file" ]; then
+    read -r fails < "$fail_file" || true
+  fi
+  fails=$((fails + 1))
+  printf '%s\n' "$fails" > "$fail_file"
+  log "wifi self-heal: gateway and internet unreachable ($fails/$threshold) on $wifi_if"
+
+  if [ "$fails" -lt "$threshold" ]; then
+    return 0
+  fi
+  now=$(date +%s)
+  last=0
+  if [ -f "$last_file" ]; then
+    read -r last < "$last_file" || true
+  fi
+  if [ "$last" -gt 0 ] && [ $((now - last)) -lt "$cooldown" ]; then
+    log "wifi self-heal: cooldown $((now - last))s < ${cooldown}s; not cycling"
+    return 0
+  fi
+  log "wifi self-heal: power-cycling $wifi_if"
+  printf '%s\n' "$now" > "$last_file"
+  if networksetup -setairportpower "$wifi_if" off     && sleep "$off_wait"     && networksetup -setairportpower "$wifi_if" on; then
+    log "wifi self-heal: power cycle issued on $wifi_if"
+    rm -f "$fail_file"
+  else
+    log "wifi self-heal: power cycle command failed"
+  fi
+}
 
 rw() {
   # One runner-watch call, with the broker token in its environment.
@@ -90,6 +182,8 @@ if [ -e "$STATE_DIR/maintenance" ]; then
   log "paused: $STATE_DIR/maintenance exists"
   exit 0
 fi
+
+wifi_self_heal
 
 # Docker's restart policy covers a crash and a reboot but not a container that
 # was stopped or killed by hand, so start this host's own runner container too.
