@@ -717,13 +717,33 @@ def homepage_site_monitor(row: dict[str, Any]) -> str:
     return f"http://host.docker.internal:{port}{path}"
 
 
+def homepage_icon(icon: str) -> str:
+    """Map a catalog icon name to a same-origin Homepage path.
+
+    Homepage v1.13.2 loads bare names such as github.png from
+    cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons. That repo is over 1 GB,
+    past jsDelivr's 50 MB package limit, so the CDN often returns 403 and the
+    tile shows a broken image. Icons are vendored under
+    services/homepage/icons/ and served from /icons/.
+    """
+    value = (icon or "").strip()
+    if not value:
+        return ""
+    if value.startswith(("http://", "https://", "/")):
+        return value
+    if value.startswith(("mdi-", "si-")) and "." not in value:
+        return f"/icons/{value}.svg"
+    return f"/icons/{value}"
+
+
 def homepage_item(name: str, href: str, description: str, icon: str, site_monitor: str = "") -> list[str]:
     lines = [f"    - {yaml_scalar(name)}:"]
     lines.append(f"        href: {yaml_scalar(href)}")
     if description:
         lines.append(f"        description: {yaml_scalar(description)}")
-    if icon:
-        lines.append(f"        icon: {yaml_scalar(icon)}")
+    local_icon = homepage_icon(icon)
+    if local_icon:
+        lines.append(f"        icon: {yaml_scalar(local_icon)}")
     if site_monitor:
         lines.append(f"        siteMonitor: {yaml_scalar(site_monitor)}")
     return lines
@@ -801,44 +821,46 @@ def homepage_services(catalog: dict[str, Any], manual_links: list[dict[str, str]
 
 
 def homepage_settings() -> str:
-    return """---
-title: Homelab
-description: Generated from homelab-config
-statusStyle: dot
-layout:
-  Daily Ops:
-    style: row
-    columns: 4
-  Infrastructure:
-    style: row
-    columns: 5
-  Sources of Truth:
-    style: row
-    columns: 4
-  Runtime Services:
-    style: row
-    columns: 4
-  Monitoring & Cost:
-    style: row
-    columns: 3
-  Cloud & External:
-    style: row
-    columns: 5
-  Disabled / Legacy:
-    style: row
-    columns: 3
-"""
+    # Remote Access is a real service group; keep it in the layout so it gets
+    # the same row styling and a category icon as the other sections.
+    groups = [
+        ("Daily Ops", 4, "mdi-home"),
+        ("Infrastructure", 5, "mdi-server"),
+        ("Sources of Truth", 4, "mdi-bookshelf"),
+        ("Remote Access", 4, "mdi-remote-desktop"),
+        ("Runtime Services", 4, "mdi-application-cog"),
+        ("Monitoring & Cost", 3, "mdi-chart-line"),
+        ("Cloud & External", 5, "mdi-cloud-outline"),
+        ("Disabled / Legacy", 3, "mdi-archive"),
+        ("Repositories", None, "github.png"),
+    ]
+    lines = [
+        "---",
+        "title: Homelab",
+        "description: Generated from homelab-config",
+        "statusStyle: dot",
+        "layout:",
+    ]
+    for name, columns, icon in groups:
+        lines.append(f"  {name}:")
+        if columns is not None:
+            lines.append("    style: row")
+            lines.append(f"    columns: {columns}")
+        lines.append(f"    icon: {homepage_icon(icon)}")
+    return "\n".join(lines) + "\n"
 
 
 def homepage_bookmarks() -> str:
-    return """---
+    return f"""---
 - Repositories:
     - homelab-config:
         - abbr: HC
           href: https://github.com/feocco/homelab-config
+          icon: {homepage_icon("github.png")}
     - Actions:
         - abbr: GA
           href: https://github.com/feocco/homelab-config/actions
+          icon: {homepage_icon("si-githubactions")}
 """
 
 

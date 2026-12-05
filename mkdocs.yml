@@ -56,6 +56,7 @@ nav:
       - GitHub Runner: docs/github-runner.md
       - GHCR And Synology: docs/ghcr-and-synology.md
       - Mac Mini Bootstrap: docs/macmini-bootstrap.md
+      - Snapshots And Restores: docs/snapshots.md
   - Working Reports:
       - Overview: docs/reports/index.md
       - Service Docs Migration Review: docs/reports/service-docs-migration-review.md

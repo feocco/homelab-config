@@ -137,6 +137,13 @@
   `scripts/check-declared-secrets-set --names-file <(gh secret list -R feocco/homelab-config --json name -q '.[].name') --strict`
   (names only). In a `--all` render a missing secret skips just that service
   (`.render-env-skipped`) and homelab-deploy refuses to deploy it.
+- Before claiming anything about a service's secrets (declared, set as an
+  Actions secret, wired in deploy.yml, or present in the live container), run
+  `scripts/check-declared-secrets-set --service <service> --live --strict`.
+  The report is names and lengths only, never values. Do not infer presence
+  from source, a prior deploy, or memory. Run it on the service's Docker host
+  (or from a session that can `docker exec` there). Without `--live` it still
+  checks declaration, Actions names, and deploy.yml wiring.
 - For new Mac mini user-facing HTTP services, default to a LAN HTTPS route
   under `home.feocco.com` unless the service is a worker, disabled, not
   user-facing, or has incompatible base-URL assumptions. Use
@@ -145,7 +152,11 @@
   production host, then run strict config and live validation.
 - Homepage display metadata belongs in optional flat `dashboard_*` fields in
   each service `ops.yaml`. External/manual links belong in
-  `services/homepage/manual-links.yaml`.
+  `services/homepage/manual-links.yaml`. Keep `dashboard_icon` as a short
+  name (`github.png`, `mdi-nas`). The generator rewrites those to
+  `/icons/...` paths served from `services/homepage/icons/`. Do not point
+  tiles at the jsDelivr dashboard-icons CDN. After changing icons, run
+  `./scripts/check-dashboard-icons` (also part of `test-deploy-tooling`).
 - Dashboard-visible Mac mini `Runtime Services` should follow the backend app
   service card convention: expose `GET /health`, declare `http_port`,
   `port_env`, `health_path`, `live_base_url`, `tailnet: true`, and

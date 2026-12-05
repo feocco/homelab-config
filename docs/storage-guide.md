@@ -75,6 +75,12 @@ age-encrypted archive of everything not marked `nas-only` to S3 `db-backups/`.
 Restore drills run monthly from the NAS and quarterly from S3. See
 `services/homelab-backup/README.md`.
 
+**Snapshots.** Backups do not cover untracked files or a bad delete. nasfeo
+(`docker` and `home-assistant-backup` shares) and the Mac mini keep hourly
+snapshots; schedule, retention, restore steps and the restore test are in
+[Snapshots and restores](snapshots.md). Never restore a whole share while services
+run; copy single files back.
+
 **Secrets.** Database passwords and connection strings go through
 `set-service-secrets` and the host private overlay. Bind database ports to
 the Docker network only; never publish them on the tailnet.

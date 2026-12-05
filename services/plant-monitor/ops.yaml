@@ -23,7 +23,7 @@ route_dns: unifi
 dashboard_name: Plant Monitor
 dashboard_group: Runtime Services
 dashboard_description: Home Assistant plant notifications
-dashboard_icon: home-assistant.png
+dashboard_icon: mdi-sprout
 secrets:
   - HA_URL
   - HA_LONG_LIVED_TOKEN

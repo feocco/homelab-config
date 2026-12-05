@@ -55,6 +55,18 @@ if [[ "${sync_calls}" -lt 2 ]]; then
   echo "Found ${sync_calls} call(s). A raw tar extract leaves deleted git files on the host." >&2
   exit 1
 fi
+python3 - "${deploy_workflow}" <<'PY_SYNC'
+import re, sys
+text = open(sys.argv[1]).read().replace("\\\n", " ")
+calls = [line for line in text.splitlines() if "scripts/sync-runtime-checkout" in line]
+bad = [c.strip() for c in calls if not re.search(r"\s--since-marker\s+\S*\.deployed-sha\b", c)]
+if bad:
+    print("Every scripts/sync-runtime-checkout call in deploy.yml must pass --since-marker <host .deployed-sha>.", file=sys.stderr)
+    print("Without the deployed commit the sync cannot tell files git removed from host state (eng-gates#43).", file=sys.stderr)
+    for c in bad:
+        print(f"  {c}", file=sys.stderr)
+    sys.exit(1)
+PY_SYNC
 if grep -nE 'tar[[:space:]].*\|.*tar[[:space:]].*-xf' "${deploy_workflow}"; then
   echo "deploy.yml still copies the checkout with a raw tar extract, which cannot delete stale files." >&2
   echo "Use scripts/sync-runtime-checkout so files removed from git leave the runtime tree." >&2

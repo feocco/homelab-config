@@ -22,6 +22,8 @@ usage() {
 Usage:
   homelab-deploy [--host HOST] --list
   homelab-deploy [--host HOST] --list-removed
+  homelab-deploy [--host HOST] --list-retired
+  homelab-deploy [--host HOST] --stop-removed [--dry-run]
   homelab-deploy [--host HOST] --all [--dry-run] [--force-recreate] [--canary] [--allow-dirty]
   homelab-deploy [--host HOST] --changed [--dry-run] [--base-dir DIR] [--deploy-base-dir DIR]
   homelab-deploy [--host HOST] <service> [--dry-run] [--force-recreate] [--canary] [--allow-dirty] [--deploy-base-dir DIR]
@@ -53,6 +55,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --list-removed)
       MODE="list-removed"
+      shift
+      ;;
+    --list-retired)
+      MODE="list-retired"
+      shift
+      ;;
+    --stop-removed)
+      MODE="stop-removed"
       shift
       ;;
     --all)
@@ -424,29 +434,116 @@ removed_host_services() {
   rm -f "${before_file}"
 }
 
+# Names listed in hosts/$HOST/retired-services.yaml that are not still
+# enabled. These already left the catalog in an earlier commit, so the
+# BEFORE_SHA diff no longer sees them, but a leftover runtime checkout or
+# container may remain.
+retired_host_services() {
+  local file="${BASE_DIR}/hosts/${HOST}/retired-services.yaml"
+  local names overlaps
+  [[ -f "${file}" ]] || return 0
+  names="$(mktemp)"
+  overlaps="$(mktemp)"
+  awk '
+    /^[[:space:]]*#/ { next }
+    /^[[:space:]]*$/ { next }
+    /^services:[[:space:]]*$/ { in_services=1; next }
+    in_services && /^[[:space:]]*-[[:space:]]+/ {
+      name=$0
+      sub(/^[[:space:]]*-[[:space:]]+/, "", name)
+      sub(/[[:space:]]+#.*$/, "", name)
+      sub(/[[:space:]]+$/, "", name)
+      if (name ~ /^".*"$/) {
+        sub(/^"/, "", name)
+        sub(/"$/, "", name)
+      }
+      if (name != "") print name
+    }
+  ' "${file}" | sort -u > "${names}"
+  comm -12 "${names}" <(enabled_service_names) > "${overlaps}"
+  if [[ -s "${overlaps}" ]]; then
+    echo "Ignoring retired-services entries still enabled on ${HOST}: $(tr '\n' ' ' < "${overlaps}")" >&2
+  fi
+  comm -23 "${names}" <(enabled_service_names)
+  rm -f "${names}" "${overlaps}"
+}
+
+services_to_stop() {
+  sort -u <(removed_host_services) <(retired_host_services)
+}
+
+is_retired_service() {
+  local service="$1"
+  retired_host_services | grep -qxF "${service}"
+}
+
+compose_file_for_service_dir() {
+  local service_dir="$1"
+  if [[ -f "${service_dir}/docker-compose.yml" ]]; then
+    echo "${service_dir}/docker-compose.yml"
+  elif [[ -f "${service_dir}/compose.yml" ]]; then
+    echo "${service_dir}/compose.yml"
+  fi
+}
+
+# Stop stacks that left the catalog in this SHA range, plus leftover stacks
+# listed in hosts/$HOST/retired-services.yaml. Leftover runtime files are
+# left in place: #138 showed that user-data/, backups/, and some .env files
+# were not protected by the runtime sync, so this path must not delete them
+# until that protect list is widened.
 stop_removed_services() {
-  local service service_dir compose_file
+  local service service_dir compose_file retired
   while read -r service; do
     [[ -n "${service}" ]] || continue
     service_dir="${DEPLOY_BASE_DIR}/services/${service}"
-    if [[ -f "${service_dir}/docker-compose.yml" ]]; then
-      compose_file="${service_dir}/docker-compose.yml"
-    elif [[ -f "${service_dir}/compose.yml" ]]; then
-      compose_file="${service_dir}/compose.yml"
+    compose_file="$(compose_file_for_service_dir "${service_dir}")"
+    retired=false
+    if is_retired_service "${service}"; then
+      retired=true
+    fi
+    if [[ -n "${compose_file}" ]]; then
+      if [[ "${DRY_RUN}" == "true" ]]; then
+        if [[ "${retired}" == "true" ]]; then
+          echo "DRY-RUN: would stop retired service ${service} on ${HOST} (${compose_file})"
+        else
+          echo "DRY-RUN: would stop removed service ${service} on ${HOST} (${compose_file})"
+        fi
+        echo "DRY-RUN: leaving leftover runtime files for ${service} in place"
+      else
+        if [[ "${retired}" == "true" ]]; then
+          echo "Stopping retired service ${service} on ${HOST}."
+        else
+          echo "Stopping removed service ${service} on ${HOST}."
+        fi
+        (
+          cd "${service_dir}"
+          compose down --remove-orphans
+          if [[ "${retired}" == "true" ]]; then
+            while read -r image; do
+              [[ -n "${image}" ]] || continue
+              docker rmi "${image}" >/dev/null 2>&1 || true
+            done < <(compose config --images 2>/dev/null || true)
+          fi
+        )
+        echo "Left leftover runtime files for ${service} in place."
+      fi
+    elif [[ "${retired}" == "true" ]]; then
+      echo "Retired service ${service} has no compose file under ${service_dir}; skipping compose down."
+      if command -v docker >/dev/null 2>&1 && docker inspect "${service}" >/dev/null 2>&1; then
+        if [[ "${DRY_RUN}" == "true" ]]; then
+          echo "DRY-RUN: would docker rm -f retired container ${service}"
+          echo "DRY-RUN: leaving leftover runtime files for ${service} in place"
+        else
+          echo "Removing leftover retired container ${service}."
+          docker rm -f "${service}"
+          echo "Left leftover runtime files for ${service} in place."
+        fi
+      fi
     else
       echo "Removed service ${service} has no compose file under ${service_dir}; skipping stop."
       continue
     fi
-    if [[ "${DRY_RUN}" == "true" ]]; then
-      echo "DRY-RUN: would stop removed service ${service} on ${HOST} (${compose_file})"
-      continue
-    fi
-    echo "Stopping removed service ${service} on ${HOST}."
-    (
-      cd "${service_dir}"
-      compose down --remove-orphans
-    )
-  done < <(removed_host_services)
+  done < <(services_to_stop)
 }
 
 changed_files() {
@@ -802,6 +899,15 @@ case "${MODE}" in
     ;;
   list-removed)
     removed_host_services
+    ;;
+  list-retired)
+    retired_host_services
+    ;;
+  stop-removed)
+    if [[ "${DRY_RUN}" != "true" ]]; then
+      require_deploy_allowed
+    fi
+    stop_removed_services
     ;;
   all)
     require_deploy_allowed

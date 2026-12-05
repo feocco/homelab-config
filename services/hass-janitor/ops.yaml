@@ -23,7 +23,7 @@ route_dns: unifi
 dashboard_name: hass-janitor
 dashboard_group: Runtime Services
 dashboard_description: Home Assistant cleanup and action helper
-dashboard_icon: home-assistant.png
+dashboard_icon: mdi-broom
 secrets:
   - HA_BASE_URL
   - HA_TOKEN

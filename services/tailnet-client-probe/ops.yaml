@@ -10,7 +10,7 @@ sre: false
 dashboard_name: Tailnet Client Probe
 dashboard_group: Infrastructure
 dashboard_description: Checks homelab sites the way a Tailscale phone reaches them
-dashboard_icon: mdi-cellphone-check
+dashboard_icon: tailscale.png
 secrets:
   - HOMELAB_FUNCTIONS_TOKEN
 storage:

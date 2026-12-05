@@ -43,7 +43,7 @@ links:
     group: Infrastructure
     href: https://github.com/feocco/homelab-config/actions
     description: GitHub Actions deploy workflow
-    icon: github.png
+    icon: si-githubactions
   - name: homelab-config
     group: Infrastructure
     href: https://github.com/feocco/homelab-config
@@ -53,17 +53,17 @@ links:
     group: Sources of Truth
     href: https://github.com/feocco/homelab-config/blob/main/docs/source-of-truth.md
     description: Domain inventory and current gaps
-    icon: github.png
+    icon: mdi-sitemap
   - name: Service Catalog
     group: Sources of Truth
     href: https://github.com/feocco/homelab-config#which-command-should-i-use
     description: Generated service inventory entrypoint
-    icon: docker.png
+    icon: mdi-view-list
   - name: Deployment Truth
     group: Sources of Truth
     href: https://github.com/feocco/homelab-config/blob/main/docs/deployment-source-of-truth.md
     description: Durable deploy and runtime evidence model
-    icon: github.png
+    icon: mdi-rocket-launch
   - name: Networking Routes
     group: Sources of Truth
     href: https://github.com/feocco/homelab-config/blob/main/services/caddy/README.md
@@ -73,7 +73,7 @@ links:
     group: Sources of Truth
     href: https://github.com/feocco/homelab-changelog/blob/main/CHANGELOG.md
     description: What changed in the homelab and personal software, by day
-    icon: github.png
+    icon: mdi-history
   - name: Secrets Workflow
     group: Sources of Truth
     href: https://github.com/feocco/homelab-config/blob/main/service-secrets.yaml
@@ -83,7 +83,7 @@ links:
     group: Sources of Truth
     href: https://github.com/feocco/homelab-config/blob/main/services/homelab-sre-agent/config/services.yaml
     description: Service runbooks and incident ownership
-    icon: grafana.png
+    icon: mdi-shield-account
   - name: OpenAI Cost / Usage
     group: Monitoring & Cost
     href: https://grafana.home.feocco.com/d/openai-cost-usage/openai-cost-usage
@@ -108,7 +108,7 @@ links:
     group: Cloud & External
     href: https://aistudio.google.com/
     description: Gemini API and prototyping
-    icon: google.png
+    icon: google-gemini.png
   - name: Replit
     group: Cloud & External
     href: https://replit.com/~

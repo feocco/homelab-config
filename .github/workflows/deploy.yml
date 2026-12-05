@@ -136,7 +136,8 @@ jobs:
           RUN_SHA: ${{ github.sha }}
         run: |
           mkdir -p /volume1/docker/homelab-config
-          ./scripts/sync-runtime-checkout --dest /volume1/docker/homelab-config --sha "${RUN_SHA}"
+          ./scripts/sync-runtime-checkout --dest /volume1/docker/homelab-config --sha "${RUN_SHA}" \
+            --since-marker /volume1/docker/homelab-config/.deployed-sha
           ./scripts/migrate-host-runtime-layout /volume1/docker/homelab-config
 
       - name: Render service environments
@@ -275,7 +276,8 @@ jobs:
         run: |
           MACMINI_RUNTIME_DIR="${HOME}/homelab-config-runtime"
           mkdir -p "${MACMINI_RUNTIME_DIR}"
-          ./scripts/sync-runtime-checkout --dest "${MACMINI_RUNTIME_DIR}" --sha "${RUN_SHA}"
+          ./scripts/sync-runtime-checkout --dest "${MACMINI_RUNTIME_DIR}" --sha "${RUN_SHA}" \
+            --since-marker "${HOME}/homelab-config-runtime/.deployed-sha"
           ./scripts/migrate-host-runtime-layout "${MACMINI_RUNTIME_DIR}"
 
       - name: Render service environments

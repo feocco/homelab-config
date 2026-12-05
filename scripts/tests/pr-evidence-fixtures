@@ -34,6 +34,29 @@ Changelog: Fixed the thing so it stops paging.'
 printf '%s\n' "${good}" >"${tmp}/good.md"
 expect pass "filled template" "${tmp}/good.md"
 
+headed='## Tier
+
+Tier: normal
+
+## Changelog
+
+Changelog: Fixed the thing so it stops paging.
+
+## Security
+Route keeps `route_auth: authentik_forward_auth`.
+
+## Blast radius
+One service on macmini.
+
+## Rollback
+Revert this PR and redeploy.
+
+## Verification
+- CI: https://github.com/feocco/homelab-config/actions/runs/1
+'
+printf '%s\n' "${headed}" >"${tmp}/headed.md"
+expect pass "tier and changelog under headings" "${tmp}/headed.md"
+
 printf '%s\n' "${good}" | sed '/^## Rollback/,/^$/d' >"${tmp}/missing.md"
 expect fail "missing section" "${tmp}/missing.md"
 

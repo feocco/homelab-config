@@ -29,7 +29,7 @@ route_tailscale_service: svc:pirate-radio
 dashboard_name: Pirate Radio
 dashboard_group: Runtime Services
 dashboard_description: Private multi-source audio reader
-dashboard_icon: mdi-radio-tower
+dashboard_icon: mdi-headphones
 secrets:
   - OPENAI_API_KEY
   - XAI_API_KEY
