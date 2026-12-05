@@ -323,8 +323,14 @@ class ExporterTest(unittest.TestCase):
         self.assertIn('reason="not configured"', text)
 
     def test_balance_cents_and_burn_windows(self) -> None:
-        self.assertEqual(self.exporter.balance_from_payload({"total": {"val": "1234"}}), Decimal("12.34"))
+        # Official example: a $10 PURCHASE is amount.val "-1000" and total.val "-1000".
+        self.assertEqual(self.exporter.balance_from_payload({"total": {"val": "-1000"}}), Decimal("10"))
+        self.assertEqual(self.exporter.balance_from_payload({"total": {"val": "-4114"}}), Decimal("41.14"))
         self.assertEqual(self.exporter.balance_from_payload({"total": {"val": "0"}}), Decimal("0"))
+        self.assertEqual(self.exporter.balance_from_payload({"total": {"val": 0}}), Decimal("0"))
+        for bad in ({}, {"total": {}}, {"total": {"val": "abc"}}, {"total": {"val": 12.5}}, {"total": " -1000"}):
+            with self.assertRaises(RuntimeError):
+                self.exporter.balance_from_payload(bad)
         payload = {"timeSeries": [{"dataPoints": seven_days("1.5")}], "limitReached": False}
         self.assertEqual(self.exporter.burn_from_usage(payload), Decimal("1.5"))
         split = {
@@ -344,7 +350,7 @@ class ExporterTest(unittest.TestCase):
     def success_body(self, req: urllib.request.Request) -> Response:
         path = urllib.parse.urlparse(req.full_url).path
         if path.endswith("/prepaid/balance") and req.method == "GET":
-            return Response(b'{"total":{"val":"1234"}}')
+            return Response(b'{"total":{"val":"-1234"}}')
         if path.endswith("/postpaid/spending-limits") and req.method == "GET":
             return Response(b'{"spendingLimits":{"effectiveSl":{"val":"0"}}}')
         if path.endswith("/usage") and req.method == "POST":

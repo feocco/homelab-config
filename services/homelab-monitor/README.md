@@ -29,7 +29,10 @@ flow. Cost alert thresholds are non-secret config in `.env.config`:
 exports `api_credit_balance_usd`, `api_credit_burn_usd_per_day`, and
 `api_credit_exporter_up` with `provider="xai"`, then POSTs that reading to
 `$HOMELAB_FUNCTIONS_URL/v1/credits/report`. Prepaid balance comes from
-`total.val` (USD cents). Daily burn is the mean of the previous 7 complete
+`total.val` (USD cents, billing sign). A purchase is negative, so available
+credit in dollars is `-total.val / 100`. See the prepaid balance example on
+https://docs.x.ai/developers/rest-api-reference/management/billing.
+Daily burn is the mean of the previous 7 complete
 UTC days of `usd` usage. The client can call only three endpoints: prepaid
 balance, postpaid spending limits (GET), and usage analytics (POST). A
 missing `XAI_MANAGEMENT_KEY` or `XAI_TEAM_ID`, or the placeholder
