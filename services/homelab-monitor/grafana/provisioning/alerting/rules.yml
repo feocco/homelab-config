@@ -20,7 +20,7 @@ groups:
                 type: prometheus
                 uid: prometheus
               editorMode: code
-              expr: up{job=~"prometheus|node-exporter|docker-stats-exporter|streaming-sessions-kafka-jmx|blackbox-exporter|openai-cost-exporter"} == bool 0
+              expr: up{job=~"prometheus|node-exporter|docker-stats-exporter|streaming-sessions-kafka-jmx|blackbox-exporter|openai-cost-exporter|api-credit-exporter"} == bool 0
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -366,7 +366,7 @@ groups:
               editorMode: code
               # Names are the macmini containers of ops.yaml monitoring, plus
               # homelab-monitor's own containers. check-blackbox-targets rejects drift.
-              expr: changes(homelab_docker_container_start_time_seconds{name=~"plant-monitor|homelab-functions|hass-janitor|homelab-log-watcher|homelab-sre-agent|hello-nas|homepage|mealie-planner|instacart-history-service|pirate-radio|pirate-radio-postgres|authentik-server|authentik-worker|authentik-postgres|laundry-monitor|bedtime|homebox|waiting|fleet-catchup|homelab-monitor-(prometheus|grafana|blackbox-exporter|openai-cost-exporter|docker-stats-exporter)"}[15m]) > 0
+              expr: changes(homelab_docker_container_start_time_seconds{name=~"plant-monitor|homelab-functions|hass-janitor|homelab-log-watcher|homelab-sre-agent|hello-nas|homepage|mealie-planner|instacart-history-service|pirate-radio|pirate-radio-postgres|authentik-server|authentik-worker|authentik-postgres|laundry-monitor|bedtime|homebox|waiting|fleet-catchup|homelab-monitor-(prometheus|grafana|blackbox-exporter|openai-cost-exporter|docker-stats-exporter|api-credit-exporter)"}[15m]) > 0
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -583,3 +583,48 @@ groups:
           severity: critical
           category: cost
           service: openai
+
+      - uid: homelab_api_credit_watch_blind
+        title: API credit watch blind
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: api_credit_exporter_up == bool 0
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: __expr__
+            model:
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              reducer: last
+              refId: C
+              type: reduce
+        noDataState: OK
+        execErrState: Error
+        for: 1h
+        annotations:
+          summary: The xAI credit exporter has not read or reported a balance for an hour.
+          description: Low-credit and out-of-credit pushes come from homelab-functions, which only knows a balance when this exporter reports it. A missing key or team id, an xAI API error, or a failed report to homelab-functions all show up here. Credit errors from services still alert on their own.
+        labels:
+          severity: warning
+          category: cost
+          service: xai

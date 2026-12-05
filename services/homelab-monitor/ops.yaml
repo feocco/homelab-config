@@ -14,6 +14,7 @@ containers:
   - homelab-monitor-blackbox-exporter
   - homelab-monitor-docker-stats-exporter
   - homelab-monitor-openai-cost-exporter
+  - homelab-monitor-api-credit-exporter
 http_port: 3000
 port_env: GRAFANA_HTTP_PORT
 health_path: /api/health
@@ -35,3 +36,4 @@ secrets:
   - GRAFANA_ADMIN_PASSWORD
   - HOMELAB_FUNCTIONS_TOKEN
   - OPENAI_ADMIN_KEY
+  - XAI_MANAGEMENT_KEY

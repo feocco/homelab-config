@@ -25,6 +25,31 @@ flow. Cost alert thresholds are non-secret config in `.env.config`:
 `OPENAI_COST_DAILY_SPEND_SPIKE_THRESHOLD_USD` and
 `OPENAI_COST_7D_SPEND_HIGH_THRESHOLD_USD`.
 
+`api-credit-exporter` reads the xAI management API every 15 minutes. It
+exports `api_credit_balance_usd`, `api_credit_burn_usd_per_day`, and
+`api_credit_exporter_up` with `provider="xai"`, then POSTs that reading to
+`$HOMELAB_FUNCTIONS_URL/v1/credits/report`. Prepaid balance comes from
+`total.val` (USD cents). Daily burn is the mean of the previous 7 complete
+UTC days of `usd` usage. The client can call only three endpoints: prepaid
+balance, postpaid spending limits (GET), and usage analytics (POST). A
+missing `XAI_MANAGEMENT_KEY` or `XAI_TEAM_ID`, or the placeholder
+`replace_me`, exports 0 with reason `not configured` and does not call the
+management API or homelab-functions.
+
+`XAI_MANAGEMENT_KEY` is the Actions secret `HOMELAB_MONITOR__XAI_MANAGEMENT_KEY`.
+`XAI_TEAM_ID` is not in this public repo. The macmini private overlay
+(`$HOME/homelab-private-config/macmini/homelab-monitor.env`) supplies it.
+Render prefers that file over the tracked `replace_me` placeholder.
+
+Who tells Joe: homelab-functions owns the credit alerts (`/v1/credits/report`).
+It sends one phone push when the balance falls below the larger of $5 and 7
+days of the reported burn, one when the balance reaches $0 or any service
+reports a credit-exhaustion error (pirate-radio and Pebble do), a reminder every
+24 hours while out, and one when credits are back. Grafana adds no balance
+rule, so there is one alert path. The `API credit watch blind` rule only fires
+when `api_credit_exporter_up` stays 0 for an hour, meaning the exporter cannot
+read or report a balance. Read the live state with `get_credit_status`.
+
 Container memory alerts page at 700 MiB by default. `streaming-sessions-kafka`
 uses a 1300 MiB threshold because the Kafka JVM normally reserves about 1 GiB.
 

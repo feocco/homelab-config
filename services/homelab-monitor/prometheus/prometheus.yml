@@ -42,6 +42,11 @@ scrape_configs:
       - targets:
           - openai-cost-exporter:9108
 
+  - job_name: api-credit-exporter
+    static_configs:
+      - targets:
+          - api-credit-exporter:9109
+
   - job_name: blackbox-http
     metrics_path: /probe
     params:
