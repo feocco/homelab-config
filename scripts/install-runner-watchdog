@@ -3,7 +3,7 @@
 #
 #   install-runner-watchdog <macmini|nasfeo> install [--dry-run] [--token-stdin]
 #   install-runner-watchdog <macmini|nasfeo> public-key
-#   install-runner-watchdog <macmini|nasfeo> authorize-key < peer-public-key
+#   install-runner-watchdog <macmini|nasfeo> authorize-key [--from <ipv4>] < peer-public-key
 #   install-runner-watchdog <macmini|nasfeo> status
 #
 # Run it on the host itself, from a checkout of this repo. The NAS needs root
@@ -40,6 +40,7 @@ usage() { sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//' >&2; }
 
 DRY_RUN="false"
 TOKEN_STDIN="false"
+FROM_IP=""
 
 run() {
   if [[ "${DRY_RUN}" == "true" ]]; then
@@ -60,6 +61,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) DRY_RUN="true" ;;
     --token-stdin) TOKEN_STDIN="true" ;;
+    --from)
+      shift
+      FROM_IP="${1:-}"
+      ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage; exit 2 ;;
   esac
@@ -112,6 +117,7 @@ ensure_key() {
 
 install_files() {
   run mkdir -p "${INSTALL_DIR}" "${INSTALL_DIR}/state"
+  run chmod 700 "${INSTALL_DIR}"
   for name in "${FILES[@]}"; do
     run cp "${SCRIPT_DIR}/${name}" "${INSTALL_DIR}/${name}.new"
     run chmod 755 "${INSTALL_DIR}/${name}.new"
@@ -132,6 +138,9 @@ install_files() {
     echo "STATE_DIR=${INSTALL_DIR}/state"
     echo "ENV_FILE=${INSTALL_DIR}/watchdog.env"
     echo "LOG_FILE=${INSTALL_DIR}/watchdog.log"
+    if [[ "${PYTHON_MODE}" == "docker" ]]; then
+      echo "PYTHON_IMAGE=python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
+    fi
     if [[ -n "${LOCAL_CONTAINER}" ]]; then echo "LOCAL_CONTAINER=${LOCAL_CONTAINER}"; fi
   } > "${INSTALL_DIR}/watchdog.conf.new"
   chmod 644 "${INSTALL_DIR}/watchdog.conf.new"
@@ -317,6 +326,33 @@ forced_command() {
   printf '%s%s/runner-restart-local' "${RESTART_COMMAND_PREFIX}" "${INSTALL_DIR}"
 }
 
+# The source IP of the peer on the tailnet. Never written to the repo; resolved
+# on the host. --from lets a test pass a documentation address.
+peer_from_ip() {
+  if [[ -n "${FROM_IP}" ]]; then
+    printf '%s' "${FROM_IP}"
+    return
+  fi
+  local ip
+  ip="$(getent ahostsv4 "${PEER_HOST}" 2>/dev/null | awk '{print $1; exit}')"
+  if [[ -z "${ip}" ]]; then
+    ip="$(getent hosts "${PEER_HOST}" 2>/dev/null | awk '{print $1; exit}')"
+  fi
+  for py in python3 python; do
+    if [[ -z "${ip}" ]] && command -v "${py}" >/dev/null 2>&1; then
+      ip="$("${py}" -c "import socket,sys; print(socket.getaddrinfo(sys.argv[1], 22, socket.AF_INET)[0][4][0])" "${PEER_HOST}" 2>/dev/null || true)"
+    fi
+  done
+  if [[ -z "${ip}" ]] && [[ -s "${INSTALL_DIR}/known_hosts" ]]; then
+    ip="$(awk -v h="${PEER_HOST}" 'index($1, h)==1 { n=$1; sub(/.*?,/,"",n); if (n ~ /^[0-9.]+$/) { print n; exit } }' "${INSTALL_DIR}/known_hosts")"
+  fi
+  if [[ -z "${ip}" || ! "${ip}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "could not resolve ${PEER_HOST} to a tailnet IPv4 for from=; pass --from" >&2
+    exit 2
+  fi
+  printf '%s' "${ip}"
+}
+
 case "${action}" in
   install)
     install_files
@@ -344,7 +380,8 @@ case "${action}" in
     comment="${key_line##* }"
     auth_home="$(user_home "${AUTH_USER}")"
     auth_file="${auth_home}/.ssh/authorized_keys"
-    entry="restrict,command=\"$(forced_command)\" ${key_line}"
+    from_ip="$(peer_from_ip)"
+    entry="from=\"${from_ip}\",restrict,command=\"$(forced_command)\" ${key_line}"
     if [[ "${DRY_RUN}" == "true" ]]; then echo "would write to ${auth_file}: ${entry}"; exit 0; fi
     mkdir -p "${auth_home}/.ssh"
     touch "${auth_file}"
@@ -352,10 +389,10 @@ case "${action}" in
     chmod 600 "${auth_file}.new"
     if [[ "$(id -u)" == "0" ]]; then chown --reference="${auth_file}" "${auth_file}.new" 2>/dev/null || true; fi
     mv "${auth_file}.new" "${auth_file}"
-    echo "authorized ${comment} for ${AUTH_USER}: forced to $(forced_command)"
+    echo "authorized ${comment} for ${AUTH_USER}: from=<set>, forced to $(forced_command)"
     ;;
   status)
-    echo "install dir: ${INSTALL_DIR}"
+    echo "install dir: ${INSTALL_DIR} mode=$(stat -c %a "${INSTALL_DIR}" 2>/dev/null || stat -f %OLp "${INSTALL_DIR}")"
     for name in "${FILES[@]}" watchdog.conf; do
       if [[ -f "${INSTALL_DIR}/${name}" ]]; then
         if command -v sha256sum >/dev/null 2>&1; then sum="$(sha256sum "${INSTALL_DIR}/${name}" | cut -c1-12)"; else sum="$(shasum -a 256 "${INSTALL_DIR}/${name}" | cut -c1-12)"; fi

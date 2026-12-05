@@ -143,6 +143,14 @@ def test_peer_incident(tmp: Path) -> None:
     expect(peer(PEER).stdout == "", "no incident means no output")
     state.write_text("not json")
     expect(peer(PEER).returncode != 0, "a corrupt state file must fail")
+    bad = offline_state()
+    bad["incidents"]["runner-offline:25"]["tag"] = "../../outside/pwn"
+    state.write_text(json.dumps(bad))
+    rejected = peer(PEER)
+    expect(
+        rejected.returncode != 0 and "../../outside/pwn" not in rejected.stdout,
+        f"a path-traversal tag must fail closed: {rejected.returncode} {rejected.stdout!r} {rejected.stderr!r}",
+    )
 
 
 def test_watchdog_flow(tmp: Path, broker) -> None:
@@ -199,7 +207,47 @@ def test_watchdog_flow(tmp: Path, broker) -> None:
 
     setup.set_state({"incidents": {}, "resolved": {}})
     setup.run()
-    expect(not list((tmp / "flow" / "attempts").glob("*.attempts")), "attempt records must clear when the incident ends")
+    expect(not (tmp / "flow" / "attempts" / "restart-floor").exists(), "the restart floor must clear once the peer stays up past the cooldown")
+
+
+
+def test_flap_keeps_the_attempt_floor(tmp: Path, broker) -> None:
+    """A flap must not reset the 3-attempt cap or page Joe again."""
+    setup = Setup(tmp / "flap", broker.url)
+    setup.ssh_out.write_text("restarted actions.runner.test; listener pid 99\n")
+    setup.set_state(offline_state())
+    first = setup.run()
+    expect(first.returncode == 0 and len(setup.ssh_calls()) == 1, f"first restart failed: {first.stdout}")
+    expect((tmp / "flap" / "attempts" / "restart-floor").exists(), "floor should be written after a restart")
+
+    broker.posts = 0
+    setup.set_state({"incidents": {}, "resolved": {}})
+    cleared = setup.run(COOLDOWN_SECONDS="3600")
+    expect(cleared.returncode == 0 and len(setup.ssh_calls()) == 1 and broker.posts == 0, "clearing the incident must not restart or page")
+    expect((tmp / "flap" / "attempts" / "restart-floor").exists(), "floor must survive the incident ending")
+
+    setup.set_state(offline_state())
+    # New tag, same peer, still inside the floor window.
+    again = json.loads(setup.state_file.read_text())
+    again["incidents"]["runner-offline:25"]["tag"] = "rw-runner-offline-25-20261204T230000Z"
+    again["incidents"]["runner-offline:25"]["opened_at"] = "2026-12-04T23:00:00Z"
+    setup.set_state(again)
+    second = setup.run()  # cooldown 0, but incident is open so the floor is not reset
+    expect(second.returncode == 0 and len(setup.ssh_calls()) == 2, f"second restart should continue the floor, not start over: {second.stdout}")
+    expect(broker.posts == 1 and broker.notifications[-1]["tag"] == "rw-runner-offline-25-20261204T230000Z-restart-2", f"flap must not send a new offline alert, only restart 2: {[i['tag'] for i in broker.notifications]}")
+
+    setup.run()  # restart 3
+    broker.posts = 0
+    last = setup.run()
+    expect(len(setup.ssh_calls()) == 3, "the cap must hold across the flap")
+    expect(last.returncode == 0 and broker.posts == 1 and broker.notifications[-1]["tag"].endswith("-gave-up"), f"gave-up once after 3 attempts across flaps: {broker.notifications[-1]}")
+
+    broker.posts = 0
+    setup.set_state({"incidents": {}, "resolved": {}})
+    setup.run(COOLDOWN_SECONDS="3600")
+    setup.set_state(offline_state())
+    setup.run(COOLDOWN_SECONDS="3600")
+    expect(len(setup.ssh_calls()) == 3 and broker.posts == 0, "a flap after giving up must not restart or page again")
 
 
 def test_alert_not_repeated_when_notify_job_already_sent(tmp: Path, broker) -> None:
@@ -356,19 +404,19 @@ def installer(host: str, action: str, *args: str, stdin: str = "") -> subprocess
 
 def test_installer() -> None:
     if os_is_mac():
-        mac = installer("macmini", "authorize-key", "--dry-run", stdin=PUBLIC_KEY + "\n")
+        mac = installer("macmini", "authorize-key", "--dry-run", "--from", "192.0.2.1", stdin=PUBLIC_KEY + "\n")
         expect(
-            mac.returncode == 0 and 'restrict,command="/' in mac.stdout and "sudo" not in mac.stdout,
+            mac.returncode == 0 and 'from="192.0.2.1",restrict,command="/' in mac.stdout and "sudo" not in mac.stdout,
             f"macmini authorize-key wrong:\n{mac.stdout}{mac.stderr}",
         )
-    nas = installer("nasfeo", "authorize-key", "--dry-run", stdin=PUBLIC_KEY + "\n")
+    nas = installer("nasfeo", "authorize-key", "--dry-run", "--from", "192.0.2.1", stdin=PUBLIC_KEY + "\n")
     expect(
         nas.returncode == 0
-        and 'restrict,command="sudo -n /volume1/docker/runner-watchdog/runner-restart-local" ' + PUBLIC_KEY in nas.stdout,
+        and 'from="192.0.2.1",restrict,command="sudo -n /volume1/docker/runner-watchdog/runner-restart-local" ' + PUBLIC_KEY in nas.stdout,
         f"nasfeo authorize-key wrong:\n{nas.stdout}{nas.stderr}",
     )
     for bad in ("ssh-rsa AAAA x", PUBLIC_KEY + " extra", 'ssh-ed25519 AAAA runner-watchdog@x"; rm -rf /', ""):
-        rejected = installer("nasfeo", "authorize-key", "--dry-run", stdin=bad + "\n")
+        rejected = installer("nasfeo", "authorize-key", "--dry-run", "--from", "192.0.2.1", stdin=bad + "\n")
         expect(rejected.returncode == 2 and "stdin must be" in rejected.stderr, f"bad key accepted: {bad!r}")
     plan = installer("nasfeo", "install", "--dry-run")
     expect(plan.returncode == 0 and "DSM task hl-runner-watchdog" in plan.stdout, f"nas dry run wrong:\n{plan.stdout}{plan.stderr}")
@@ -386,6 +434,7 @@ def main() -> None:
             tmp = Path(raw)
             test_peer_incident(tmp)
             test_watchdog_flow(tmp, broker)
+            test_flap_keeps_the_attempt_floor(tmp, broker)
             test_alert_not_repeated_when_notify_job_already_sent(tmp, broker)
             test_failures_do_not_restart(tmp, broker)
             test_maintenance_and_local_start(tmp, broker)

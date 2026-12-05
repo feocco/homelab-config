@@ -200,15 +200,22 @@ Three layers bring a runner back, from nearest to furthest:
    2. restarts that runner over ssh,
    3. phones Joe the outcome (`Restart n of 3`).
    It waits 20 minutes between attempts, stops after 3, and phones once that it
-   gave up. The NAS side matters most: `Runner watch notify` needs the Mac mini
-   runner, so when that runner is down the NAS is what tells Joe.
+   gave up. The restart count and last-restart time live in `state/restart-floor`
+   and are not cleared when the runner comes back, so a flap cannot reset the
+   cap or page Joe again. The floor resets once the peer has stayed up past the
+   20-minute cooldown. The NAS side matters most: `Runner watch notify` needs
+   the Mac mini runner, so when that runner is down the NAS is what tells Joe.
+   Incident tags from the public state branch must match `rw-[A-Za-z0-9._-]+`
+   or the watchdog refuses to run. On the NAS, `runner-watch` runs in
+   `python:3.12-slim` pinned by digest.
 3. **The restart key.** Each host trusts the other's watchdog key only with
-   `restrict,command="<install dir>/runner-restart-local"`, so the key can
-   restart that one runner and do nothing else. `runner-restart-local` takes no
+   `from="<peer tailnet IPv4>",restrict,command="<install dir>/runner-restart-local"`,
+   so the key can restart that one runner, only from that peer, and do nothing else.
+   The IPv4 is resolved on the host at authorize-key time and is not stored in git. `runner-restart-local` takes no
    arguments, refuses while a job is running (exit 4), and refuses while
    `<install dir>/state/maintenance` exists (exit 5).
 
-Install dirs: `~/runner-watchdog` on the Mac mini, `/volume1/docker/runner-watchdog`
+Install dirs: `~/runner-watchdog` on the Mac mini (mode 700), `/volume1/docker/runner-watchdog`
 on the NAS. Each has `watchdog.conf` (no secrets), `watchdog.env` (the
 homelab-functions token, mode 600, never in git), `watchdog_ed25519`, a pinned
 `known_hosts`, `state/` and `watchdog.log`.
@@ -237,6 +244,10 @@ Drill without paging Joe: point `STATE_FILE` at a fixture state and `NOTIFY_URL`
 at a local stub in a copy of `watchdog.conf`, then run
 `RUNNER_WATCHDOG_CONFIG=<copy> runner-watchdog run`. `scripts/tests/check-runner-watchdog`
 covers the same flow with stub commands.
+
+The watchdog uses the general `HOMELAB_FUNCTIONS_TOKEN`. homelab-functions
+authorizes one bearer token for every API, with no notify-only scope, so a
+narrower token is a follow-up in that repo, not in this PR.
 
 A `kill -9` of the runner leaves a stale session at GitHub, so the restarted
 listener logs "A session for this runner already exists" and retries every 30

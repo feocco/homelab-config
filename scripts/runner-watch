@@ -92,10 +92,20 @@ def normalize_now(value: str | None) -> str:
     return current.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+TAG_PATTERN = re.compile(r"^rw-[A-Za-z0-9._-]+$")
+
+
 def incident_tag(key: str, opened_at: str) -> str:
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", key).strip("-")
     stamp = re.sub(r"[^0-9TZ]", "", opened_at)
     return f"rw-{slug}-{stamp}"
+
+
+def require_incident_tag(tag: str) -> str:
+    """Tags are used as state filenames; only the shape incident_tag produces is safe."""
+    if not isinstance(tag, str) or TAG_PATTERN.fullmatch(tag) is None:
+        die(f"incident tag is not a safe runner-watch tag: {tag!r}")
+    return tag
 
 
 def make_incident(key: str, title: str, message: str, url: str, opened_at: str) -> dict[str, str]:
@@ -807,6 +817,7 @@ def command_peer_incident(args: argparse.Namespace) -> int:
     incident = peer_incident(state, args.peer_name)
     if incident is None:
         return 0
+    require_incident_tag(incident["tag"])
     if args.format == "lines":
         for field in ("tag", "title", "message", "url"):
             print(" ".join(incident[field].split()))

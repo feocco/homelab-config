@@ -40,7 +40,7 @@ MAX_ATTEMPTS="${MAX_ATTEMPTS:-3}"
 COOLDOWN_SECONDS="${COOLDOWN_SECONDS:-1200}"
 PYTHON_MODE="${PYTHON_MODE:-local}"
 PYTHON_BIN="${PYTHON_BIN:-/usr/bin/python3}"
-PYTHON_IMAGE="${PYTHON_IMAGE:-python:3.12-slim}"
+PYTHON_IMAGE="${PYTHON_IMAGE:-python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016}"
 DOCKER_BIN="${DOCKER_BIN:-/usr/local/bin/docker}"
 SSH_BIN="${SSH_BIN:-ssh}"
 STATE_URL="${STATE_URL:-}"
@@ -118,8 +118,21 @@ if [ "$status" -ne 0 ]; then
   exit 1
 fi
 
+# Restart floor survives an incident ending, so a flap cannot reset the
+# 3-attempt cap or the 20-minute cooldown and page Joe again.
+FLOOR="$STATE_DIR/restart-floor"
+GAVEUP="$STATE_DIR/gaveup"
+now=$(date +%s)
+count=0
+last=0
+if [ -f "$FLOOR" ]; then
+  read -r count last < "$FLOOR" || true
+fi
+
 if [ -z "$incident" ]; then
-  rm -f "$STATE_DIR"/*.attempts "$STATE_DIR"/*.gaveup 2>/dev/null
+  if [ -f "$FLOOR" ] && [ $((now - last)) -ge "$COOLDOWN_SECONDS" ]; then
+    rm -f "$FLOOR" "$GAVEUP"
+  fi
   exit 0
 fi
 
@@ -127,27 +140,28 @@ tag=$(printf '%s\n' "$incident" | sed -n 1p)
 title=$(printf '%s\n' "$incident" | sed -n 2p)
 message=$(printf '%s\n' "$incident" | sed -n 3p)
 url=$(printf '%s\n' "$incident" | sed -n 4p)
+# peer-incident already rejected a bad tag; this is the last fence before a filename.
+if ! printf '%s' "$tag" | grep -qxE 'rw-[A-Za-z0-9._-]+'; then
+  log "invalid incident tag; refusing to run"
+  exit 1
+fi
 log "peer runner $PEER_NAME is offline (incident $tag)"
 
-if [ -n "$url" ]; then
-  rw notify-once --notify-url "$NOTIFY_URL" --tag "$tag" --title "$title" --message "$message" --url "$url" || log "alert not sent; will retry"
-else
-  notify "$tag" "$title" "$message" || log "alert not sent; will retry"
+# A new incident tag from a flap should not page Joe again; he already got
+# the first alert (and any restart or gave-up follow-ups) in this floor window.
+if [ "$count" -eq 0 ]; then
+  if [ -n "$url" ]; then
+    rw notify-once --notify-url "$NOTIFY_URL" --tag "$tag" --title "$title" --message "$message" --url "$url" || log "alert not sent; will retry"
+  else
+    notify "$tag" "$title" "$message" || log "alert not sent; will retry"
+  fi
 fi
-
-attempt_file="$STATE_DIR/$tag.attempts"
-count=0
-last=0
-if [ -f "$attempt_file" ]; then
-  read -r count last < "$attempt_file" || true
-fi
-now=$(date +%s)
 
 if [ "$count" -ge "$MAX_ATTEMPTS" ]; then
-  if [ ! -f "$STATE_DIR/$tag.gaveup" ]; then
+  if [ ! -f "$GAVEUP" ]; then
     notify "$tag-gave-up" "Runner still offline: $PEER_NAME" \
       "$count restart attempts did not bring $PEER_NAME back. It needs a look." \
-      && : > "$STATE_DIR/$tag.gaveup"
+      && : > "$GAVEUP"
   fi
   log "gave up after $count attempts"
   exit 0
@@ -160,7 +174,7 @@ fi
 
 attempt=$((count + 1))
 # Record the attempt first, so a crash here cannot turn into a restart loop.
-printf '%s %s\n' "$attempt" "$now" > "$attempt_file"
+printf '%s %s\n' "$attempt" "$now" > "$FLOOR"
 
 : "${PEER_SSH:?watchdog.conf must set PEER_SSH}"
 : "${SSH_KEY:?watchdog.conf must set SSH_KEY}"
