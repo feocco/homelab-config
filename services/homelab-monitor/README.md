@@ -74,3 +74,24 @@ the Compose stack. That script installs Homebrew `node_exporter`, writes
 `--web.listen-address=127.0.0.1:9100`, restarts the brew service, and verifies
 the `/metrics` endpoint. Prometheus scrapes it from inside Docker through
 `host.docker.internal:9100`.
+
+## Grafana sign-in
+
+Authentik is the only interactive login for Grafana
+(`https://grafana.home.feocco.com`). Grafana is an OIDC client of the
+`Grafana` application in `services/authentik/blueprints/60-grafana-oidc.yaml`.
+Only the `homelab-owners` group may sign in, and it maps to Grafana Server
+Admin. A user outside the group gets no role and Grafana refuses the login.
+
+- Grafana's own login form is off and `/login` redirects to Authentik. There
+  is no local browser break-glass.
+- The local `admin` account stays only as a non-interactive credential
+  (`GRAFANA_ADMIN_PASSWORD`, an Actions secret) for HTTP basic on `/api/*`,
+  which `scripts/check-macmini-monitor-health` uses. Provisioned dashboards,
+  alert rules and the phone contact point do not use it.
+- `/api/health` stays anonymous for the health probes.
+- The OIDC client id and secret live once in the private overlay
+  `~/homelab-private-config/macmini/shared.env` as `GRAFANA_OIDC_CLIENT_ID` and
+  `GRAFANA_OIDC_CLIENT_SECRET`. The repo declares the empty keys for
+  `authentik` and `homelab-monitor`. Rotate the pair in the overlay, then
+  redeploy both services.
