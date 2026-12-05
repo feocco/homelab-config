@@ -145,7 +145,11 @@
   production host, then run strict config and live validation.
 - Homepage display metadata belongs in optional flat `dashboard_*` fields in
   each service `ops.yaml`. External/manual links belong in
-  `services/homepage/manual-links.yaml`.
+  `services/homepage/manual-links.yaml`. Keep `dashboard_icon` as a short
+  name (`github.png`, `mdi-nas`). The generator rewrites those to
+  `/icons/...` paths served from `services/homepage/icons/`. Do not point
+  tiles at the jsDelivr dashboard-icons CDN. After changing icons, run
+  `./scripts/check-dashboard-icons` (also part of `test-deploy-tooling`).
 - Dashboard-visible Mac mini `Runtime Services` should follow the backend app
   service card convention: expose `GET /health`, declare `http_port`,
   `port_env`, `health_path`, `live_base_url`, `tailnet: true`, and

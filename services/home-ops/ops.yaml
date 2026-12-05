@@ -22,3 +22,4 @@ route_dns: unifi
 dashboard_name: Home Ops
 dashboard_group: Runtime Services
 dashboard_description: Household maintenance inbox (MOCK Home Assistant until a read token exists)
+dashboard_icon: mdi-clipboard-text

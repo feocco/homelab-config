@@ -717,13 +717,33 @@ def homepage_site_monitor(row: dict[str, Any]) -> str:
     return f"http://host.docker.internal:{port}{path}"
 
 
+def homepage_icon(icon: str) -> str:
+    """Map a catalog icon name to a same-origin Homepage path.
+
+    Homepage v1.13.2 loads bare names such as github.png from
+    cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons. That repo is over 1 GB,
+    past jsDelivr's 50 MB package limit, so the CDN often returns 403 and the
+    tile shows a broken image. Icons are vendored under
+    services/homepage/icons/ and served from /icons/.
+    """
+    value = (icon or "").strip()
+    if not value:
+        return ""
+    if value.startswith(("http://", "https://", "/")):
+        return value
+    if value.startswith(("mdi-", "si-")) and "." not in value:
+        return f"/icons/{value}.svg"
+    return f"/icons/{value}"
+
+
 def homepage_item(name: str, href: str, description: str, icon: str, site_monitor: str = "") -> list[str]:
     lines = [f"    - {yaml_scalar(name)}:"]
     lines.append(f"        href: {yaml_scalar(href)}")
     if description:
         lines.append(f"        description: {yaml_scalar(description)}")
-    if icon:
-        lines.append(f"        icon: {yaml_scalar(icon)}")
+    local_icon = homepage_icon(icon)
+    if local_icon:
+        lines.append(f"        icon: {yaml_scalar(local_icon)}")
     if site_monitor:
         lines.append(f"        siteMonitor: {yaml_scalar(site_monitor)}")
     return lines

@@ -1,83 +1,206 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env python3
+"""Check that every Homepage tile icon will actually render.
 
-# Network check: every icon Homepage will render must actually resolve upstream.
-# Kept out of test-deploy-tooling because it needs the public CDNs; run it after
-# changing dashboard_icon fields or manual-links.yaml icons.
+Homepage v1.13.2 resolves bare names such as github.png from
+https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/github.png.
+That GitHub repo is over 1 GB. jsDelivr's package limit is 50 MB, so a GET
+often returns 403 ("Package size exceeded the configured limit of 50 MB")
+even when HEAD returns 200. The old check used HEAD only and was not wired
+into CI, so broken icons reached the live front door.
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+Icons are vendored under services/homepage/icons/ and served same-origin
+from /icons/. This check is offline: it inspects the generated config, the
+vendored files, and the compose mount. It does not trust HEAD.
+"""
+from __future__ import annotations
 
-generated="$(mktemp -d)"
-trap 'rm -rf "${generated}"' EXIT
-"${REPO_DIR}/scripts/generate-homepage-config" --output "${generated}" >/dev/null
-
-python3 - "${generated}/services.yaml" <<'PY'
+import argparse
 import json
 import pathlib
+import re
+import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 
-# Mirrors Homepage's own icon resolution (src/components/resolvedicon.jsx).
-MDI = "https://cdn.jsdelivr.net/npm/@mdi/svg@latest/svg/{name}.svg"
-SIMPLE = "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/{name}.svg"
-SELFHST = "https://cdn.jsdelivr.net/gh/selfhst/icons/{ext}/{name}.{ext}"
-DASHBOARD = "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/{ext}/{name}"
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+FORBIDDEN_CDN = re.compile(
+    r"cdn\.jsdelivr\.net/gh/(homarr-labs/dashboard-icons|walkxcode/dashboard-icons)",
+    re.I,
+)
+LOCAL_ICON = re.compile(r"^/icons/([^/][A-Za-z0-9._-]*)$")
 
 
 def clean(value: str) -> str:
+    value = value.strip()
     if value.startswith('"') and value.endswith('"'):
         return json.loads(value)
+    if value.startswith("'") and value.endswith("'"):
+        return value[1:-1]
     return value
 
 
-def icon_url(icon: str) -> str:
-    if icon.startswith(("http://", "https://")):
-        return icon
-    if icon.startswith("mdi-"):
-        return MDI.format(name=icon[4:])
-    if icon.startswith("si-"):
-        return SIMPLE.format(name=icon[3:])
-    if icon.startswith("sh-"):
-        name = icon[3:]
-        ext = name.rsplit(".", 1)[1] if "." in name else "svg"
-        return SELFHST.format(ext=ext, name=name.rsplit(".", 1)[0])
-    ext = icon.rsplit(".", 1)[1] if "." in icon else "png"
-    return DASHBOARD.format(ext=ext, name=icon)
+def parse_cards(text: str) -> list[dict[str, str | None]]:
+    cards: list[dict[str, str | None]] = []
+    current: dict[str, str | None] | None = None
+    for raw in text.splitlines():
+        if raw.startswith("    - "):
+            if current is not None:
+                cards.append(current)
+            name = clean(raw.split("- ", 1)[1].rstrip(":"))
+            current = {"name": name, "icon": None, "href": None}
+            continue
+        if current is None:
+            continue
+        stripped = raw.strip()
+        if stripped.startswith("icon:"):
+            current["icon"] = clean(stripped.split(":", 1)[1])
+        elif stripped.startswith("href:"):
+            current["href"] = clean(stripped.split(":", 1)[1])
+    if current is not None:
+        cards.append(current)
+    return cards
 
 
-icons: dict[str, list[str]] = {}
-current = ""
-for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
-    if line.startswith("    - "):
-        current = clean(line.split("- ", 1)[1].rstrip(":"))
-        continue
-    stripped = line.strip()
-    if current and stripped.startswith("icon:"):
-        icons.setdefault(clean(stripped.split(":", 1)[1].strip()), []).append(current)
+def is_valid_image(path: pathlib.Path) -> str | None:
+    data = path.read_bytes()
+    if not data:
+        return "empty file"
+    if path.suffix.lower() == ".png":
+        if data[:8] != PNG_MAGIC:
+            return "not a PNG"
+        return None
+    if path.suffix.lower() == ".svg":
+        if b"<svg" not in data:
+            return "not an SVG"
+        return None
+    if path.suffix.lower() == ".webp" and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return None
+    return f"unsupported icon type {path.suffix}"
 
-failures = []
-for icon in sorted(icons):
-    if icon.startswith("/"):
-        # Local icons need a /app/public/icons mount; there is none today.
-        failures.append((icon, icons[icon], "local icon path with no mounted icons volume"))
-        continue
-    url = icon_url(icon)
-    request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "homelab-icon-check"})
+
+def compose_has_icons_mount(compose_text: str) -> bool:
+    compact = re.sub(r"\s+", "", compose_text)
+    return "./icons:/app/public/icons" in compact
+
+
+def get_image(url: str, timeout: int = 15) -> str | None:
+    """GET an icon URL. HEAD is not used: jsDelivr can HEAD 200 and GET 403."""
+    request = urllib.request.Request(
+        url, method="GET", headers={"User-Agent": "homelab-icon-check"}
+    )
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read(256)
+            content_type = (response.headers.get("Content-Type") or "").lower()
             if response.status != 200:
-                failures.append((icon, icons[icon], f"HTTP {response.status}"))
+                return f"HTTP {response.status}"
+            if "image/" not in content_type and "svg" not in content_type:
+                return f"HTTP {response.status} with content-type {content_type or 'missing'}"
+            if not body:
+                return "empty body"
+            return None
     except urllib.error.HTTPError as error:
-        failures.append((icon, icons[icon], f"HTTP {error.code}"))
-    except Exception as error:  # noqa: BLE001 - network failures are the signal here
-        failures.append((icon, icons[icon], str(error)))
+        hint = error.read(200).decode("utf-8", "replace")
+        return f"HTTP {error.code}: {hint.strip() or error.reason}"
+    except Exception as error:  # noqa: BLE001 - network failures are the signal
+        return str(error)
 
-print(f"Checked {len(icons)} distinct icons across the generated Homepage config.")
-if failures:
-    print("\nUnresolvable icons:", file=sys.stderr)
-    for icon, cards, reason in failures:
-        print(f"  {icon} ({reason}) used by: {', '.join(sorted(cards))}", file=sys.stderr)
-    raise SystemExit(1)
-print("All icons resolve.")
-PY
+
+def check_icon(icon: str, icons_dir: pathlib.Path) -> str | None:
+    if FORBIDDEN_CDN.search(icon):
+        return (
+            "jsDelivr dashboard-icons CDN (repo exceeds the 50 MB package "
+            "limit; GET often returns 403 even when HEAD is 200)"
+        )
+    match = LOCAL_ICON.fullmatch(icon)
+    if match:
+        path = icons_dir / match.group(1)
+        if not path.is_file():
+            return f"missing vendored file {path.name}"
+        return is_valid_image(path)
+    if icon.startswith(("http://", "https://")):
+        return get_image(icon)
+    if icon.startswith("/"):
+        return "local path is not a mounted /icons/ file"
+    return (
+        "not a same-origin /icons/ path; bare names resolve through the "
+        "jsDelivr dashboard-icons CDN, which 403s"
+    )
+
+
+def evaluate(
+    services_yaml: str,
+    icons_dir: pathlib.Path,
+    compose_text: str,
+) -> list[str]:
+    failures: list[str] = []
+    if not compose_has_icons_mount(compose_text):
+        failures.append(
+            "services/homepage/docker-compose.yml must mount "
+            "./icons:/app/public/icons so /icons/ is served"
+        )
+    cards = parse_cards(services_yaml)
+    if not cards:
+        failures.append("generated services.yaml has no service tiles")
+        return failures
+    for card in cards:
+        name = card["name"] or "(unnamed)"
+        icon = card["icon"]
+        if not icon:
+            failures.append(f"{name}: missing icon")
+            continue
+        reason = check_icon(icon, icons_dir)
+        if reason:
+            failures.append(f"{name}: {icon} ({reason})")
+    return failures
+
+
+def generate_services(repo: pathlib.Path) -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        output = pathlib.Path(tmp)
+        subprocess.run(
+            [str(repo / "scripts/generate-homepage-config"), "--output", str(output)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        return (output / "services.yaml").read_text()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--repo",
+        type=pathlib.Path,
+        default=pathlib.Path(__file__).resolve().parent.parent,
+    )
+    parser.add_argument("--services-yaml", type=pathlib.Path)
+    parser.add_argument("--icons-dir", type=pathlib.Path)
+    parser.add_argument("--compose-file", type=pathlib.Path)
+    args = parser.parse_args(argv)
+    repo = args.repo.resolve()
+    icons_dir = (args.icons_dir or (repo / "services/homepage/icons")).resolve()
+    compose_file = args.compose_file or (repo / "services/homepage/docker-compose.yml")
+    services_yaml = (
+        args.services_yaml.read_text()
+        if args.services_yaml
+        else generate_services(repo)
+    )
+    failures = evaluate(services_yaml, icons_dir, compose_file.read_text())
+    cards = parse_cards(services_yaml)
+    print(
+        f"Checked {len(cards)} Homepage tiles against {icons_dir} "
+        f"({sum(1 for c in cards if c['icon'])} icons)."
+    )
+    if failures:
+        print("\nUnresolvable or missing icons:", file=sys.stderr)
+        for failure in failures:
+            print(f"  {failure}", file=sys.stderr)
+        return 1
+    print("All icons are vendored local files that will render.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
