@@ -364,6 +364,8 @@ groups:
                 type: prometheus
                 uid: prometheus
               editorMode: code
+              # Names are the macmini containers of ops.yaml monitoring, plus
+              # homelab-monitor's own containers. check-blackbox-targets rejects drift.
               expr: changes(homelab_docker_container_start_time_seconds{name=~"plant-monitor|homelab-functions|hass-janitor|homelab-log-watcher|homelab-sre-agent|hello-nas|homepage|mealie-planner|instacart-history-service|pirate-radio|pirate-radio-postgres|authentik-server|authentik-worker|authentik-postgres|laundry-monitor|bedtime|homebox|waiting|fleet-catchup|homelab-monitor-(prometheus|grafana|blackbox-exporter|openai-cost-exporter|docker-stats-exporter)"}[15m]) > 0
               instant: true
               intervalMs: 1000

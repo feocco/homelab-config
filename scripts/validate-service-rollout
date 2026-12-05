@@ -27,7 +27,7 @@ except ImportError:  # Python < 3.9; NAS runner image is Python 3.8
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR / "lib"))
-from homelab_catalog import parse_simple_yaml  # noqa: E402
+from homelab_catalog import monitor_proof_queries, parse_simple_yaml  # noqa: E402
 
 
 REQUIRED_FIELDS = {
@@ -288,8 +288,11 @@ def rules_reference_containers(path: pathlib.Path, containers: list[str]) -> boo
     return all(container in text for container in containers)
 
 
-def monitor_script_references(path: pathlib.Path, containers: list[str]) -> bool:
+def monitor_script_references(path: pathlib.Path, containers: list[str], base_dir: pathlib.Path) -> bool:
     text = path.read_text() if path.exists() else ""
+    if "monitor_proof_queries" in text:
+        rendered = "\n".join(monitor_proof_queries(base_dir))
+        return all(container in rendered for container in containers)
     return all(container in text for container in containers)
 
 
@@ -1054,7 +1057,7 @@ class Validator:
             monitor_script = self.base_dir / "scripts/check-macmini-monitor-health"
             if self.host != "macmini":
                 self.pass_("monitoring/SRE", "Monitor-health script check is Mac mini only; skipping for host")
-            elif monitor_script_references(monitor_script, containers):
+            elif monitor_script_references(monitor_script, containers, self.base_dir):
                 self.pass_("monitoring/SRE", "Monitor-health script checks manifest containers")
             else:
                 self.fail("monitoring/SRE", "Monitor-health script does not check manifest containers")

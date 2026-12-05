@@ -355,6 +355,101 @@ def health_url_for(row: dict[str, Any]) -> str:
     return append_url_path(base_url, health_path)
 
 
+def ops_monitored_rows(base_dir: pathlib.Path) -> list[dict[str, Any]]:
+    """Enabled rows whose ops.yaml monitoring field is on for that host.
+
+    The catalog row flag `monitoring` is also true when Prometheus already
+    lists the service. Probe and restart proof lists follow the ops.yaml
+    field only, so they do not copy the Prometheus file back onto itself.
+    """
+    manifests = service_manifests(base_dir)
+    selected: list[dict[str, Any]] = []
+    for row in build_catalog(base_dir)["services"]:
+        if row.get("enabled") is not True:
+            continue
+        manifest = manifests.get(str(row["service"]), {})
+        if host_scoped_enabled(manifest, "monitoring", str(row["host"])):
+            selected.append(row)
+    return selected
+
+
+def blackbox_target_url(row: dict[str, Any]) -> str:
+    """Mac mini blackbox URL from http_port and health_path.
+
+    Prometheus reaches Mac services through host.docker.internal. Other
+    hosts are not derived here: their probes use bind addresses and paths
+    that ops.yaml monitoring and health fields do not carry.
+    """
+    health = str(row.get("health_path") or "")
+    port = row.get("http_port")
+    if not health or not isinstance(port, int) or row.get("host") != "macmini":
+        return ""
+    if not health.startswith("/"):
+        health = f"/{health}"
+    return f"http://host.docker.internal:{port}{health}"
+
+
+def declared_blackbox_targets(base_dir: pathlib.Path) -> list[tuple[str, str, str]]:
+    targets: list[tuple[str, str, str]] = []
+    for row in ops_monitored_rows(base_dir):
+        url = blackbox_target_url(row)
+        if not url:
+            continue
+        targets.append((str(row["service"]), str(row["host"]), url))
+    return targets
+
+
+def monitor_proof_queries(base_dir: pathlib.Path) -> list[str]:
+    """PromQL for the Mac mini monitor-health check, from ops.yaml."""
+    queries: list[str] = []
+    seen: set[str] = set()
+    for row in ops_monitored_rows(base_dir):
+        if row.get("host") != "macmini":
+            continue
+        if blackbox_target_url(row):
+            query = f'probe_success{{job="blackbox-http",service="{row["service"]}"}}'
+            if query not in seen:
+                queries.append(query)
+                seen.add(query)
+        for container in row.get("containers") or []:
+            query = f'homelab_docker_container_start_time_seconds{{name="{container}"}}'
+            if query not in seen:
+                queries.append(query)
+                seen.add(query)
+    return queries
+
+
+def restart_alert_containers(base_dir: pathlib.Path) -> list[str]:
+    """Containers in the Grafana restart alert.
+
+    Ops-monitored Mac mini containers, plus homelab-monitor's own containers.
+    The monitor's ops.yaml monitoring field is false; the alert still names
+    the stack that emits the metric.
+    """
+    names: list[str] = []
+    seen: set[str] = set()
+
+    def add(container: str) -> None:
+        if container not in seen:
+            seen.add(container)
+            names.append(container)
+
+    for row in ops_monitored_rows(base_dir):
+        if row.get("host") != "macmini":
+            continue
+        for container in row.get("containers") or []:
+            add(str(container))
+    for row in build_catalog(base_dir)["services"]:
+        if (
+            row.get("service") == "homelab-monitor"
+            and row.get("host") == "macmini"
+            and row.get("enabled") is True
+        ):
+            for container in row.get("containers") or []:
+                add(str(container))
+    return names
+
+
 def service_docs_url(service: str, host: str, manifest: dict[str, Any]) -> str:
     docs_path = manifest_value(manifest, "docs_path")
     if not docs_path:

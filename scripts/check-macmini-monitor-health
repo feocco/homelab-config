@@ -102,41 +102,24 @@ if [[ -n "${GRAFANA_ADMIN_PASSWORD:-}" ]]; then
   check_promql 'openai_cost_usd'
   check_promql 'node_cpu_seconds_total'
   check_promql 'homelab_docker_container_memory_usage_bytes'
-  check_promql 'probe_success{job="blackbox-http",service="homepage"}'
-  check_promql 'homelab_docker_container_start_time_seconds{name="homepage"}'
-  check_promql 'probe_success{job="blackbox-http",service="hello-nas"}'
-  check_promql 'homelab_docker_container_start_time_seconds{name="hello-nas"}'
-  check_promql 'probe_success{job="blackbox-http",service="plant-monitor"}'
-  check_promql 'homelab_docker_container_start_time_seconds{name="plant-monitor"}'
-  check_promql 'probe_success{job="blackbox-http",service="homelab-functions"}'
-  check_promql 'homelab_docker_container_start_time_seconds{name="homelab-functions"}'
-  check_promql 'probe_success{job="blackbox-http",service="hass-janitor"}'
-  check_promql 'homelab_docker_container_start_time_seconds{name="hass-janitor"}'
-  check_promql 'probe_success{job="blackbox-http",service="homelab-log-watcher"}'
-  check_promql 'homelab_docker_container_start_time_seconds{name="homelab-log-watcher"}'
-  check_promql 'probe_success{job="blackbox-http",service="homelab-sre-agent"}'
-  check_promql 'homelab_docker_container_start_time_seconds{name="homelab-sre-agent"}'
-  check_promql 'probe_success{job="blackbox-http",service="mealie-planner"}'
-  check_promql 'homelab_docker_container_start_time_seconds{name="mealie-planner"}'
-  check_promql 'probe_success{job="blackbox-http",service="bedtime"}'
-  check_promql 'homelab_docker_container_start_time_seconds{name="bedtime"}'
-  check_promql 'probe_success{job="blackbox-http",service="homebox"}'
-  check_promql 'homelab_docker_container_start_time_seconds{name="homebox"}'
-  check_promql 'probe_success{job="blackbox-http",service="waiting"}'
-  check_promql 'homelab_docker_container_start_time_seconds{name="waiting"}'
-  check_promql 'probe_success{job="blackbox-http",service="fleet-catchup"}'
-  check_promql 'homelab_docker_container_start_time_seconds{name="fleet-catchup"}'
-  check_promql 'probe_success{job="blackbox-http",service="instacart-history-service"}'
-  check_promql 'homelab_docker_container_start_time_seconds{name="instacart-history-service"}'
-  check_promql 'probe_success{job="blackbox-http",service="laundry-monitor"}'
-  check_promql 'homelab_docker_container_start_time_seconds{name="laundry-monitor"}'
-  check_promql 'probe_success{job="blackbox-http",service="pirate-radio"}'
-  check_promql 'homelab_docker_container_start_time_seconds{name="pirate-radio"}'
-  check_promql 'homelab_docker_container_start_time_seconds{name="pirate-radio-postgres"}'
-  check_promql 'probe_success{job="blackbox-http",service="authentik"}'
-  check_promql 'homelab_docker_container_start_time_seconds{name="authentik-server"}'
-  check_promql 'homelab_docker_container_start_time_seconds{name="authentik-worker"}'
-  check_promql 'homelab_docker_container_start_time_seconds{name="authentik-postgres"}'
+  repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  queries_file="$(mktemp)"
+  PYTHONPATH="${repo_root}/scripts/lib${PYTHONPATH:+:${PYTHONPATH}}" \
+    python3 - "${repo_root}" >"${queries_file}" <<'PY'
+import pathlib
+import sys
+
+from homelab_catalog import monitor_proof_queries
+
+queries = monitor_proof_queries(pathlib.Path(sys.argv[1]))
+if queries:
+    sys.stdout.write("\n".join(queries) + "\n")
+PY
+  while IFS= read -r query; do
+    [[ -n "${query}" ]] || continue
+    check_promql "${query}"
+  done <"${queries_file}"
+  rm -f "${queries_file}"
 else
   echo "Skipping Prometheus API checks; set GRAFANA_ADMIN_PASSWORD or keep ${ENV_FILE} populated."
 fi

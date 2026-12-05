@@ -233,16 +233,6 @@ rules_text = rules_text.replace(
 )
 rules.write_text(rules_text)
 
-monitor_health = base / "scripts/check-macmini-monitor-health"
-monitor_health.write_text(monitor_health.read_text().replace(
-    "  check_promql 'probe_success{job=\"blackbox-http\",service=\"laundry-monitor\"}'\n"
-    "  check_promql 'homelab_docker_container_start_time_seconds{name=\"laundry-monitor\"}'\n",
-    "  check_promql 'probe_success{job=\"blackbox-http\",service=\"laundry-monitor\"}'\n"
-    "  check_promql 'homelab_docker_container_start_time_seconds{name=\"laundry-monitor\"}'\n"
-    "  check_promql 'probe_success{job=\"blackbox-http\",service=\"validator-demo\"}'\n"
-    "  check_promql 'homelab_docker_container_start_time_seconds{name=\"validator-demo\"}'\n",
-))
-
 sre = base / "services/homelab-sre-agent/config/services.yaml"
 sre.write_text(sre.read_text().rstrip() + """
 
