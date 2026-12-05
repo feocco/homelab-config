@@ -12,7 +12,9 @@ showcase.
 ```text
 hosts/
   nasfeo/services.yaml
+  nasfeo/retired-services.yaml
   macmini/services.yaml
+  macmini/retired-services.yaml
 services/
   <service>/
     docker-compose.yml
@@ -49,9 +51,21 @@ docs/
 ./scripts/list-homelab-services --host macmini
 ./scripts/generate-service-catalog --format json
 ./scripts/homelab-deploy --host macmini --list
+./scripts/homelab-deploy --host macmini --list-retired
+./scripts/homelab-deploy --host macmini --stop-removed --dry-run
 ./scripts/homelab-deploy --host macmini <service> --dry-run
 ./scripts/redeploy-image --host macmini <service>
 ```
+
+`hosts/<host>/retired-services.yaml` lists stacks that already left the host
+catalog but may still have a leftover runtime checkout or container. The
+catalog SHA diff only sees services removed in the current deploy, so leftovers
+from earlier commits stay here. `--stop-removed` (and the regular `--all` /
+`--changed` deploys) compose-down those leftovers. Leftover runtime files
+(including `.env`, `user-data/`, and `data/`) are left in place until the
+runtime sync protect list is widened; #138 showed those paths can otherwise
+be deleted. A name that is still enabled in `services.yaml` is ignored. This
+does not stop other off-catalog containers that are not listed.
 
 Inventory and domain map: `docs/source-of-truth.md`.  
 API card conventions: `docs/service-api-conventions.md`.  
