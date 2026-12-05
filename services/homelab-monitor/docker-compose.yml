@@ -36,6 +36,31 @@ services:
       GF_DATE_FORMATS_DEFAULT_TIMEZONE: ${TZ:-America/New_York}
       GF_UNIFIED_ALERTING_ENABLED: "true"
       GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      # Authentik is the only interactive login. The local admin stays as the
+      # non-interactive credential for provisioning and the monitor-health
+      # script (HTTP basic on /api/*); the browser login form is off.
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_BASIC_ENABLED: "true"
+      GF_AUTH_GENERIC_OAUTH_ENABLED: "true"
+      GF_AUTH_GENERIC_OAUTH_NAME: Authentik
+      GF_AUTH_GENERIC_OAUTH_AUTO_LOGIN: "true"
+      GF_AUTH_GENERIC_OAUTH_CLIENT_ID: ${GRAFANA_OIDC_CLIENT_ID}
+      GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET: ${GRAFANA_OIDC_CLIENT_SECRET}
+      GF_AUTH_GENERIC_OAUTH_SCOPES: openid profile email groups
+      GF_AUTH_GENERIC_OAUTH_USE_PKCE: "true"
+      GF_AUTH_GENERIC_OAUTH_AUTH_URL: https://auth.home.feocco.com/application/o/authorize/
+      GF_AUTH_GENERIC_OAUTH_TOKEN_URL: https://auth.home.feocco.com/application/o/token/
+      GF_AUTH_GENERIC_OAUTH_API_URL: https://auth.home.feocco.com/application/o/userinfo/
+      GF_AUTH_GENERIC_OAUTH_SIGNOUT_REDIRECT_URL: https://auth.home.feocco.com/application/o/grafana/end-session/
+      GF_AUTH_GENERIC_OAUTH_LOGIN_ATTRIBUTE_PATH: preferred_username
+      GF_AUTH_GENERIC_OAUTH_NAME_ATTRIBUTE_PATH: name
+      GF_AUTH_GENERIC_OAUTH_EMAIL_ATTRIBUTE_NAME: email
+      GF_AUTH_GENERIC_OAUTH_GROUPS_ATTRIBUTE_PATH: groups
+      GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH: "contains(groups[*], 'homelab-owners') && 'GrafanaAdmin' || ''"
+      GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_STRICT: "true"
+      GF_AUTH_GENERIC_OAUTH_ALLOW_ASSIGN_GRAFANA_ADMIN: "true"
+    extra_hosts:
+      - "auth.home.feocco.com:host-gateway"
     ports:
       - "${HOST_BIND_ADDR:-127.0.0.1}:${GRAFANA_HTTP_PORT:-3000}:3000"
     volumes:
