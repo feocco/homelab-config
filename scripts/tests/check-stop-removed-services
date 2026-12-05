@@ -85,4 +85,123 @@ else
   echo "ok list-removed is empty when the catalog is unchanged"
 fi
 
+
+# --- retired leftovers already gone from the catalog SHA diff ---
+retired_repo="${tmp}/retired-repo"
+mkdir -p "${retired_repo}/hosts/macmini" "${retired_repo}/scripts"
+cat >"${retired_repo}/hosts/macmini/services.yaml" <<'YML'
+host:
+  name: macmini
+  deploy_base_dir: /tmp/does-not-matter
+
+services:
+  keep:
+    path: services/keep
+    enabled: true
+YML
+cat >"${retired_repo}/hosts/macmini/retired-services.yaml" <<'YML'
+services:
+  - leftover
+  - keep
+YML
+git -C "${retired_repo}" init -q -b main
+git -C "${retired_repo}" -c user.name=t -c user.email=t@example.com add -A
+git -C "${retired_repo}" -c user.name=t -c user.email=t@example.com commit -qm base
+retired_sha="$(git -C "${retired_repo}" rev-parse HEAD)"
+
+runtime="${tmp}/retired-runtime"
+mkdir -p "${runtime}/services/leftover" \
+  "${runtime}/hosts/macmini" \
+  "${runtime}/.homelab-deploy-state/macmini"
+echo 'services: { leftover: { image: public.example/leftover:1 } }' > "${runtime}/services/leftover/docker-compose.yml"
+echo 'HOST_BIND_ADDR=127.0.0.1' > "${runtime}/hosts/macmini/leftover.env.config"
+echo '{"service":"leftover"}' > "${runtime}/.homelab-deploy-state/macmini/leftover.json"
+# A symlink must not be removed.
+ln -s /tmp "${runtime}/services/leftover-link" 2>/dev/null || true
+
+got_retired="$(
+  "${DEPLOY}" --host macmini --list-retired --base-dir "${retired_repo}" --deploy-base-dir "${runtime}" 2>"${tmp}/retired-stderr"
+)"
+# "keep" is still enabled, so only leftover should be listed.
+if [[ "${got_retired}" != "leftover" ]]; then
+  echo "FAIL list-retired: expected 'leftover', got '${got_retired}'"
+  fail=1
+else
+  echo "ok list-retired reports leftover and ignores still-enabled keep"
+fi
+if ! grep -q 'Ignoring retired-services entries still enabled on macmini: keep' "${tmp}/retired-stderr"; then
+  echo "FAIL list-retired should warn about still-enabled keep, stderr=$(cat "${tmp}/retired-stderr")"
+  fail=1
+else
+  echo "ok list-retired warns when a retired name is still enabled"
+fi
+
+# SHA-diff list-removed stays empty on an unchanged catalog even with retired leftovers.
+got_sha="$(
+  BEFORE_SHA="${retired_sha}" AFTER_SHA="${retired_sha}" \
+    "${DEPLOY}" --host macmini --list-removed --base-dir "${retired_repo}" --deploy-base-dir "${runtime}"
+)"
+if [[ -n "${got_sha}" ]]; then
+  echo "FAIL list-removed should stay SHA-diff only, got '${got_sha}'"
+  fail=1
+else
+  echo "ok list-removed stays empty when the catalog SHA is unchanged"
+fi
+
+dry="$(
+  "${DEPLOY}" --host macmini --stop-removed --dry-run --base-dir "${retired_repo}" --deploy-base-dir "${runtime}" 2>"${tmp}/dry-stderr"
+)"
+if ! grep -q "DRY-RUN: would stop retired service leftover on macmini (${runtime}/services/leftover/docker-compose.yml)" <<<"${dry}"; then
+  echo "FAIL dry-run should stop retired leftover, got '${dry}'"
+  fail=1
+else
+  echo "ok stop-removed dry-run would compose-down the leftover"
+fi
+if ! grep -q "DRY-RUN: leaving leftover runtime files for leftover in place" <<<"${dry}"; then
+  echo "FAIL dry-run should leave leftover runtime files in place, got '${dry}'"
+  fail=1
+else
+  echo "ok stop-removed dry-run leaves leftover runtime files in place"
+fi
+if grep -q "would remove leftover" <<<"${dry}"; then
+  echo "FAIL dry-run must not delete leftover runtime files, got '${dry}'"
+  fail=1
+fi
+if [[ -d "${runtime}/services/leftover" && -f "${runtime}/hosts/macmini/leftover.env.config" ]]; then
+  echo "ok dry-run did not delete leftover files"
+else
+  echo "FAIL dry-run deleted leftover files"
+  fail=1
+fi
+
+# Keep must not appear in the stop dry-run.
+if grep -q ' keep' <<<"${dry}"; then
+  echo "FAIL dry-run must not stop still-enabled keep, got '${dry}'"
+  fail=1
+else
+  echo "ok stop-removed dry-run does not stop still-enabled keep"
+fi
+
+
+# Real catalog retired names for this repo.
+got_macmini="$(
+  "${DEPLOY}" --host macmini --list-retired --base-dir "${ROOT}" --deploy-base-dir "${tmp}/unused-runtime"
+)"
+want_macmini="$(printf '%s\n' dashy homarr)"
+if [[ "${got_macmini}" != "${want_macmini}" ]]; then
+  echo "FAIL real macmini list-retired: expected '${want_macmini}', got '${got_macmini}'"
+  fail=1
+else
+  echo "ok real catalog retired names include dashy and homarr on macmini"
+fi
+got_nasfeo="$(
+  "${DEPLOY}" --host nasfeo --list-retired --base-dir "${ROOT}" --deploy-base-dir "${tmp}/unused-runtime"
+)"
+if [[ "${got_nasfeo}" != "dashy-redirect" ]]; then
+  echo "FAIL real nasfeo list-retired: expected 'dashy-redirect', got '${got_nasfeo}'"
+  fail=1
+else
+  echo "ok real catalog retired names include dashy-redirect on nasfeo"
+fi
+
 exit "${fail}"
