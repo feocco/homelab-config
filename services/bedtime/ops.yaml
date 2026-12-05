@@ -19,7 +19,7 @@ route_exempt_reason: backend health endpoint only
 dashboard_name: Bedtime
 dashboard_group: Runtime Services
 dashboard_description: Home Assistant bedtime automation worker
-dashboard_icon: home-assistant.png
+dashboard_icon: mdi-weather-night
 dashboard_url: https://github.com/feocco/bedtime
 secrets:
   - HA_URL

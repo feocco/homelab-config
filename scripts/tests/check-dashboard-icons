@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "${REPO_DIR}/scripts/tests/lib-test-helpers"
+
+# The offline CI path: generated config, vendored files, compose mount.
+"${REPO_DIR}/scripts/check-dashboard-icons"
+
+python3 - "${REPO_DIR}" <<'PY'
+"""Fixture cases for the class of breaks the old check missed."""
+import http.server
+import pathlib
+import sys
+import threading
+from importlib.machinery import SourceFileLoader
+
+repo = pathlib.Path(sys.argv[1])
+check = SourceFileLoader(
+    "check_dashboard_icons",
+    str(repo / "scripts/check-dashboard-icons"),
+).load_module()
+
+icons_dir = repo / "services/homepage/icons"
+compose_ok = (repo / "services/homepage/docker-compose.yml").read_text()
+compose_missing = "services:\n  homepage:\n    volumes:\n      - ./config:/app/config\n"
+
+def cards(*lines: str) -> str:
+    out = ["- Group:"]
+    for line in lines:
+        out.append(line if line.startswith("    ") else f"    - {line}")
+    return "\n".join(out) + "\n"
+
+
+# Missing icon on a live tile must fail (Home Ops had none).
+failures = check.evaluate(
+    cards('"Home Ops":', "        href: https://example.com/docs"),
+    icons_dir,
+    compose_ok,
+)
+assert any("Home Ops: missing icon" in item for item in failures), failures
+
+# Bare dashboard-icons names must fail even if the vendored file exists.
+failures = check.evaluate(
+    cards("GitHub:", "        href: https://example.com/", "        icon: github.png"),
+    icons_dir,
+    compose_ok,
+)
+assert any("jsDelivr dashboard-icons CDN" in item or "not a same-origin" in item for item in failures), failures
+
+# Direct jsDelivr dashboard-icons URLs must fail without a network fetch.
+failures = check.evaluate(
+    cards(
+        "GitHub:",
+        "        href: https://example.com/",
+        "        icon: https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/github.png",
+    ),
+    icons_dir,
+    compose_ok,
+)
+assert any("50 MB package limit" in item for item in failures), failures
+
+# A claimed local icon with no file must fail.
+failures = check.evaluate(
+    cards(
+        "Ghost:",
+        "        href: https://example.com/",
+        "        icon: /icons/does-not-exist.png",
+    ),
+    icons_dir,
+    compose_ok,
+)
+assert any("missing vendored file" in item for item in failures), failures
+
+# Compose without the icons mount must fail even when files exist.
+failures = check.evaluate(
+    cards(
+        "GitHub:",
+        "        href: https://example.com/",
+        "        icon: /icons/github.png",
+    ),
+    icons_dir,
+    compose_missing,
+)
+assert any("must mount ./icons:/app/public/icons" in item for item in failures), failures
+
+# A valid local icon with the mount must pass.
+failures = check.evaluate(
+    cards(
+        "GitHub:",
+        "        href: https://example.com/",
+        "        icon: /icons/github.png",
+    ),
+    icons_dir,
+    compose_ok,
+)
+assert failures == [], failures
+
+# Bookmarks and layout groups must have vendored icons too.
+failures = check.evaluate(
+    cards(
+        "GitHub:",
+        "        href: https://example.com/",
+        "        icon: /icons/github.png",
+    ),
+    icons_dir,
+    compose_ok,
+    bookmarks_yaml="- Repositories:\n    - Actions:\n        - href: https://example.com/\n",
+    settings_yaml="layout:\n  Daily Ops:\n    style: row\n",
+)
+assert any("bookmark Actions: missing icon" in item for item in failures), failures
+assert any("group Daily Ops: missing icon" in item for item in failures), failures
+
+
+# GET, not HEAD: a server that HEADs 200 and GETs 403 must fail.
+class HeadOkGetForbidden(http.server.BaseHTTPRequestHandler):
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", "16")
+        self.end_headers()
+
+    def do_GET(self):
+        body = b"Package size exceeded the configured limit of 50 MB."
+        self.send_response(403)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):  # noqa: A003
+        return
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HeadOkGetForbidden)
+thread = threading.Thread(target=server.serve_forever, daemon=True)
+thread.start()
+try:
+    url = f"http://127.0.0.1:{server.server_address[1]}/google-cloud.png"
+    reason = check.get_image(url)
+    assert reason is not None, "GET 403 must not be treated as success"
+    assert "403" in reason, reason
+    failures = check.evaluate(
+        cards("GCP:", f"        href: https://example.com/", f"        icon: {url}"),
+        icons_dir,
+        compose_ok,
+    )
+    assert any("403" in item for item in failures), failures
+finally:
+    server.shutdown()
+    server.server_close()
+
+print("check-dashboard-icons fixtures passed")
+PY

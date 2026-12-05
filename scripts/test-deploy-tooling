@@ -136,6 +136,7 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-docs-site offline --offline
   run_check check-service-docs-migration offline --offline
   run_check check-homepage-catalog offline
+  run_check check-dashboard-icons offline
   run_check check-smoke-signal-config offline
   run_check check-forward-auth-host-pin offline
   run_check check-caddy-routes offline
