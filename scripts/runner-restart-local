@@ -10,7 +10,8 @@
 #
 # It refuses while a job is running, so a restart never kills a Deploy.
 # Exit 0: restarted and the listener is back. 1: restart failed or the
-# listener did not return. 4: refused because a job is running.
+# listener did not return. 4: refused because a job is running. 5: refused
+# because state/maintenance exists (touch it to pause restarts on purpose).
 #
 # Overrides, used by tests and by hosts with other names:
 #   RUNNER_LAUNCHD_LABEL  RUNNER_CONTAINER  RUNNER_DOCKER_BIN  RUNNER_WAIT_SECONDS
@@ -27,6 +28,12 @@ DOCKER="${RUNNER_DOCKER_BIN:-docker}"
 WAIT="${RUNNER_WAIT_SECONDS:-60}"
 
 say() { printf '%s\n' "$*"; }
+
+here=$(cd "$(dirname "$0")" && pwd)
+if [ -e "$here/state/maintenance" ]; then
+  say "refused: $here/state/maintenance exists"
+  exit 5
+fi
 
 wait_for() {
   # wait_for <command...>: poll once a second until it succeeds or WAIT passes.

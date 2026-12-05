@@ -12,7 +12,8 @@
 #   2. restarts the peer runner over ssh, with a key that can only run
 #      scripts/runner-restart-local,
 #   3. phones Joe the outcome.
-# It stops after MAX_ATTEMPTS and phones once that it gave up. The peer's own
+# It stops after MAX_ATTEMPTS and phones once that it gave up. Create
+# state/maintenance to pause the watchdog and the restarts it receives. The peer's own
 # watchdog restarts this host's runner the same way. The notify job needs the
 # Mac mini runner, so the NAS side is the one that tells Joe when it is down.
 #
@@ -51,8 +52,14 @@ log() { printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*"; }
 rw() {
   # One runner-watch call, with the broker token in its environment.
   if [ "$PYTHON_MODE" = docker ]; then
-    "$DOCKER_BIN" run --rm --network host --env-file "$ENV_FILE" \
-      -v "$DIR:/rw:ro" "$PYTHON_IMAGE" python /rw/runner-watch "$@"
+    if [ -n "$STATE_FILE" ]; then
+      # Fixture state for a drill: mount it where the container can read it.
+      "$DOCKER_BIN" run --rm --network host --env-file "$ENV_FILE" \
+        -v "$DIR:/rw:ro" -v "$(dirname "$STATE_FILE"):/rwstate:ro" "$PYTHON_IMAGE" python /rw/runner-watch "$@"
+    else
+      "$DOCKER_BIN" run --rm --network host --env-file "$ENV_FILE" \
+        -v "$DIR:/rw:ro" "$PYTHON_IMAGE" python /rw/runner-watch "$@"
+    fi
   else
     (
       set -a
@@ -79,8 +86,27 @@ fi
 
 [ "${1:-run}" = run ] || { echo "usage: runner-watchdog run" >&2; exit 2; }
 
+if [ -e "$STATE_DIR/maintenance" ]; then
+  log "paused: $STATE_DIR/maintenance exists"
+  exit 0
+fi
+
+# Docker's restart policy covers a crash and a reboot but not a container that
+# was stopped or killed by hand, so start this host's own runner container too.
+if [ -n "${LOCAL_CONTAINER:-}" ]; then
+  container_state=$("$DOCKER_BIN" inspect -f '{{.State.Status}}' "$LOCAL_CONTAINER" 2>/dev/null || echo missing)
+  case "$container_state" in
+    exited|created)
+      log "local runner container $LOCAL_CONTAINER is $container_state; starting it"
+      "$DOCKER_BIN" start "$LOCAL_CONTAINER" >/dev/null || log "docker start $LOCAL_CONTAINER failed"
+      ;;
+  esac
+fi
+
 if [ -n "$STATE_FILE" ]; then
-  incident=$(rw peer-incident --peer-name "$PEER_NAME" --state-file "$STATE_FILE" --format lines)
+  state_arg="$STATE_FILE"
+  [ "$PYTHON_MODE" = docker ] && state_arg="/rwstate/$(basename "$STATE_FILE")"
+  incident=$(rw peer-incident --peer-name "$PEER_NAME" --state-file "$state_arg" --format lines)
 elif [ -n "$STATE_URL" ]; then
   incident=$(rw peer-incident --peer-name "$PEER_NAME" --state-url "$STATE_URL" --format lines)
 else
@@ -141,15 +167,15 @@ printf '%s %s\n' "$attempt" "$now" > "$attempt_file"
 : "${KNOWN_HOSTS:?watchdog.conf must set KNOWN_HOSTS}"
 output=$("$SSH_BIN" -T -i "$SSH_KEY" \
   -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 \
-  -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN_HOSTS" \
-  "$PEER_SSH" 2>&1)
+  -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS" \
+  "$PEER_SSH" </dev/null 2>&1)
 rc=$?
 detail=$(printf '%s\n' "$output" | tail -n 1)
 log "restart attempt $attempt/$MAX_ATTEMPTS rc=$rc: $detail"
 
 case "$rc" in
-  0) result="$detail. GitHub should show it online within about 10 minutes." ;;
-  4) result="Refused, a job is running there: $detail" ;;
+  0) result="$detail. The Cleared alert follows once GitHub shows it online." ;;
+  4|5) result="Refused: $detail" ;;
   *) result="Restart failed (exit $rc): $detail" ;;
 esac
 notify "$tag-restart-$attempt" "Restart $attempt of $MAX_ATTEMPTS: $PEER_NAME" "$result" \

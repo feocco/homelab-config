@@ -163,7 +163,7 @@ Stop the old container manually after verifying the new host.
 
 ## Runner Watch
 
-`Runner watch` runs on a GitHub-hosted runner every 15 minutes. It records
+`Runner watch` runs on a GitHub-hosted runner every 5 minutes. It records
 offline self-hosted runners, an empty runner list, and Deploy jobs queued for
 15 minutes or longer on the orphan branch `runner-watch-state`.
 
@@ -180,30 +180,68 @@ the next detect run moves it to `resolved` on the state branch. The notify job
 then phones one `Cleared: ...` follow-up with how long it lasted, but only if
 Joe got the original alert. Resolved entries expire after 7 days.
 
-### Why there is no automatic restart yet
+### Automatic restart
 
-Runner watch alerts and reports the outcome. It does not restart a runner,
-because no job can reach the dead runner's host with the access that exists today:
+Three layers bring a runner back, from nearest to furthest:
 
-- The Mac mini runner is the launchd agent
-  `actions.runner.feocco-homelab-config.macmini-homelab` (user `maclab`). Only a
-  job on that Mac mini could kick it, and that job cannot run while the runner is
-  down. Its plist has `RunAtLoad` but no `KeepAlive`, so launchd does not bring
-  the runner back after the process exits.
-- The NAS runner is the `github-runner-homelab` container. A job on the Mac mini
-  has no SSH key or Docker context for the NAS, and the NAS runner cannot
-  restart itself while offline.
+1. **Local supervisor.** The Mac mini runner's LaunchAgent has `KeepAlive` and
+   `RunAtLoad`, so launchd restarts it after a crash and after a reboot. The NAS
+   runner container has `restart: unless-stopped`, so Docker restarts it when
+   the listener dies and after a reboot. Docker does not restart a container
+   that was stopped or killed by hand, so the NAS watchdog also runs
+   `docker start` on its own exited runner container.
+2. **Peer watchdog.** `scripts/runner-watchdog` runs every 5 minutes on both
+   hosts (launchd `com.feocco.runner-watchdog` on the Mac mini, DSM Task
+   Scheduler task `hl-runner-watchdog` on the NAS). It reads the public
+   `runner-watch-state` branch, so it needs no GitHub token. When the other
+   host's runner has an open offline incident it
+   1. phones Joe once through homelab-functions, using the incident's own
+      ledger tag, so it never doubles the `Runner watch notify` alert,
+   2. restarts that runner over ssh,
+   3. phones Joe the outcome (`Restart n of 3`).
+   It waits 20 minutes between attempts, stops after 3, and phones once that it
+   gave up. The NAS side matters most: `Runner watch notify` needs the Mac mini
+   runner, so when that runner is down the NAS is what tells Joe.
+3. **The restart key.** Each host trusts the other's watchdog key only with
+   `restrict,command="<install dir>/runner-restart-local"`, so the key can
+   restart that one runner and do nothing else. `runner-restart-local` takes no
+   arguments, refuses while a job is running (exit 4), and refuses while
+   `<install dir>/state/maintenance` exists (exit 5).
 
-Automatic restart needs one of these first (each is an audited-tier host
-change that needs a reviewed plan):
+Install dirs: `~/runner-watchdog` on the Mac mini, `/volume1/docker/runner-watchdog`
+on the NAS. Each has `watchdog.conf` (no secrets), `watchdog.env` (the
+homelab-functions token, mode 600, never in git), `watchdog_ed25519`, a pinned
+`known_hosts`, `state/` and `watchdog.log`.
 
-1. Mac mini: add `KeepAlive` (`SuccessfulExit` false) to the runner plist, then
-   reload that one launchd agent. This restarts the runner without any workflow.
-2. NAS: a restricted SSH key on the Mac mini whose forced command is only
-   `docker restart github-runner-homelab`, or a Portainer API token limited to
-   that container, stored as an Actions secret.
-3. A second notify job on the NAS runner, so an outage of the Mac mini runner
-   phones Joe instead of waiting for it to return.
+Install or update from a checkout of this repo, on the host:
+
+```bash
+# Mac mini (as maclab). Reloads the runner's LaunchAgent only if KeepAlive was missing.
+scripts/install-runner-watchdog macmini install --token-stdin   # token on stdin
+# NAS (as root, DSM 6.2).
+sudo scripts/install-runner-watchdog nasfeo install --token-stdin
+# Give each host the other's key. authorize-key runs on the host that receives it.
+scripts/install-runner-watchdog macmini public-key | ssh nas 'sudo scripts/install-runner-watchdog nasfeo authorize-key'
+sudo scripts/install-runner-watchdog nasfeo public-key | ssh macmini 'scripts/install-runner-watchdog macmini authorize-key'
+scripts/install-runner-watchdog <host> status
+```
+
+Every command takes `--dry-run`. Rerun `install` after changing a script here:
+the hosts run their own copies, not the runtime checkout.
+
+To stop a runner on purpose (maintenance), `touch <install dir>/state/maintenance`
+on the host that owns the runner first, and on the peer if you also want to
+silence its alerts, then remove the file afterwards.
+
+Drill without paging Joe: point `STATE_FILE` at a fixture state and `NOTIFY_URL`
+at a local stub in a copy of `watchdog.conf`, then run
+`RUNNER_WATCHDOG_CONFIG=<copy> runner-watchdog run`. `scripts/tests/check-runner-watchdog`
+covers the same flow with stub commands.
+
+A `kill -9` of the runner leaves a stale session at GitHub, so the restarted
+listener logs "A session for this runner already exists" and retries every 30
+seconds. Expect about 3 minutes offline after a hard kill. A graceful restart
+(`launchctl kickstart -k`, `docker restart`) is back in seconds.
 
 ## Security Notes
 

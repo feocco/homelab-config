@@ -13,6 +13,9 @@ The Mac mini should use a native macOS GitHub Actions runner with labels
 `self-hosted`, `homelab`, `docker`, and `macmini`. Keep the NAS runner labels as
 `self-hosted`, `nasfeo`, `docker`, and `homelab`.
 
+Both runners restart themselves and each other: see "Automatic restart" under
+Runner Watch in `docs/operator-runbook.md`.
+
 ## Authentication
 
 Use a dedicated GitHub App for the NAS runner. This avoids refreshing a personal

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import shutil
 import json
 import os
 import stat
@@ -228,12 +229,39 @@ def test_failures_do_not_restart(tmp: Path, broker) -> None:
     expect(corrupt.returncode == 1 and len(setup.ssh_calls()) == 1, "unreadable state must not restart anything")
 
 
+def test_maintenance_and_local_start(tmp: Path, broker) -> None:
+    setup = Setup(tmp / "maint", broker.url)
+    setup.set_state(offline_state())
+    broker.notifications.clear()
+    (tmp / "maint" / "attempts").mkdir(parents=True, exist_ok=True)
+    (tmp / "maint" / "attempts" / "maintenance").write_text("")
+    paused = setup.run()
+    expect(paused.returncode == 0 and not setup.ssh_calls() and not broker.notifications, "maintenance flag must pause the watchdog")
+    expect("paused" in paused.stdout, f"pause not logged: {paused.stdout}")
+    (tmp / "maint" / "attempts" / "maintenance").unlink()
+
+    docker_log = tmp / "maint" / "docker.log"
+    docker = tmp / "maint" / "docker"
+    write_exe(docker, f'echo "$@" >> "{docker_log}"\ncase "$1" in inspect) echo "$FAKE_CONTAINER_STATE" ;; esac\n')
+    setup.set_state({"incidents": {}, "resolved": {}})
+    conf = tmp / "maint" / "watchdog.conf"
+    conf.write_text(conf.read_text() + f"LOCAL_CONTAINER=runner-test\nDOCKER_BIN={docker}\n")
+    setup.run(FAKE_CONTAINER_STATE="exited")
+    expect("start runner-test" in docker_log.read_text(), f"an exited local runner must be started: {docker_log.read_text()}")
+    docker_log.unlink()
+    setup.run(FAKE_CONTAINER_STATE="running")
+    expect("start" not in docker_log.read_text(), "a running local runner must be left alone")
+
+
 def restart_env(tmp: Path, **extra: str) -> dict[str, str]:
     return {**os.environ, "RUNNER_TEST_BIN": str(tmp / "bin"), "RUNNER_WAIT_SECONDS": "2", **extra}
 
 
 def run_restart(tmp: Path, **extra: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([str(RESTART)], text=True, capture_output=True, env=restart_env(tmp, **extra), check=False)
+    script = tmp / "runner-restart-local"
+    if not script.exists():
+        script = RESTART
+    return subprocess.run([str(script)], text=True, capture_output=True, env=restart_env(tmp, **extra), check=False)
 
 
 def test_restart_macos(tmp: Path) -> None:
@@ -289,10 +317,17 @@ def test_restart_docker(tmp: Path) -> None:
         'esac\n',
     )
     (root / "listener").write_text("")
+    (root / "state").mkdir()
+    shutil.copy(RESTART, root / "runner-restart-local")
     env = {"RUNNER_DOCKER_BIN": str(docker), "RUNNER_CONTAINER": "runner-test", "FAKE_DIR": str(root)}
     ok = run_restart(root, **env)
     expect(ok.returncode == 0 and "restart runner-test" in log.read_text(), f"docker restart failed:\n{ok.stdout}{ok.stderr}")
     expect("Runner.Listener is running" in ok.stdout, f"docker outcome text wrong: {ok.stdout}")
+
+    (root / "state" / "maintenance").write_text("")
+    paused = run_restart(root, **env)
+    expect(paused.returncode == 5 and "maintenance" in paused.stdout, f"maintenance flag must refuse a restart: {paused.stdout}")
+    (root / "state" / "maintenance").unlink()
 
     log.unlink()
     (root / "worker").write_text("")
@@ -353,6 +388,7 @@ def main() -> None:
             test_watchdog_flow(tmp, broker)
             test_alert_not_repeated_when_notify_job_already_sent(tmp, broker)
             test_failures_do_not_restart(tmp, broker)
+            test_maintenance_and_local_start(tmp, broker)
             test_restart_macos(tmp)
             test_restart_docker(tmp)
             test_installer()
