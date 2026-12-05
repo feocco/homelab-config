@@ -110,7 +110,9 @@ durable config, and redeploy from `main`.
 - Requires the macmini production host identity (`--allow-foreign-host`
   overrides only this gate).
 - Runs `validate-service-rollout --check config --mode strict` before every
-  real deploy (`--skip-config-validate` overrides only this gate).
+  real deploy and refuses to deploy when the validator is missing, not
+  executable, or `python3` is absent (`--skip-config-validate` overrides only
+  this gate).
 - Explicitly pulls only Compose services whose image is `ghcr.io/feocco/*`.
 - Runs Compose with `--remove-orphans`.
 - Writes runtime provenance to `.homelab-deploy-state/<host>/<service>.json`.

@@ -120,6 +120,7 @@ mkdir -p \
 cp "${REPO_DIR}/scripts/homelab-deploy" "${guard_repo}/scripts/homelab-deploy"
 cp "${REPO_DIR}/scripts/lib-service-secrets" "${guard_repo}/scripts/lib-service-secrets"
 chmod +x "${guard_repo}/scripts/homelab-deploy"
+install_passing_validator "${guard_repo}"
 cat > "${guard_repo}/hosts/macmini/services.yaml" <<EOF
 host:
   name: macmini
@@ -220,6 +221,29 @@ fi
 PATH="${guard_fakebin}:$PATH" HOMELAB_CONFIG_DIR="${guard_repo}" \
   "${guard_repo}/scripts/homelab-deploy" --host macmini demo --deploy-base-dir "${guard_runtime}" >/dev/null
 assert_contains "${guard_tmp}/validate.log" '--mode strict'
+
+# A validator that cannot run is not a pass. Without config proof the deploy
+# stops before the image pull, compose up, and the provenance write.
+rm -f "${guard_runtime}/.homelab-deploy-state/macmini/demo.json" "${guard_tmp}/compose.log"
+chmod -x "${guard_repo}/scripts/validate-service-rollout"
+unrunnable_out="${guard_tmp}/validator-not-executable.out"
+assert_fails "${unrunnable_out}" env PATH="${guard_fakebin}:$PATH" HOMELAB_CONFIG_DIR="${guard_repo}" \
+  "${guard_repo}/scripts/homelab-deploy" --host macmini demo --allow-dirty --deploy-base-dir "${guard_runtime}"
+assert_contains "${unrunnable_out}" 'Cannot run config validation'
+mv "${guard_repo}/scripts/validate-service-rollout" "${guard_tmp}/validate-service-rollout.saved"
+missing_out="${guard_tmp}/validator-missing.out"
+assert_fails "${missing_out}" env PATH="${guard_fakebin}:$PATH" HOMELAB_CONFIG_DIR="${guard_repo}" \
+  "${guard_repo}/scripts/homelab-deploy" --host macmini demo --allow-dirty --deploy-base-dir "${guard_runtime}"
+assert_contains "${missing_out}" 'Cannot run config validation'
+if [ -f "${guard_tmp}/compose.log" ] || [ -f "${guard_runtime}/.homelab-deploy-state/macmini/demo.json" ]; then
+  echo "A deploy without config proof must not pull, start containers, or write provenance." >&2
+  exit 1
+fi
+PATH="${guard_fakebin}:$PATH" HOMELAB_CONFIG_DIR="${guard_repo}" \
+  "${guard_repo}/scripts/homelab-deploy" --host macmini demo --allow-dirty --skip-config-validate --deploy-base-dir "${guard_runtime}" >/dev/null
+assert_contains "${guard_tmp}/compose.log" '--remove-orphans'
+PATH="${guard_fakebin}:$PATH" HOMELAB_CONFIG_DIR="${guard_repo}" \
+  "${guard_repo}/scripts/homelab-deploy" --host macmini demo --dry-run --deploy-base-dir "${guard_runtime}" >/dev/null
 rm -rf "${guard_tmp}"
 
 pull_tmp="$(mktemp -d)"
@@ -235,6 +259,7 @@ mkdir -p \
 cp "${REPO_DIR}/scripts/homelab-deploy" "${pull_repo}/scripts/homelab-deploy"
 cp "${REPO_DIR}/scripts/lib-service-secrets" "${pull_repo}/scripts/lib-service-secrets"
 chmod +x "${pull_repo}/scripts/homelab-deploy"
+install_passing_validator "${pull_repo}"
 cat > "${pull_repo}/hosts/macmini/services.yaml" <<EOF
 host:
   name: macmini
@@ -324,6 +349,7 @@ mkdir -p \
 cp "${REPO_DIR}/scripts/homelab-deploy" "${identity_repo}/scripts/homelab-deploy"
 cp "${REPO_DIR}/scripts/lib-service-secrets" "${identity_repo}/scripts/lib-service-secrets"
 chmod +x "${identity_repo}/scripts/homelab-deploy"
+install_passing_validator "${identity_repo}"
 cat > "${identity_repo}/hosts/macmini/services.yaml" <<EOF
 host:
   name: macmini
@@ -387,6 +413,7 @@ mkdir -p \
 cp "${REPO_DIR}/scripts/homelab-deploy" "${caddy_repo}/scripts/homelab-deploy"
 cp "${REPO_DIR}/scripts/lib-service-secrets" "${caddy_repo}/scripts/lib-service-secrets"
 chmod +x "${caddy_repo}/scripts/homelab-deploy"
+install_passing_validator "${caddy_repo}"
 cat > "${caddy_repo}/hosts/macmini/services.yaml" <<EOF
 host:
   name: macmini

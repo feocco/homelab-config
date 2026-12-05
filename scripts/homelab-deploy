@@ -292,8 +292,14 @@ run_config_validation() {
 
   local validator="${BASE_DIR}/scripts/validate-service-rollout"
   if [[ ! -x "${validator}" ]] || ! command -v python3 >/dev/null 2>&1; then
-    echo "Warning: ${validator} or python3 unavailable; deploying without config proof." >&2
-    return 0
+    cat >&2 <<EOF
+Cannot run config validation for ${service} on ${HOST}; refusing to deploy.
+
+${validator} must be executable and python3 must be on PATH. A deploy without
+config proof is not allowed. Fix the checkout or the host, or rerun with
+--skip-config-validate only for an explicit emergency runtime edit.
+EOF
+    exit 3
   fi
 
   echo "Validating ${service} config on ${HOST} before deploy"
