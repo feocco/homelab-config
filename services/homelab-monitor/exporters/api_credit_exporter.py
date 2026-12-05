@@ -172,7 +172,10 @@ def balance_from_payload(payload: dict[str, Any]) -> Decimal:
         cents = Decimal(str(raw))
     except InvalidOperation as exc:
         raise RuntimeError("balance_not_cents") from exc
-    return cents / Decimal(100)
+    # Prepaid totals use billing sign: purchases are negative USD cents,
+    # so available credit in dollars is -total.val / 100.
+    # https://docs.x.ai/developers/rest-api-reference/management/billing
+    return -cents / Decimal(100)
 
 
 def burn_from_usage(payload: dict[str, Any]) -> Decimal:
