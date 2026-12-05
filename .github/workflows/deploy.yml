@@ -132,17 +132,11 @@ jobs:
 
       - name: Sync checkout to runtime path
         if: steps.guard.outputs.deploy == 'true'
+        env:
+          RUN_SHA: ${{ github.sha }}
         run: |
           mkdir -p /volume1/docker/homelab-config
-          tar \
-            --exclude './.git' \
-            --exclude './services/*/.env' \
-            --exclude './services/*/data' \
-            -cf - . | tar -C /volume1/docker/homelab-config -xf -
-          find . -path './services/*/data/.gitkeep' -type f | while read -r keep_file; do
-            data_dir="${keep_file#./}"
-            mkdir -p "/volume1/docker/homelab-config/${data_dir%/.gitkeep}"
-          done
+          ./scripts/sync-runtime-checkout --dest /volume1/docker/homelab-config --sha "${RUN_SHA}"
           ./scripts/migrate-host-runtime-layout /volume1/docker/homelab-config
 
       - name: Render service environments
@@ -276,18 +270,12 @@ jobs:
 
       - name: Sync checkout to runtime path
         if: steps.guard.outputs.deploy == 'true'
+        env:
+          RUN_SHA: ${{ github.sha }}
         run: |
           MACMINI_RUNTIME_DIR="${HOME}/homelab-config-runtime"
           mkdir -p "${MACMINI_RUNTIME_DIR}"
-          tar \
-            --exclude './.git' \
-            --exclude './services/*/.env' \
-            --exclude './services/*/data' \
-            -cf - . | tar -C "${MACMINI_RUNTIME_DIR}" -xf -
-          find . -path './services/*/data/.gitkeep' -type f | while read -r keep_file; do
-            data_dir="${keep_file#./}"
-            mkdir -p "${MACMINI_RUNTIME_DIR}/${data_dir%/.gitkeep}"
-          done
+          ./scripts/sync-runtime-checkout --dest "${MACMINI_RUNTIME_DIR}" --sha "${RUN_SHA}"
           ./scripts/migrate-host-runtime-layout "${MACMINI_RUNTIME_DIR}"
 
       - name: Render service environments

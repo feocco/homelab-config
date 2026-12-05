@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Mirror a git checkout into a host runtime directory, then drop stale files.
+
+Deploy used to copy with `tar | tar -x`, which never removes paths that left
+git. This keeps the same copy rules (skip .git, rendered .env files, and
+service data dirs), then deletes dest paths that are not in the new commit and
+are not protected runtime state.
+
+Protected paths are never deleted: rendered .env files, service data/state
+dirs, generated runtime config (Caddyfile, service config dirs), certs, and
+deploy markers.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+PROTECTED_PATTERNS = (
+    ".git",
+    ".git/**",
+    ".deployed-sha",
+    ".deployed-sha.*",
+    ".render-env-skipped",
+    ".site",
+    ".site/**",
+    ".local",
+    ".local/**",
+    ".homelab-deploy-state",
+    ".homelab-deploy-state/**",
+    "artifacts",
+    "artifacts/**",
+    "services/*/.env",
+    "services/*/.env.tmp*",
+    "services/*/data",
+    "services/*/data/**",
+    "*/data",
+    "*/data/**",
+    "services/caddy/Caddyfile",
+    "services/*/config",
+    "services/*/config/**",
+    "**/certs",
+    "**/certs/**",
+    "**/*.pem",
+    "**/*.key",
+)
+
+TAR_EXCLUDES = (
+    "./.git",
+    "./services/*/.env",
+    "./services/*/data",
+    "./services/caddy/Caddyfile",
+    "./services/*/config",
+    "./.deployed-sha",
+    "./.render-env-skipped",
+    "./.site",
+    "./.local",
+    "./.homelab-deploy-state",
+    "./artifacts",
+)
+
+DEFAULT_MAX_DELETES = 200
+
+
+def usage_error(message: str) -> int:
+    print(f"sync-runtime-checkout: {message}", file=sys.stderr)
+    return 2
+
+
+def posix_rel(path: Path) -> str:
+    return path.as_posix()
+
+
+def is_protected(rel: str) -> bool:
+    if rel.startswith("./"):
+        rel = rel[2:]
+    for pattern in PROTECTED_PATTERNS:
+        if fnmatch.fnmatch(rel, pattern):
+            return True
+        # Directory patterns should also match the directory itself when
+        # written without /**, already covered; also match children of a
+        # prefix pattern that names a directory only.
+        if pattern.endswith("/**") and (rel == pattern[:-3] or rel.startswith(pattern[:-2])):
+            return True
+    return False
+
+
+def resolve_inside(dest: Path, candidate: Path) -> Path | None:
+    """Return the resolved path if it stays inside dest; otherwise None.
+
+    dest itself must already be resolved. Symlink targets that escape dest
+    are rejected so a prune never follows them.
+    """
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return None
+    dest_r = dest.resolve()
+    if resolved == dest_r or dest_r in resolved.parents:
+        return resolved
+    return None
+
+
+def tracked_paths(repo: Path, sha: str) -> set[str]:
+    result = subprocess.run(
+        ["git", "-C", str(repo), "ls-tree", "-r", "--name-only", sha],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return {line for line in result.stdout.splitlines() if line}
+
+
+def copy_checkout(repo: Path, dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    cmd = ["tar", "-C", str(repo)]
+    for exclude in TAR_EXCLUDES:
+        cmd.extend(["--exclude", exclude])
+    cmd.extend(["-cf", "-", "."])
+    extract = subprocess.Popen(
+        ["tar", "-C", str(dest), "-xf", "-"],
+        stdin=subprocess.PIPE,
+    )
+    produce = subprocess.run(cmd, stdout=extract.stdin, check=True)
+    if extract.stdin is not None:
+        extract.stdin.close()
+    extract_rc = extract.wait()
+    if produce.returncode != 0:
+        raise SystemExit(usage_error("tar copy failed"))
+    if extract_rc != 0:
+        raise SystemExit(usage_error("tar extract failed"))
+    # Keep the same data-dir seed the workflow used: create the directory
+    # named by each tracked services/*/data/.gitkeep, without copying data.
+    for keep_file in repo.glob("services/*/data/.gitkeep"):
+        rel_dir = keep_file.parent.relative_to(repo)
+        (dest / rel_dir).mkdir(parents=True, exist_ok=True)
+
+
+def iter_dest_files(dest: Path) -> list[Path]:
+    files: list[Path] = []
+    for root, dirnames, filenames in os.walk(dest, followlinks=False, topdown=True):
+        root_path = Path(root)
+        rel_root = root_path.relative_to(dest)
+        rel_root_s = posix_rel(rel_root) if rel_root.parts else ""
+        # Do not descend into protected directories.
+        keep: list[str] = []
+        for name in dirnames:
+            child = posix_rel(rel_root / name) if rel_root.parts else name
+            if is_protected(child):
+                continue
+            keep.append(name)
+        dirnames[:] = keep
+        if rel_root_s and is_protected(rel_root_s):
+            continue
+        for name in filenames:
+            rel = posix_rel(rel_root / name) if rel_root.parts else name
+            files.append(dest / rel)
+    return files
+
+
+def stale_files(dest: Path, tracked: set[str]) -> list[str]:
+    stale: list[str] = []
+    for path in iter_dest_files(dest):
+        rel = posix_rel(path.relative_to(dest))
+        if rel in tracked or is_protected(rel):
+            continue
+        stale.append(rel)
+    stale.sort()
+    return stale
+
+
+def empty_dirs_to_remove(dest: Path, tracked: set[str]) -> list[str]:
+    """Empty dest directories that are not needed by a tracked path or protect rule."""
+    tracked_dirs: set[str] = set()
+    for rel in tracked:
+        parent = Path(rel).parent
+        while parent.parts:
+            tracked_dirs.add(posix_rel(parent))
+            parent = parent.parent
+    candidates: list[str] = []
+    for root, dirnames, filenames in os.walk(dest, followlinks=False, topdown=False):
+        root_path = Path(root)
+        if root_path == dest:
+            continue
+        rel = posix_rel(root_path.relative_to(dest))
+        if is_protected(rel) or rel in tracked_dirs:
+            continue
+        # After file deletes, only remove directories that are now empty.
+        try:
+            entries = list(root_path.iterdir())
+        except OSError:
+            continue
+        if not entries:
+            candidates.append(rel)
+    candidates.sort(key=lambda item: item.count("/"), reverse=True)
+    return candidates
+
+
+def delete_path(dest: Path, rel: str) -> None:
+    path = dest / rel
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+        return
+    if path.is_dir():
+        path.rmdir()
+        return
+    path.unlink()
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Copy a git checkout into a runtime dir and prune stale files."
+    )
+    parser.add_argument("--repo", default=".", help="Git checkout to copy (default: cwd)")
+    parser.add_argument("--dest", required=True, help="Host runtime directory")
+    parser.add_argument("--sha", default="HEAD", help="Commit whose tracked files should remain")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Copy, then list deletes without removing anything",
+    )
+    parser.add_argument(
+        "--prune-only",
+        action="store_true",
+        help="Do not copy; only report or apply deletes on an existing dest",
+    )
+    parser.add_argument(
+        "--max-deletes",
+        type=int,
+        default=DEFAULT_MAX_DELETES,
+        help=f"Refuse to delete more than this many files (default: {DEFAULT_MAX_DELETES})",
+    )
+    return parser.parse_args(argv)
+
+
+def resolve_sha(repo: Path, sha: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", f"{sha}^{{commit}}"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+    repo = Path(args.repo).resolve()
+    dest = Path(args.dest).resolve()
+    if not repo.is_dir():
+        return usage_error(f"repo does not exist: {repo}")
+    if not (repo / ".git").exists():
+        return usage_error(f"repo is not a git checkout: {repo}")
+    try:
+        sha = resolve_sha(repo, args.sha)
+    except subprocess.CalledProcessError:
+        return usage_error(f"cannot resolve commit {args.sha} in {repo}")
+    if args.prune_only:
+        if not dest.is_dir():
+            return usage_error(f"dest does not exist: {dest}")
+    else:
+        copy_checkout(repo, dest)
+
+    tracked = tracked_paths(repo, sha)
+    stale = stale_files(dest, tracked)
+    if len(stale) > args.max_deletes:
+        print(
+            f"sync-runtime-checkout: would delete {len(stale)} files, "
+            f"over --max-deletes {args.max_deletes}. Refusing to prune. List:",
+            file=sys.stderr,
+        )
+        for rel in stale:
+            print(rel, file=sys.stderr)
+        return 2
+
+    mode = "would delete" if args.dry_run else "delete"
+    for rel in stale:
+        print(f"sync-runtime-checkout: {mode} {rel}")
+        if not args.dry_run:
+            # Refuse to follow a symlink out of dest.
+            if resolve_inside(dest, dest / rel) is None and not (dest / rel).is_symlink():
+                return usage_error(f"refusing to delete path that escapes dest: {rel}")
+            delete_path(dest, rel)
+
+    if not args.dry_run:
+        for rel in empty_dirs_to_remove(dest, tracked):
+            print(f"sync-runtime-checkout: remove empty dir {rel}")
+            try:
+                (dest / rel).rmdir()
+            except OSError as exc:
+                return usage_error(f"failed to remove empty dir {rel}: {exc}")
+
+    print(f"sync-runtime-checkout: {mode} {len(stale)} file(s) for {sha}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
