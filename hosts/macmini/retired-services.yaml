@@ -4,3 +4,4 @@
 # name that is still enabled in services.yaml is ignored.
 services:
   - dashy
+  - homarr

@@ -182,4 +182,26 @@ else
   echo "ok stop-removed dry-run does not stop still-enabled keep"
 fi
 
+
+# Real catalog retired names for this repo.
+got_macmini="$(
+  "${DEPLOY}" --host macmini --list-retired --base-dir "${ROOT}" --deploy-base-dir "${tmp}/unused-runtime"
+)"
+want_macmini="$(printf '%s\n' dashy homarr)"
+if [[ "${got_macmini}" != "${want_macmini}" ]]; then
+  echo "FAIL real macmini list-retired: expected '${want_macmini}', got '${got_macmini}'"
+  fail=1
+else
+  echo "ok real catalog retired names include dashy and homarr on macmini"
+fi
+got_nasfeo="$(
+  "${DEPLOY}" --host nasfeo --list-retired --base-dir "${ROOT}" --deploy-base-dir "${tmp}/unused-runtime"
+)"
+if [[ "${got_nasfeo}" != "dashy-redirect" ]]; then
+  echo "FAIL real nasfeo list-retired: expected 'dashy-redirect', got '${got_nasfeo}'"
+  fail=1
+else
+  echo "ok real catalog retired names include dashy-redirect on nasfeo"
+fi
+
 exit "${fail}"
