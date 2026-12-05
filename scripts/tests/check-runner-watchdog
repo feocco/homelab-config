@@ -639,6 +639,290 @@ def test_wifi_self_heal(tmp: Path, broker) -> None:
     (setup.dir / "attempts" / "maintenance").unlink()
 
 
+
+def test_desktop_app_watch(tmp: Path, broker) -> None:
+    """Relaunch a missing or hung desktop app; notify once after the down window."""
+    app_name = "Fixture App"
+    exe = "/Applications/Fixture App.app/Contents/MacOS/Fixture App"
+    bundle = "com.example.fixture-app"
+
+    def enable(setup: Setup) -> None:
+        (setup.dir / "watchdog.conf").write_text(
+            (setup.dir / "watchdog.conf").read_text()
+            + "\n".join(
+                [
+                    "DESKTOP_APP_WATCH=1",
+                    f"DESKTOP_APP_BUNDLE_ID={bundle}",
+                    f'DESKTOP_APP_NAME="{app_name}"',
+                    f'DESKTOP_APP_EXECUTABLE="{exe}"',
+                    "DESKTOP_APP_DOWN_SECONDS=600",
+                    "DESKTOP_APP_KILL_WAIT=0",
+                    f"OPEN_BIN={setup.bin}/open",
+                    f"KILL_BIN={setup.bin}/kill",
+                ]
+            )
+            + "\n"
+        )
+
+    def stubs(bin_dir: Path) -> dict[str, Path]:
+        files = {
+            "ps_mode": bin_dir / "ps.mode",
+            "ps_pid": bin_dir / "ps.pid",
+            "ps_stat": bin_dir / "ps.stat",
+            "ps_reuse": bin_dir / "ps.reuse-after-kill",
+            "ls_mode": bin_dir / "lsappinfo.mode",
+            "open_log": bin_dir / "open.log",
+            "kill_log": bin_dir / "kill.log",
+        }
+        files["ps_mode"].write_text("missing")
+        files["ps_pid"].write_text("4242")
+        files["ps_stat"].write_text("S")
+        files["ls_mode"].write_text("ok")
+        uid = os.getuid()
+        write_exe(
+            bin_dir / "ps",
+            f'uid="{uid}"\n'
+            f'mode=$(cat "{files["ps_mode"]}")\n'
+            f'pid=$(cat "{files["ps_pid"]}")\n'
+            f'stat=$(cat "{files["ps_stat"]}")\n'
+            f'reuse="{files["ps_reuse"]}"\n'
+            f'kill_log="{files["kill_log"]}"\n'
+            'args="$*"\n'
+            'if echo "$args" | grep -q "stat="; then\n'
+            "  printf '%s\\n' \"$stat\"\n"
+            "  exit 0\n"
+            "fi\n"
+            'if echo "$args" | grep -q -- " -p"; then\n'
+            '  if [ -f "$reuse" ] && [ -s "$kill_log" ]; then\n'
+            "    printf '%s %s\\n' \"$uid\" /usr/bin/unrelated\n"
+            "    exit 0\n"
+            "  fi\n"
+            '  if [ "$mode" = running ] || [ "$mode" = hung ]; then\n'
+            f"    printf '%s %s\\n' \"$uid\" '{exe}'\n"
+            "    exit 0\n"
+            "  fi\n"
+            "  exit 1\n"
+            "fi\n"
+            'if [ "$mode" = running ] || [ "$mode" = hung ]; then\n'
+            f"  printf '%s %s %s\\n' 1 9999 '{exe}'\n"
+            f"  printf '%s %s %s\\n' \"$uid\" \"$pid\" '{exe}'\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 0\n",
+        )
+        write_exe(
+            bin_dir / "lsappinfo",
+            f'mode=$(cat "{files["ls_mode"]}")\n'
+            'if [ "$1" != list ]; then exit 0; fi\n'
+            'if [ "$mode" = hung ]; then\n'
+            f"  printf '%s\\n' '78) \"{app_name}\" ASN:0x0-0xaa7aa7: (in front) (not responding)'\n"
+            "else\n"
+            f"  printf '%s\\n' '78) \"{app_name}\" ASN:0x0-0xaa7aa7: (in front)'\n"
+            "fi\n",
+        )
+        write_exe(
+            bin_dir / "open",
+            f'echo "$@" >> "{files["open_log"]}"\n',
+        )
+        write_exe(
+            bin_dir / "kill",
+            f'echo "$@" >> "{files["kill_log"]}"\n',
+        )
+        return files
+
+    setup = Setup(tmp / "app-missing", broker.url)
+    setup.set_state({"incidents": {}, "resolved": {}})
+    enable(setup)
+    files = stubs(setup.bin)
+    env = {"WATCHDOG_TEST": "1", "WATCHDOG_PATH_PREFIX": str(setup.bin)}
+
+    first = setup.run(**env)
+    expect(first.returncode == 0, f"missing-app run failed: {first.stdout}{first.stderr}")
+    opened = files["open_log"].read_text() if files["open_log"].exists() else ""
+    expect(opened.strip() == f"-b {bundle}", f"expected one open -b launch, got {opened!r}")
+    down = setup.dir / "attempts" / "desktop-app-down-since"
+    expect(down.exists() and down.read_text().strip().isdigit(), "should record down-since on first miss")
+    expect(
+        not any(item["tag"] == "rw-desktop-app-down" for item in broker.notifications),
+        f"must not notify before the down window: {broker.notifications}",
+    )
+
+    # Still down, but only a few seconds later: relaunch again, still no notify.
+    files["open_log"].write_text("")
+    down.write_text(str(int(down.read_text().strip()) - 30) + "\n")
+    second = setup.run(**env)
+    expect(second.returncode == 0, f"second missing-app run failed: {second.stdout}{second.stderr}")
+    expect(
+        (files["open_log"].read_text() if files["open_log"].exists() else "").strip() == f"-b {bundle}",
+        "should keep trying to launch while down",
+    )
+    expect(
+        not any(item["tag"] == "rw-desktop-app-down" for item in broker.notifications),
+        f"30s later must not notify: {broker.notifications}",
+    )
+
+    # Past the 10-minute window: one notify, and a second tick must not page again.
+    files["open_log"].write_text("")
+    down.write_text(str(int(__import__("time").time()) - 601) + "\n")
+    late = setup.run(**env)
+    expect(late.returncode == 0, f"late missing-app run failed: {late.stdout}{late.stderr}")
+    downs = [item for item in broker.notifications if item["tag"] == "rw-desktop-app-down"]
+    expect(len(downs) == 1, f"expected one down notify, got {broker.notifications}")
+    expect("state/maintenance" in downs[0]["message"], f"notify must mention the maintenance pause: {downs[0]}")
+    setup.run(**env)
+    downs = [item for item in broker.notifications if item["tag"] == "rw-desktop-app-down"]
+    expect(len(downs) == 1, f"notify-once must not page twice: {broker.notifications}")
+
+    # Healthy process clears the down clock, hung state, and does not relaunch.
+    files["ps_mode"].write_text("running")
+    files["ls_mode"].write_text("ok")
+    files["open_log"].write_text("")
+    (setup.dir / "attempts" / "desktop-app-hung-pid").write_text("4242\n")
+    healthy = setup.run(**env)
+    expect(healthy.returncode == 0, f"healthy run failed: {healthy.stdout}{healthy.stderr}")
+    expect(not down.exists(), "healthy run should clear down-since")
+    expect(not (setup.dir / "attempts" / "desktop-app-hung-pid").exists(), "healthy run should clear hung-pid")
+    expect(
+        (files["open_log"].read_text() if files["open_log"].exists() else "") == "",
+        "must not relaunch a healthy app",
+    )
+
+    # Hung: first tick records the pid and does not kill.
+    hung = Setup(tmp / "app-hung", broker.url)
+    hung.set_state({"incidents": {}, "resolved": {}})
+    enable(hung)
+    hung_files = stubs(hung.bin)
+    hung_files["ps_mode"].write_text("hung")
+    hung_files["ls_mode"].write_text("hung")
+    hung_env = {"WATCHDOG_TEST": "1", "WATCHDOG_PATH_PREFIX": str(hung.bin)}
+    hung_first = hung.run(**hung_env)
+    expect(hung_first.returncode == 0, f"first hung tick failed: {hung_first.stdout}{hung_first.stderr}")
+    hung_state = hung.dir / "attempts" / "desktop-app-hung-pid"
+    expect(hung_state.read_text().strip() == "4242", f"first hung tick should persist the pid: {hung_state}")
+    expect(
+        not (hung_files["kill_log"].exists() and hung_files["kill_log"].read_text().strip()),
+        "first hung tick must not kill",
+    )
+    expect(
+        not (hung_files["open_log"].exists() and hung_files["open_log"].read_text().strip()),
+        "first hung tick must not relaunch",
+    )
+
+    # Second consecutive tick with the same pid may kill and relaunch.
+    hung_second = hung.run(**hung_env)
+    expect(hung_second.returncode == 0, f"second hung tick failed: {hung_second.stdout}{hung_second.stderr}")
+    killed = hung_files["kill_log"].read_text() if hung_files["kill_log"].exists() else ""
+    expect("4242" in killed and "9999" not in killed, f"expected a kill of this user's pid, got {killed!r}")
+    expect(
+        (hung_files["open_log"].read_text() if hung_files["open_log"].exists() else "").strip() == f"-b {bundle}",
+        "second hung tick should launch with open -b",
+    )
+    expect(not hung_state.exists(), "hung-pid should clear after a restart")
+
+    # A different hung pid after a first tick is a new first tick, not a kill.
+    other = Setup(tmp / "app-hung-other", broker.url)
+    other.set_state({"incidents": {}, "resolved": {}})
+    enable(other)
+    other_files = stubs(other.bin)
+    other_files["ps_mode"].write_text("hung")
+    other_files["ls_mode"].write_text("hung")
+    (other.dir / "attempts").mkdir(parents=True, exist_ok=True)
+    (other.dir / "attempts" / "desktop-app-hung-pid").write_text("1111\n")
+    other_run = other.run(WATCHDOG_TEST="1", WATCHDOG_PATH_PREFIX=str(other.bin))
+    expect(other_run.returncode == 0, f"different-pid hung tick failed: {other_run.stdout}{other_run.stderr}")
+    expect((other.dir / "attempts" / "desktop-app-hung-pid").read_text().strip() == "4242", "should replace hung-pid")
+    expect(
+        not (other_files["kill_log"].exists() and other_files["kill_log"].read_text().strip()),
+        "a new hung pid must wait for a second tick",
+    )
+
+    # Stopped (T) process is also treated as hung even without the lsappinfo flag.
+    stopped = Setup(tmp / "app-stopped", broker.url)
+    stopped.set_state({"incidents": {}, "resolved": {}})
+    enable(stopped)
+    stopped_files = stubs(stopped.bin)
+    stopped_files["ps_mode"].write_text("running")
+    stopped_files["ps_stat"].write_text("T")
+    stopped_files["ls_mode"].write_text("ok")
+    stopped_env = {"WATCHDOG_TEST": "1", "WATCHDOG_PATH_PREFIX": str(stopped.bin)}
+    stopped_first = stopped.run(**stopped_env)
+    expect(stopped_first.returncode == 0, f"first stopped tick failed: {stopped_first.stdout}{stopped_first.stderr}")
+    expect(
+        not (stopped_files["kill_log"].exists() and stopped_files["kill_log"].read_text().strip()),
+        "first stopped tick must not kill",
+    )
+    stopped_second = stopped.run(**stopped_env)
+    expect(stopped_second.returncode == 0, f"second stopped tick failed: {stopped_second.stdout}{stopped_second.stderr}")
+    expect(
+        "4242" in (stopped_files["kill_log"].read_text() if stopped_files["kill_log"].exists() else ""),
+        "a stopped process should be restarted on the second tick",
+    )
+
+    # PID reuse after SIGTERM: do not send SIGKILL to the original number.
+    reuse = Setup(tmp / "app-reuse", broker.url)
+    reuse.set_state({"incidents": {}, "resolved": {}})
+    enable(reuse)
+    reuse_files = stubs(reuse.bin)
+    reuse_files["ps_mode"].write_text("hung")
+    reuse_files["ls_mode"].write_text("hung")
+    reuse_files["ps_reuse"].write_text("1\n")
+    reuse_env = {"WATCHDOG_TEST": "1", "WATCHDOG_PATH_PREFIX": str(reuse.bin)}
+    reuse.run(**reuse_env)
+    reuse_files["kill_log"].write_text("")
+    reuse_files["open_log"].write_text("")
+    reuse_second = reuse.run(**reuse_env)
+    expect(reuse_second.returncode == 0, f"reuse tick failed: {reuse_second.stdout}{reuse_second.stderr}")
+    reuse_killed = reuse_files["kill_log"].read_text() if reuse_files["kill_log"].exists() else ""
+    expect(reuse_killed.strip() == "4242", f"SIGTERM only; reused pid must not get SIGKILL: {reuse_killed!r}")
+    expect("-9" not in reuse_killed, f"SIGKILL must not be sent after reuse: {reuse_killed!r}")
+    expect(
+        (reuse_files["open_log"].read_text() if reuse_files["open_log"].exists() else "").strip() == f"-b {bundle}",
+        "after aborting SIGKILL the app should still be launched",
+    )
+
+    # OPEN_BIN and KILL_BIN are ignored without WATCHDOG_TEST=1.
+    hooks = Setup(tmp / "app-hooks", broker.url)
+    hooks.set_state({"incidents": {}, "resolved": {}})
+    enable(hooks)
+    hook_files = stubs(hooks.bin)
+    hook_files["ps_mode"].write_text("missing")
+    hook_run = hooks.run()
+    expect(hook_run.returncode == 0, f"hook-ignore run failed: {hook_run.stdout}{hook_run.stderr}")
+    expect(
+        not (hook_files["open_log"].exists() and hook_files["open_log"].read_text().strip()),
+        "OPEN_BIN must be ignored without WATCHDOG_TEST",
+    )
+    expect(
+        not (hook_files["kill_log"].exists() and hook_files["kill_log"].read_text().strip()),
+        "KILL_BIN must be ignored without WATCHDOG_TEST",
+    )
+
+    # Feature off writes no state and does not call open, even if stubs are on PATH.
+    off = Setup(tmp / "app-off", broker.url)
+    off.set_state({"incidents": {}, "resolved": {}})
+    off_files = stubs(off.bin)
+    quiet = off.run(WATCHDOG_TEST="1", WATCHDOG_PATH_PREFIX=str(off.bin))
+    expect(quiet.returncode == 0, f"feature-off run failed: {quiet.stdout}{quiet.stderr}")
+    expect(not (off.dir / "attempts" / "desktop-app-down-since").exists(), "watch off must not write app state")
+    expect(
+        not (off_files["open_log"].exists() and off_files["open_log"].read_text().strip()),
+        "watch off must not launch the app",
+    )
+
+    # maintenance pauses before any launch, even when the app is missing.
+    (setup.dir / "attempts" / "maintenance").write_text("")
+    files["ps_mode"].write_text("missing")
+    files["open_log"].write_text("")
+    paused = setup.run(**env)
+    expect(paused.returncode == 0, f"maintenance pause failed: {paused.stdout}{paused.stderr}")
+    expect(
+        (files["open_log"].read_text() if files["open_log"].exists() else "") == "",
+        "maintenance must not launch the desktop app",
+    )
+    (setup.dir / "attempts" / "maintenance").unlink()
+
+
+
 def test_installer() -> None:
     if os_is_mac():
         mac = installer("macmini", "authorize-key", "--dry-run", "--from", "192.0.2.1", stdin=PUBLIC_KEY + "\n")
@@ -658,10 +942,24 @@ def test_installer() -> None:
     plan = installer("nasfeo", "install", "--dry-run")
     expect(plan.returncode == 0 and "DSM task hl-runner-watchdog" in plan.stdout, f"nas dry run wrong:\n{plan.stdout}{plan.stderr}")
     expect("WIFI_SELF_HEAL" not in plan.stdout, f"NAS install must not enable Wi-Fi self-heal:\n{plan.stdout}")
+    expect("DESKTOP_APP_WATCH" not in plan.stdout, f"NAS install must not enable the desktop-app watch:\n{plan.stdout}")
+    expect("caffeinate" not in plan.stdout, f"NAS install must not install a caffeinate agent:\n{plan.stdout}")
     mac_plan = installer("macmini", "install", "--dry-run")
     expect(
         mac_plan.returncode == 0 and "WIFI_SELF_HEAL=1" in mac_plan.stdout,
         f"macmini dry run should enable Wi-Fi self-heal:\n{mac_plan.stdout}{mac_plan.stderr}",
+    )
+    expect(
+        "DESKTOP_APP_WATCH=1" in mac_plan.stdout,
+        f"macmini dry run should enable the desktop-app watch:\n{mac_plan.stdout}{mac_plan.stderr}",
+    )
+    expect(
+        "com.feocco.runner-watchdog.caffeinate.plist" in mac_plan.stdout,
+        f"macmini dry run should mention the caffeinate LaunchAgent:\n{mac_plan.stdout}{mac_plan.stderr}",
+    )
+    expect(
+        mac_plan.stdout.count("(mode 644)") == 2,
+        f"macmini dry run should chmod 644 both LaunchAgent plists:\n{mac_plan.stdout}{mac_plan.stderr}",
     )
     expect(installer("nowhere", "install").returncode == 2, "an unknown host must be refused")
 
@@ -684,6 +982,7 @@ def main() -> None:
             test_restart_macos(tmp)
             test_restart_docker(tmp)
             test_wifi_self_heal(tmp, broker)
+            test_desktop_app_watch(tmp, broker)
             test_installer()
     finally:
         broker.close()
