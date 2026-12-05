@@ -13,14 +13,32 @@
 #      scripts/runner-restart-local,
 #   3. phones Joe the outcome.
 # It stops after MAX_ATTEMPTS and phones once that it gave up. Create
-# state/maintenance to pause the watchdog and the restarts it receives. The peer's own
+# state/maintenance to pause the watchdog, including Wi-Fi self-heal and the restarts it receives. The peer's own
 # watchdog restarts this host's runner the same way. The notify job needs the
 # Mac mini runner, so the NAS side is the one that tells Joe when it is down.
 #
 # Config: watchdog.conf next to this script (install-runner-watchdog writes it).
+# On the Mac mini, WIFI_SELF_HEAL=1 also power-cycles Wi-Fi when the default
+# route is the Wi-Fi interface and both the gateway and the internet stay
+# unreachable for WIFI_FAIL_THRESHOLD runs (default 3, 15 minutes at the
+# usual 5-minute interval). The 3-fail threshold and 30-minute cooldown
+# apply to a full off+on pair, not to turning the radio back on. If this
+# tool has already turned Wi-Fi off, or networksetup reports it off, the
+# next run issues on even when there is no default route, so a half-finished
+# cycle cannot leave the interface down. It does not start a new cycle when
+# Ethernet is the primary route. After a successful heal it phones Joe once
+# through the existing notify-once path. This is a host-network change;
+# install it only after audited review.
 
 set -u
-PATH=/usr/local/bin:/usr/syno/bin:/usr/bin:/bin:/usr/sbin:/sbin
+# Tests may prepend stubs via WATCHDOG_PATH_PREFIX, but only when the
+# test-only marker WATCHDOG_TEST=1 is also set. Production ignores the prefix
+# so a LaunchAgent environment cannot rewrite PATH.
+if [ "${WATCHDOG_TEST:-0}" = "1" ] && [ -n "${WATCHDOG_PATH_PREFIX:-}" ]; then
+  PATH="${WATCHDOG_PATH_PREFIX}:/usr/local/bin:/usr/syno/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+else
+  PATH="/usr/local/bin:/usr/syno/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+fi
 export PATH
 
 DIR=$(cd "$(dirname "$0")" && pwd)
@@ -48,6 +66,151 @@ STATE_FILE="${STATE_FILE:-}"
 LOG_FILE="${LOG_FILE:-}"
 
 log() { printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*"; }
+
+wifi_hw_device() {
+  networksetup -listallhardwareports 2>/dev/null | awk '
+    /Hardware Port: Wi-Fi/ {wifi=1; next}
+    wifi && /Device:/ {print $2; exit}
+  '
+}
+
+default_iface() {
+  route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}'
+}
+
+default_gateway() {
+  route -n get default 2>/dev/null | awk '/gateway:/{print $2; exit}'
+}
+
+ping_ok() {
+  # macOS ping -W is milliseconds. This only runs on the Mac mini, or under
+  # tests that stub ping.
+  ping -c 2 -W 2000 "$1" >/dev/null 2>&1
+}
+
+wifi_power_is_off() {
+  # Typical output: "Wi-Fi Power (en1): Off"
+  out=$(networksetup -getairportpower "$1" 2>/dev/null) || return 1
+  printf '%s\n' "$out" | grep -qi ':[[:space:]]*Off'
+}
+
+wifi_notify_heal() {
+  # One push per cycle tag. A retry of the same unfinished cycle reuses the tag
+  # so notify-once will not page again.
+  tag="$1"
+  iface="$2"
+  notify "$tag" "Mac mini Wi-Fi was cycled" \
+    "The watchdog turned Wi-Fi ($iface) back on after the gateway and the internet were unreachable. To leave Wi-Fi off on purpose, pause first: touch ~/runner-watchdog/state/maintenance (delete the file to resume)." \
+    || log "wifi self-heal: notify not sent"
+}
+
+wifi_turn_on() {
+  # Complete a cycle by turning the radio on. The 3-fail threshold and
+  # cooldown do not apply to this step; they only gate a new off+on pair.
+  # Cooldown starts only after on succeeds.
+  iface="$1"
+  pending_file="$2"
+  fail_file="$3"
+  last_file="$4"
+  tag="rw-wifi-heal"
+  if [ -f "$pending_file" ]; then
+    read -r started < "$pending_file" || true
+    [ -n "$started" ] && tag="rw-wifi-heal-$started"
+  fi
+  if networksetup -setairportpower "$iface" on; then
+    log "wifi self-heal: turned $iface on"
+    rm -f "$pending_file" "$fail_file"
+    printf '%s\n' "$(date +%s)" > "$last_file"
+    wifi_notify_heal "$tag" "$iface"
+    return 0
+  fi
+  log "wifi self-heal: failed to turn $iface on"
+  return 1
+}
+
+wifi_self_heal() {
+  [ "${WIFI_SELF_HEAL:-0}" = "1" ] || return 0
+  wifi_if=$(wifi_hw_device)
+  fail_file="$STATE_DIR/wifi-fail-count"
+  last_file="$STATE_DIR/wifi-last-cycle"
+  pending_file="$STATE_DIR/wifi-cycle-pending"
+  threshold="${WIFI_FAIL_THRESHOLD:-3}"
+  cooldown="${WIFI_CYCLE_COOLDOWN:-1800}"
+  inet_target="${WIFI_INET_TARGET:-1.1.1.1}"
+  off_wait="${WIFI_OFF_WAIT:-3}"
+
+  if [ -z "$wifi_if" ]; then
+    log "wifi self-heal: could not find the Wi-Fi device; skipping"
+    return 0
+  fi
+
+  # If we already turned Wi-Fi off, or the radio is off, always issue on,
+  # even when there is no default route (Ethernet unplugged after off).
+  if [ -f "$pending_file" ] || wifi_power_is_off "$wifi_if"; then
+    log "wifi self-heal: Wi-Fi is off or a cycle is unfinished; turning $wifi_if on"
+    wifi_turn_on "$wifi_if" "$pending_file" "$fail_file" "$last_file" || true
+    return 0
+  fi
+
+  def_if=$(default_iface)
+  gw=$(default_gateway)
+  if [ -z "$def_if" ]; then
+    log "wifi self-heal: no default route; skipping a new cycle"
+    return 0
+  fi
+  if [ "$def_if" != "$wifi_if" ]; then
+    rm -f "$fail_file"
+    return 0
+  fi
+
+  gw_ok=1
+  inet_ok=1
+  if [ -n "$gw" ] && ping_ok "$gw"; then
+    gw_ok=0
+  fi
+  if ping_ok "$inet_target"; then
+    inet_ok=0
+  fi
+  # Start a new cycle only when the gateway and the internet are both unreachable.
+  if [ "$gw_ok" -eq 0 ] || [ "$inet_ok" -eq 0 ]; then
+    rm -f "$fail_file"
+    return 0
+  fi
+
+  fails=0
+  if [ -f "$fail_file" ]; then
+    read -r fails < "$fail_file" || true
+  fi
+  fails=$((fails + 1))
+  printf '%s\n' "$fails" > "$fail_file"
+  log "wifi self-heal: gateway and internet unreachable ($fails/$threshold) on $wifi_if"
+
+  if [ "$fails" -lt "$threshold" ]; then
+    return 0
+  fi
+  now=$(date +%s)
+  last=0
+  if [ -f "$last_file" ]; then
+    read -r last < "$last_file" || true
+  fi
+  if [ "$last" -gt 0 ] && [ $((now - last)) -lt "$cooldown" ]; then
+    log "wifi self-heal: cooldown $((now - last))s < ${cooldown}s; not cycling"
+    return 0
+  fi
+
+  # Record the cycle before turning the radio off, so a crash or a failed
+  # on cannot skip recovery on the next tick. last_file is written only
+  # after on succeeds, so the cooldown covers a full off+on pair.
+  log "wifi self-heal: power-cycling $wifi_if"
+  printf '%s\n' "$now" > "$pending_file"
+  if ! networksetup -setairportpower "$wifi_if" off; then
+    log "wifi self-heal: failed to turn $wifi_if off"
+    rm -f "$pending_file"
+    return 0
+  fi
+  sleep "$off_wait"
+  wifi_turn_on "$wifi_if" "$pending_file" "$fail_file" "$last_file" || true
+}
 
 rw() {
   # One runner-watch call, with the broker token in its environment.
@@ -90,6 +253,8 @@ if [ -e "$STATE_DIR/maintenance" ]; then
   log "paused: $STATE_DIR/maintenance exists"
   exit 0
 fi
+
+wifi_self_heal
 
 # Docker's restart policy covers a crash and a reboot but not a container that
 # was stopped or killed by hand, so start this host's own runner container too.

@@ -73,7 +73,7 @@ done
 
 case "${host}" in
   macmini)
-    if [[ "$(uname -s)" != "Darwin" ]]; then echo "macmini must run on macOS" >&2; exit 2; fi
+    if [[ "$(uname -s)" != "Darwin" && "${DRY_RUN}" != "true" ]]; then echo "macmini must run on macOS" >&2; exit 2; fi
     AUTH_USER="$(id -un)"
     INSTALL_DIR="${HOME}/runner-watchdog"
     PEER_NAME="nasfeo-homelab"
@@ -125,6 +125,9 @@ install_files() {
   done
   if [[ "${DRY_RUN}" == "true" ]]; then
     echo "would write ${INSTALL_DIR}/watchdog.conf"
+    if [[ "${host}" == "macmini" ]]; then
+      echo "would set WIFI_SELF_HEAL=1 in ${INSTALL_DIR}/watchdog.conf"
+    fi
     return
   fi
   {
@@ -142,6 +145,11 @@ install_files() {
       echo "PYTHON_IMAGE=python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
     fi
     if [[ -n "${LOCAL_CONTAINER}" ]]; then echo "LOCAL_CONTAINER=${LOCAL_CONTAINER}"; fi
+    if [[ "${host}" == "macmini" ]]; then
+      echo "WIFI_SELF_HEAL=1"
+      echo "WIFI_FAIL_THRESHOLD=3"
+      echo "WIFI_CYCLE_COOLDOWN=1800"
+    fi
   } > "${INSTALL_DIR}/watchdog.conf.new"
   chmod 644 "${INSTALL_DIR}/watchdog.conf.new"
   mv "${INSTALL_DIR}/watchdog.conf.new" "${INSTALL_DIR}/watchdog.conf"
@@ -216,6 +224,10 @@ reload_agent() {
 mac_keepalive() {
   local plist="${HOME}/Library/LaunchAgents/${RUNNER_LABEL}.plist" uid changed="false"
   uid="$(id -u)"
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    echo "would set KeepAlive and RunAtLoad on ${plist}"
+    return
+  fi
   [[ -f "${plist}" ]] || { echo "runner LaunchAgent not found: ${plist}" >&2; exit 2; }
   plist_set_true "${plist}" KeepAlive && changed="true"
   plist_set_true "${plist}" RunAtLoad && changed="true"

@@ -259,7 +259,29 @@ the hosts run their own copies, not the runtime checkout.
 
 To stop a runner on purpose (maintenance), `touch <install dir>/state/maintenance`
 on the host that owns the runner first, and on the peer if you also want to
-silence its alerts, then remove the file afterwards.
+silence its alerts, then remove the file afterwards. The same file also pauses
+Wi-Fi self-heal on the Mac mini (see below).
+
+### Wi-Fi self-heal (Mac mini)
+
+When `WIFI_SELF_HEAL=1` (the macmini installer only), the same watchdog
+power-cycles Wi-Fi if it is the default route and both the gateway and the
+internet stay unreachable for three runs (about 15 minutes at the usual
+5-minute interval). A pending or already-off radio is turned back on even if
+there is no default route. There is a 30-minute cooldown after a successful
+`on`. After a successful heal, Joe is phoned once; that message includes the
+pause instruction below.
+
+If you turn Wi-Fi off on purpose, the next tick will turn it back on and may
+page you. Pause the watchdog first:
+
+```bash
+touch ~/runner-watchdog/state/maintenance
+# delete the file to resume
+```
+
+That file pauses the whole watchdog on this host: Wi-Fi self-heal and peer
+runner restarts. It is the only supported pause.
 
 Drill without paging Joe: point `STATE_FILE` at a fixture state and `NOTIFY_URL`
 at a local stub in a copy of `watchdog.conf`, then run
