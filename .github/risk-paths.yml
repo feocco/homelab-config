@@ -28,6 +28,10 @@ major:
       why: Defines the documented route pattern itself
     - path: "scripts/homelab-deploy"
       why: The single deploy choke point and its guards
+    - path: "scripts/sync-runtime-checkout"
+      why: Deletes files on the hosts at every deploy (eng-gates#43)
+    - path: "scripts/deploy-sha-guard"
+      why: Records the deployed commit the runtime prune diffs from
     - path: "scripts/sync-cloudflare-dns"
       why: Changes how DNS records are written, not which ones
     - path: "scripts/dispatch-route-dns"
