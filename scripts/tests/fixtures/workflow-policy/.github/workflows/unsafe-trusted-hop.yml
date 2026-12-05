@@ -1,0 +1,19 @@
+name: Unsafe trusted-source hop
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["Trusted schedule"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    runs-on: [self-hosted, macmini]
+    if: github.repository == 'feocco/example'
+    steps:
+      - run: "true"

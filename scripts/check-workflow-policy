@@ -457,6 +457,22 @@ def validate(
                     )
                 )
 
+            if sensitive_runner and "workflow_run" in workflow.events:
+                runner_reason = (
+                    f"protected runner label(s) {', '.join(sorted(protected_labels))}"
+                    if protected_labels
+                    else "a runner selection that cannot be proven GitHub-hosted"
+                )
+                findings.append(
+                    Finding(
+                        workflow.relative_path,
+                        "workflow-run-runner",
+                        f"job {job_id!r} uses {runner_reason} and is triggered by "
+                        "workflow_run; put the job in the trusted schedule or "
+                        "workflow_dispatch workflow instead",
+                    )
+                )
+
             if (sensitive_runner or workflow_is_deploy) and not has_repository_guard(
                 job, repository
             ):

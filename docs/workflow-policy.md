@@ -18,6 +18,12 @@ reachable from:
 - a local reusable-workflow call rooted in one of those events; or
 - a transitive `workflow_run` chain rooted in one of those events.
 
+Those jobs also must not declare a `workflow_run` trigger, even when the
+source workflow is only `schedule` or `workflow_dispatch`. Put the self-hosted
+job in that trusted workflow instead. A `workflow_run` hop is rejected because
+an outsider can cause it once the source workflow later gains an untrusted
+event, and a schedule-only source is not a sufficient static proof.
+
 Jobs in an explicitly configured deploy workflow, jobs using a protected runner
 label, and jobs whose runner expression cannot be proven GitHub-hosted must
 include a literal repository identity guard:
