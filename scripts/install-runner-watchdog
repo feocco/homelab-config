@@ -127,6 +127,7 @@ install_files() {
     echo "would write ${INSTALL_DIR}/watchdog.conf"
     if [[ "${host}" == "macmini" ]]; then
       echo "would set WIFI_SELF_HEAL=1 in ${INSTALL_DIR}/watchdog.conf"
+      echo "would set DESKTOP_APP_WATCH=1 in ${INSTALL_DIR}/watchdog.conf"
     fi
     return
   fi
@@ -149,6 +150,11 @@ install_files() {
       echo "WIFI_SELF_HEAL=1"
       echo "WIFI_FAIL_THRESHOLD=3"
       echo "WIFI_CYCLE_COOLDOWN=1800"
+      echo "DESKTOP_APP_WATCH=1"
+      echo "DESKTOP_APP_BUNDLE_ID=com.anysphere.sand"
+      echo 'DESKTOP_APP_NAME="Grok Bot"'
+      echo 'DESKTOP_APP_EXECUTABLE="/Applications/Grok Bot.app/Contents/MacOS/Grok Bot"'
+      echo "DESKTOP_APP_DOWN_SECONDS=600"
     fi
   } > "${INSTALL_DIR}/watchdog.conf.new"
   chmod 644 "${INSTALL_DIR}/watchdog.conf.new"
@@ -271,6 +277,40 @@ PLIST
   echo "loaded ${label}, every ${INTERVAL_MINUTES} minutes"
 }
 
+mac_caffeinate_schedule() {
+  # Keep-awake has to be a KeepAlive job. A caffeinate started from the
+  # 5-minute watchdog run would be killed when that job exits. This agent
+  # does not change pmset (that needs sudo).
+  local label="com.feocco.runner-watchdog.caffeinate" uid plist logs
+  uid="$(id -u)"
+  plist="${HOME}/Library/LaunchAgents/${label}.plist"
+  logs="${HOME}/Library/Logs/runner-watchdog"
+  if [[ "${DRY_RUN}" == "true" ]]; then echo "would write ${plist} and load it"; return; fi
+  mkdir -p "${logs}"
+  cat > "${plist}.new" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/caffeinate</string>
+    <string>-s</string>
+    <string>-i</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>${logs}/caffeinate-stdout.log</string>
+  <key>StandardErrorPath</key><string>${logs}/caffeinate-stderr.log</string>
+</dict>
+</plist>
+PLIST
+  mv "${plist}.new" "${plist}"
+  reload_agent "${label}" "${plist}"
+  echo "loaded ${label} (KeepAlive caffeinate -s -i)"
+}
+
 TASKS_FILE="/usr/syno/etc/scheduled_tasks"
 
 nas_schedule() {
@@ -374,6 +414,7 @@ case "${action}" in
     if [[ "${host}" == "macmini" ]]; then
       mac_keepalive
       mac_schedule
+      mac_caffeinate_schedule
     else
       nas_schedule
     fi
@@ -419,6 +460,7 @@ case "${action}" in
       echo "  runner KeepAlive: $(/usr/libexec/PlistBuddy -c 'Print :KeepAlive' "${plist}" 2>&1)"
       echo "  runner RunAtLoad: $(/usr/libexec/PlistBuddy -c 'Print :RunAtLoad' "${plist}" 2>&1)"
       launchctl print "gui/$(id -u)/com.feocco.runner-watchdog" 2>&1 | grep -E 'state =|run interval|runs =|last exit' || echo "  watchdog LaunchAgent not loaded"
+      launchctl print "gui/$(id -u)/com.feocco.runner-watchdog.caffeinate" 2>&1 | grep -E 'state =|runs =|last exit|pid =' || echo "  caffeinate LaunchAgent not loaded"
     else
       grep -A1 -E "^name=${CRON_NAME}\$" "${TASKS_FILE}" >/dev/null && echo "  DSM task ${CRON_NAME} present" || echo "  DSM task ${CRON_NAME} MISSING"
       grep "runner-watchdog" /etc/crontab || echo "  no crontab line yet"
