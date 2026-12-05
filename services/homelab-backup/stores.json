@@ -17,13 +17,6 @@
       "source": "data/media"
     },
     {
-      "service": "fleet-catchup",
-      "name": "fleet-catchup",
-      "kind": "sqlite",
-      "path": "/stores/fleet-catchup/data/fleet-catchup.sqlite3",
-      "source": "data/fleet-catchup.sqlite3"
-    },
-    {
       "service": "homebox",
       "name": "homebox",
       "kind": "sqlite",
@@ -130,13 +123,6 @@
       "container": "streaming-sessions-postgres",
       "database": "streaming_sessions",
       "user": "streaming_sessions"
-    },
-    {
-      "service": "waiting",
-      "name": "waiting-feedback",
-      "kind": "sqlite",
-      "path": "/stores/waiting/data/waiting-feedback.sqlite3",
-      "source": "data/waiting-feedback.sqlite3"
     }
   ]
 }

@@ -21,7 +21,7 @@ unifi = runpy.run_path(str(root / "scripts" / "sync-unifi-dns"))
 cloudflare = runpy.run_path(str(root / "scripts" / "sync-cloudflare-dns"))
 
 desired = [
-    {"type": "A", "name": "waiting.home.feocco.com", "value": "100.81.237.11"},
+    {"type": "A", "name": "docs.home.feocco.com", "value": "100.81.237.11"},
     {"type": "A", "name": "pirate-radio.home.feocco.com", "value": "100.81.237.11"},
     {"type": "A", "name": "home.feocco.com", "value": "100.81.237.11"},
 ]

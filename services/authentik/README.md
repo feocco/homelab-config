@@ -165,7 +165,7 @@ Lifecycle, from the bot box:
 ```bash
 scripts/authentik-sa rotate sa-grok-bot   # issue or rotate, write the box secret, smoke test
 scripts/authentik-sa smoke sa-grok-bot    # HTTPS only; refuses http://
-scripts/authentik-sa fetch sa-grok-bot https://catchup.home.feocco.com/   # caller helper
+scripts/authentik-sa fetch sa-grok-bot <https url of a forward-auth app>   # caller helper
 scripts/authentik-sa list                 # accounts, groups, token ids and expiry (no values); fails if a current password is within 16 days of expiry or already expired, or the host job failed
 scripts/authentik-sa watchdog             # dead-man: fails if the weekly check has not passed in 8 days, its newest run failed, or a run is stuck
 scripts/authentik-sa revoke sa-grok-bot   # delete every app password and session

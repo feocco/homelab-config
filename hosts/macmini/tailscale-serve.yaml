@@ -46,10 +46,12 @@ services:
     enabled: true
     http_port: 8105
     target: http://127.0.0.1:8105
+  # Leftover: waiting left the catalog, but its tailnet HTTP handler on 8106
+  # stays advertised until a serve apply runs with enabled: false. Do not
+  # delete this entry until that apply has run.
   waiting:
-    enabled: true
+    enabled: false
     http_port: 8106
-    target: http://127.0.0.1:8106
   instacart-history-service:
     enabled: true
     http_port: 8100

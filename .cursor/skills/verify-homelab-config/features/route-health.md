@@ -30,5 +30,5 @@ Preconditions:
 
 - Homepage's `health_path` is `/`. The health URL is `https://home.feocco.com/`.
 - Authentik's `health_path` is `/-/health/ready/`. A 200 on `/` is not the health check.
-- Forward-auth bypasses `/health` on `waiting`, so that health URL can return 200 without a login. The redirect check uses `/`, not `/health`.
+- Forward-auth bypasses `/health` on `homelab-functions`, so that health URL can return 200 without a login. The redirect check uses `/`, not `/health`.
 - A fixture pass does not mean the homelab returned 200.

@@ -187,12 +187,12 @@ fi
 got_macmini="$(
   "${DEPLOY}" --host macmini --list-retired --base-dir "${ROOT}" --deploy-base-dir "${tmp}/unused-runtime"
 )"
-want_macmini="$(printf '%s\n' dashy homarr)"
+want_macmini="$(printf '%s\n' dashy fleet-catchup homarr waiting)"
 if [[ "${got_macmini}" != "${want_macmini}" ]]; then
   echo "FAIL real macmini list-retired: expected '${want_macmini}', got '${got_macmini}'"
   fail=1
 else
-  echo "ok real catalog retired names include dashy and homarr on macmini"
+  echo "ok real catalog retired names include dashy, fleet-catchup, homarr and waiting on macmini"
 fi
 got_nasfeo="$(
   "${DEPLOY}" --host nasfeo --list-retired --base-dir "${ROOT}" --deploy-base-dir "${tmp}/unused-runtime"

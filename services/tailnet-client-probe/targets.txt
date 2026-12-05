@@ -1,6 +1,5 @@
 # Generated from scripts/sync-cloudflare-dns --dry-run; scripts/tests/check-tailnet-client-probe keeps it in sync.
 auth.home.feocco.com
-catchup.home.feocco.com
 docs.home.feocco.com
 grafana.home.feocco.com
 hass-janitor.home.feocco.com
@@ -20,4 +19,3 @@ pirate-radio.home.feocco.com
 plant-monitor.home.feocco.com
 reader.home.feocco.com
 streaming-sessions.home.feocco.com
-waiting.home.feocco.com

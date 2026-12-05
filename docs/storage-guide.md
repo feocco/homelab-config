@@ -9,7 +9,7 @@ charter and in `.github/risk-paths.yml`; this page says where data goes.
 
 | Data | Store | Example today |
 | --- | --- | --- |
-| One service's own state: settings, queues, small history | Service-owned SQLite file in `services/<service>/data/` | fleet-catchup, waiting, mealie-planner, instacart-history-service |
+| One service's own state: settings, queues, small history | Service-owned SQLite file in `services/<service>/data/` | mealie-planner, instacart-history-service, homebox |
 | Records several bots read or audit: notifications, actions, workflow reports, feedback, alert state | A table in the homelab-functions ledger (`data/notifications.sqlite3`), reached only through the homelab-functions API | `notifications`, `notification_actions`, `workflow_reports` |
 | Relational data with several writers, large volume or an upstream app that requires it | A Postgres database and role for that service | Authentik, Mealie, Pirate Radio, streaming-sessions |
 | Events with more than one consumer, or that need replay | A Kafka topic on the existing broker | `ai-sessions.snapshots.v1` |
@@ -93,7 +93,7 @@ the Docker network only; never publish them on the tailnet.
 | homelab-functions `pebble-events.sqlite3` | Mac mini | SQLite | Nightly | Monthly drill |
 | homelab-functions `pebble-audio/` (Pebble ring recordings and JSON sidecars, kept permanently, about 11 to 15 MB per hour of speech) | Mac mini | Files | Nightly (`BACKUP_NIGHTLY_FILES`), weekly in the encrypted S3 archive (irreplaceable) | Monthly drill (file count and bytes) |
 | homelab-sre-agent `sre-agent.sqlite3` | Mac mini | SQLite | Nightly | Monthly drill |
-| fleet-catchup, waiting, mealie-planner, instacart-history-service, homebox, streaming-sessions collector | Mac mini | SQLite | Nightly | Monthly drill |
+| mealie-planner, instacart-history-service, homebox, streaming-sessions collector | Mac mini | SQLite | Nightly | Monthly drill |
 | authentik-postgres (16) | Mac mini | Postgres | Nightly | Monthly drill |
 | mealie-postgres (17) | Mac mini | Postgres | Nightly | Monthly drill |
 | pirate-radio-postgres (17) | Mac mini | Postgres | Nightly | Monthly drill |
