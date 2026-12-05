@@ -42,3 +42,13 @@ if str(value).lower() != expected.lower():
     raise SystemExit(f"{sys.argv[2]} expected {expected!r}, got {value!r}")
 PY
 }
+
+# homelab-deploy refuses a real deploy when scripts/validate-service-rollout
+# is missing, so fixture repos that deploy need one that passes.
+install_passing_validator() {
+  local repo="$1"
+
+  mkdir -p "${repo}/scripts"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "${repo}/scripts/validate-service-rollout"
+  chmod +x "${repo}/scripts/validate-service-rollout"
+}
