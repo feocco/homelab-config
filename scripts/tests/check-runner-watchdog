@@ -425,8 +425,11 @@ def test_wifi_self_heal(tmp: Path, broker) -> None:
     ping_mode = bin_dir / "ping.mode"
     route_mode = bin_dir / "route.mode"
     net_log = bin_dir / "networksetup.log"
+    power_file = bin_dir / "airport.power"
+    fail_on = bin_dir / "airport.fail-on"
     ping_mode.write_text("fail")
     route_mode.write_text("wifi")
+    power_file.write_text("On\n")
     write_exe(
         bin_dir / "ping",
         f'mode=$(cat "{ping_mode}")\n'
@@ -439,6 +442,9 @@ def test_wifi_self_heal(tmp: Path, broker) -> None:
         'if [ "$mode" = wifi ]; then\n'
         "  echo '    gateway: 192.168.1.1'\n"
         "  echo '  interface: en1'\n"
+        'elif [ "$mode" = none ]; then\n'
+        "  echo 'route: not in table' >&2\n"
+        "  exit 1\n"
         "else\n"
         "  echo '    gateway: 192.168.1.1'\n"
         "  echo '  interface: en0'\n"
@@ -447,12 +453,26 @@ def test_wifi_self_heal(tmp: Path, broker) -> None:
     write_exe(
         bin_dir / "networksetup",
         f'echo "$@" >> "{net_log}"\n'
+        f'power_file="{power_file}"\n'
+        f'fail_on="{fail_on}"\n'
         'if [ "$1" = -listallhardwareports ]; then\n'
         "  printf '%s\\n' 'Hardware Port: Ethernet' 'Device: en0' '' 'Hardware Port: Wi-Fi' 'Device: en1'\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [ "$1" = -getairportpower ]; then\n'
+        '  state=$(cat "$power_file" 2>/dev/null || echo On)\n'
+        '  echo "Wi-Fi Power ($2): $state"\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [ "$1" = -setairportpower ]; then\n'
+        '  if [ "$3" = on ] && [ -f "$fail_on" ]; then exit 1; fi\n'
+        '  if [ "$3" = off ]; then echo Off > "$power_file"; fi\n'
+        '  if [ "$3" = on ]; then echo On > "$power_file"; fi\n'
+        "  exit 0\n"
         "fi\n"
         "exit 0\n",
     )
-    env = {"WATCHDOG_PATH_PREFIX": str(bin_dir)}
+    env = {"WATCHDOG_TEST": "1", "WATCHDOG_PATH_PREFIX": str(bin_dir)}
 
     first = setup.run(**env)
     expect(first.returncode == 0, f"wifi first run failed: {first.stdout}{first.stderr}")
@@ -469,6 +489,10 @@ def test_wifi_self_heal(tmp: Path, broker) -> None:
         f"expected one off/on cycle after 3 failures, got {log!r}\n{third.stdout}",
     )
     expect(not (setup.dir / "attempts" / "wifi-fail-count").exists(), "fail count should clear after a cycle")
+    expect(not (setup.dir / "attempts" / "wifi-cycle-pending").exists(), "pending cycle should clear after on")
+    expect((setup.dir / "attempts" / "wifi-last-cycle").read_text().strip().isdigit(), "cooldown starts only after a full off+on")
+    heals = [item for item in broker.notifications if item["title"] == "Mac mini Wi-Fi was cycled"]
+    expect(len(heals) == 1 and heals[0]["tag"].startswith("rw-wifi-heal-"), f"expected one heal notify, got {broker.notifications}")
 
     net_log.write_text("")
     setup.run(**env)
@@ -501,6 +525,101 @@ def test_wifi_self_heal(tmp: Path, broker) -> None:
         not (other.dir / "attempts" / "wifi-fail-count").exists(),
         "WIFI_SELF_HEAL off must not write wifi state",
     )
+
+    # PATH prefix is ignored in production (no WATCHDOG_TEST marker).
+    prefix_only = Setup(tmp / "wifi-prefix", broker.url)
+    prefix_only.set_state({"incidents": {}, "resolved": {}})
+    (prefix_only.dir / "watchdog.conf").write_text(
+        (prefix_only.dir / "watchdog.conf").read_text() + "WIFI_SELF_HEAL=1\n"
+    )
+    prod = prefix_only.run(WATCHDOG_PATH_PREFIX=str(bin_dir))
+    expect(prod.returncode == 0, f"prod prefix run failed: {prod.stdout}{prod.stderr}")
+    expect(
+        not (prefix_only.dir / "attempts" / "wifi-fail-count").exists(),
+        "WATCHDOG_PATH_PREFIX without WATCHDOG_TEST must not use stubs or start a cycle",
+    )
+
+    # Half-finished cycle: off succeeded, on failed, Ethernet unplugged so
+    # there is no default route. The next tick must still issue on.
+    stuck = Setup(tmp / "wifi-stuck", broker.url)
+    stuck.set_state({"incidents": {}, "resolved": {}})
+    (stuck.dir / "watchdog.conf").write_text(
+        (stuck.dir / "watchdog.conf").read_text()
+        + "\n".join(
+            [
+                "WIFI_SELF_HEAL=1",
+                "WIFI_FAIL_THRESHOLD=3",
+                "WIFI_CYCLE_COOLDOWN=1800",
+                "WIFI_OFF_WAIT=0",
+                "WIFI_INET_TARGET=1.1.1.1",
+            ]
+        )
+        + "\n"
+    )
+    ping_mode.write_text("fail")
+    route_mode.write_text("wifi")
+    power_file.write_text("On\n")
+    fail_on.write_text("1\n")
+    net_log.write_text("")
+    for _ in range(3):
+        stuck.run(**env)
+    expect(
+        (stuck.dir / "attempts" / "wifi-cycle-pending").exists(),
+        "a failed on must leave a pending cycle",
+    )
+    expect(power_file.read_text().strip() == "Off", "radio should stay off when on fails")
+    expect((stuck.dir / "attempts" / "wifi-last-cycle").exists() is False, "cooldown must not start until on succeeds")
+    expect(
+        net_log.read_text().count("setairportpower en1 off") == 1
+        and "setairportpower en1 on" in net_log.read_text(),
+        f"expected off then a failed on, got {net_log.read_text()!r}",
+    )
+    # No default route, as when Ethernet is unplugged after Wi-Fi was turned off.
+    route_mode.write_text("none")
+    fail_on.unlink()
+    net_log.write_text("")
+    before = [item for item in broker.notifications if item["title"] == "Mac mini Wi-Fi was cycled"]
+    recovered = stuck.run(**env)
+    expect(recovered.returncode == 0, f"stuck-off recovery failed: {recovered.stdout}{recovered.stderr}")
+    recovered_log = net_log.read_text()
+    expect(
+        recovered_log.count("setairportpower en1 on") == 1 and "setairportpower en1 off" not in recovered_log,
+        f"recovery must issue on only, even with no default route: {recovered_log!r}\n{recovered.stdout}",
+    )
+    expect(power_file.read_text().strip() == "On", "radio should be on after recovery")
+    expect(not (stuck.dir / "attempts" / "wifi-cycle-pending").exists(), "pending should clear after recovery on")
+    expect((stuck.dir / "attempts" / "wifi-last-cycle").read_text().strip().isdigit(), "cooldown starts after the recovered on")
+    after = [item for item in broker.notifications if item["title"] == "Mac mini Wi-Fi was cycled"]
+    expect(len(after) == len(before) + 1, f"recovery should notify once, got {after}")
+
+    # Cooldown after the recovered pair must block a new off+on, even if pings fail.
+    route_mode.write_text("wifi")
+    net_log.write_text("")
+    for _ in range(3):
+        stuck.run(**env)
+    expect(
+        "setairportpower en1 off" not in (net_log.read_text() if net_log.exists() else ""),
+        "cooldown after a recovered pair must block a new cycle",
+    )
+
+    # getairportpower Off with no pending file and no default route still issues on.
+    orphan = Setup(tmp / "wifi-orphan", broker.url)
+    orphan.set_state({"incidents": {}, "resolved": {}})
+    (orphan.dir / "watchdog.conf").write_text(
+        (orphan.dir / "watchdog.conf").read_text()
+        + "WIFI_SELF_HEAL=1\nWIFI_OFF_WAIT=0\nWIFI_INET_TARGET=1.1.1.1\n"
+    )
+    route_mode.write_text("none")
+    power_file.write_text("Off\n")
+    net_log.write_text("")
+    orphaned = orphan.run(**env)
+    expect(orphaned.returncode == 0, f"orphan off recovery failed: {orphaned.stdout}{orphaned.stderr}")
+    orphan_log = net_log.read_text()
+    expect(
+        orphan_log.count("setairportpower en1 on") == 1 and "setairportpower en1 off" not in orphan_log,
+        f"power off must issue on with no default route: {orphan_log!r}\n{orphaned.stdout}",
+    )
+    expect(power_file.read_text().strip() == "On", "orphan recovery should turn the radio on")
 
 
 def test_installer() -> None:
