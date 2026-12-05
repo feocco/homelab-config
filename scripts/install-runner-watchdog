@@ -255,7 +255,7 @@ mac_schedule() {
   uid="$(id -u)"
   plist="${HOME}/Library/LaunchAgents/${label}.plist"
   logs="${HOME}/Library/Logs/runner-watchdog"
-  if [[ "${DRY_RUN}" == "true" ]]; then echo "would write ${plist} and load it"; return; fi
+  if [[ "${DRY_RUN}" == "true" ]]; then echo "would write ${plist} (mode 644) and load it"; return; fi
   mkdir -p "${logs}"
   cat > "${plist}.new" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -273,6 +273,7 @@ mac_schedule() {
 </plist>
 PLIST
   mv "${plist}.new" "${plist}"
+  chmod 644 "${plist}"
   reload_agent "${label}" "${plist}"
   echo "loaded ${label}, every ${INTERVAL_MINUTES} minutes"
 }
@@ -285,7 +286,7 @@ mac_caffeinate_schedule() {
   uid="$(id -u)"
   plist="${HOME}/Library/LaunchAgents/${label}.plist"
   logs="${HOME}/Library/Logs/runner-watchdog"
-  if [[ "${DRY_RUN}" == "true" ]]; then echo "would write ${plist} and load it"; return; fi
+  if [[ "${DRY_RUN}" == "true" ]]; then echo "would write ${plist} (mode 644) and load it"; return; fi
   mkdir -p "${logs}"
   cat > "${plist}.new" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -307,6 +308,7 @@ mac_caffeinate_schedule() {
 </plist>
 PLIST
   mv "${plist}.new" "${plist}"
+  chmod 644 "${plist}"
   reload_agent "${label}" "${plist}"
   echo "loaded ${label} (KeepAlive caffeinate -s -i)"
 }
