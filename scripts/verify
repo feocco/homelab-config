@@ -205,7 +205,7 @@ job_workflow_policy() {
         --no-persisted-credentials .github/workflows/authentik-service-accounts.yml \
         --no-persisted-credentials .github/workflows/authentik-sa-weekly-check.yml \
         --no-persisted-credentials .github/workflows/authentik-sa-watchdog.yml \
-        --no-persisted-credentials .github/workflows/runner-watch-notify.yml &&
+        --no-persisted-credentials .github/workflows/runner-watch.yml &&
       scripts/tests/check-workflow-policy &&
       scripts/tests/check-route-auth &&
       scripts/tests/check-idp-isolation

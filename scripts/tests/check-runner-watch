@@ -751,42 +751,45 @@ def workflow_on(document: dict) -> dict:
 def test_workflows() -> None:
     detect_path = REPO / ".github" / "workflows" / "runner-watch.yml"
     notify_path = REPO / ".github" / "workflows" / "runner-watch-notify.yml"
-    detect = yaml.safe_load(detect_path.read_text())
-    notify = yaml.safe_load(notify_path.read_text())
-    detect_on = workflow_on(detect)
-    notify_on = workflow_on(notify)
-    if detect["jobs"]["detect"]["runs-on"] != "ubuntu-latest":
+    if notify_path.exists():
+        raise AssertionError("runner-watch-notify.yml must be removed; notify belongs in runner-watch.yml")
+    document = yaml.safe_load(detect_path.read_text())
+    triggers = workflow_on(document)
+    if "workflow_run" in triggers:
+        raise AssertionError("runner-watch must not use a workflow_run hop")
+    if "schedule" not in triggers or "workflow_dispatch" not in triggers:
+        raise AssertionError("runner-watch must stay on schedule and workflow_dispatch")
+    detect_job = document["jobs"]["detect"]
+    notify_job = document["jobs"]["notify"]
+    if detect_job["runs-on"] != "ubuntu-latest":
         raise AssertionError("detect must run on a GitHub-hosted runner")
-    if "8091" in detect_path.read_text() or "notify/joe" in detect_path.read_text():
+    if "8091" in str(detect_job) or "notify/joe" in str(detect_job):
         raise AssertionError("detect must not call homelab-functions")
-    notify_job = notify["jobs"]["notify"]
     if notify_job["runs-on"] != ["self-hosted", "macmini"]:
         raise AssertionError(notify_job["runs-on"])
+    if notify_job.get("needs") != "detect":
+        raise AssertionError("notify must run after detect in the same workflow")
     if not str(notify_job["if"]).startswith("github.repository == 'feocco/homelab-config'"):
         raise AssertionError("notify job is missing the repository guard")
-    if "http://127.0.0.1:8091" not in notify_path.read_text():
+    notify_yaml = yaml.safe_dump(notify_job)
+    if "http://127.0.0.1:8091" not in notify_yaml:
         raise AssertionError("notify must use the macmini loopback broker")
-    if "contents: write" in notify_path.read_text() or "git push" in notify_path.read_text():
+    if "contents: write" in notify_yaml or "git push" in notify_yaml:
         raise AssertionError("notify must not write git state")
-    if "HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN" not in notify_path.read_text():
+    if "HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN" not in notify_yaml:
         raise AssertionError("notify must reuse the existing homelab-functions token")
     secrets = [
         line.strip()
-        for line in notify_path.read_text().splitlines()
+        for line in notify_yaml.splitlines()
         if "secrets." in line and "HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN" not in line
     ]
     if secrets:
         raise AssertionError(f"notify references an unexpected secret: {secrets}")
-    detect_permissions = detect["jobs"]["detect"]["permissions"]
+    detect_permissions = detect_job["permissions"]
     if detect_permissions.get("actions") != "read" or detect_permissions.get("contents") != "write":
         raise AssertionError(detect_permissions)
-    if "schedule" not in detect_on or "schedule" not in notify_on:
-        raise AssertionError("both workflows should be scheduled")
-    sources = notify_on["workflow_run"]["workflows"]
-    if sources != ["Runner watch"]:
-        raise AssertionError(sources)
-    if notify.get("concurrency", {}).get("cancel-in-progress") is not True:
-        raise AssertionError("notify should keep a single pending job while macmini is offline")
+    if document.get("concurrency", {}).get("cancel-in-progress") is not True:
+        raise AssertionError("runner-watch should keep a single pending job while macmini is offline")
 
 
 def main() -> None:
