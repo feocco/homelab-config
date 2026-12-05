@@ -78,13 +78,14 @@ Keep application code and runtime configuration separate.
      `$homelab-authentik-app-integration` to coordinate the app repo, Authentik
      blueprint, secrets, route, and authorization validation.
    - For Mac containers calling other Mac-hosted services, use `host.docker.internal`. For NAS-to-Mac calls, use the Mac mini Tailnet name once NAS Tailscale is verified.
-   - For user-facing HTTP services, add monitoring coverage in
-     `services/homelab-monitor/prometheus/prometheus.yml` under
-     `blackbox-http`, add the important service containers to the Grafana
-     `homelab_container_restart` alert regex, and update
-     `scripts/check-macmini-monitor-health` so validation fails if the probe
-     or container metrics are missing. State explicitly if monitoring is
-     intentionally deferred.
+   - For user-facing HTTP services, set `monitoring: true` or
+     `monitoring_hosts` in ops.yaml, with `http_port` and `health_path`.
+     Add the Prometheus `blackbox-http` target and the service containers to
+     the Grafana `homelab_container_restart` alert regex.
+     `scripts/check-macmini-monitor-health` builds its probe and container
+     queries from those ops.yaml fields. `scripts/tests/check-blackbox-targets`
+     fails if the Prometheus target or the restart regex drifts. State
+     explicitly if monitoring is intentionally deferred.
    - Add `.env.example`; do not add real `.env`.
    - If the service needs runtime environment values, use `$homelab-github-secrets` to add tracked non-secret values to `<service>/.env.config`, regenerate workflow secret mappings, and validate rendering. Follow `AGENTS.md` for `optional_env`, private overlays, and `route_auth`.
    - Make an explicit SRE decision for every repo-managed app service:
