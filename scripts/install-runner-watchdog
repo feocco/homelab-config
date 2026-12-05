@@ -1,0 +1,416 @@
+#!/usr/bin/env bash
+# Install the runner keep-alive and the peer runner watchdog on a host.
+#
+#   install-runner-watchdog <macmini|nasfeo> install [--dry-run] [--token-stdin]
+#   install-runner-watchdog <macmini|nasfeo> public-key
+#   install-runner-watchdog <macmini|nasfeo> authorize-key [--from <ipv4>] < peer-public-key
+#   install-runner-watchdog <macmini|nasfeo> status
+#
+# Run it on the host itself, from a checkout of this repo. The NAS needs root
+# (sudo). It is safe to rerun.
+#
+# install
+#   macmini: sets KeepAlive and RunAtLoad on the runner's LaunchAgent so launchd
+#            restarts it after a crash or reboot, installs the watchdog under
+#            ~/runner-watchdog and a LaunchAgent that runs it every 5 minutes.
+#   nasfeo:  the runner container already has restart: unless-stopped
+#            (github-runner/docker-compose.yml), so Docker restarts it after a
+#            crash, a daemon restart and a reboot. This installs the watchdog
+#            under /volume1/docker/runner-watchdog and a DSM Task Scheduler task
+#            that runs it every 5 minutes.
+#   Both:    --token-stdin stores HOMELAB_FUNCTIONS_TOKEN (read from stdin, never
+#            printed) in watchdog.env, mode 600.
+# public-key
+#   Print this host's watchdog public key. Give it to the other host's
+#   authorize-key.
+# authorize-key
+#   Read the peer's public key on stdin and allow it to run only
+#   runner-restart-local here (restrict + forced command).
+# status
+#   Show what is installed and scheduled.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FILES=(runner-watch runner-watchdog runner-restart-local)
+CRON_NAME="hl-runner-watchdog"
+INTERVAL_MINUTES=5
+
+usage() { sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//' >&2; }
+
+DRY_RUN="false"
+TOKEN_STDIN="false"
+FROM_IP=""
+
+run() {
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    printf 'would run:'; printf ' %q' "$@"; printf '\n'
+  else
+    "$@"
+  fi
+}
+
+host="${1:-}"
+action="${2:-}"
+if [[ -z "${host}" || -z "${action}" ]]; then
+  usage
+  exit 2
+fi
+shift 2
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) DRY_RUN="true" ;;
+    --token-stdin) TOKEN_STDIN="true" ;;
+    --from)
+      shift
+      FROM_IP="${1:-}"
+      ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage; exit 2 ;;
+  esac
+  shift
+done
+
+case "${host}" in
+  macmini)
+    if [[ "$(uname -s)" != "Darwin" ]]; then echo "macmini must run on macOS" >&2; exit 2; fi
+    AUTH_USER="$(id -un)"
+    INSTALL_DIR="${HOME}/runner-watchdog"
+    PEER_NAME="nasfeo-homelab"
+    PEER_USER="feocco"
+    PEER_HOST="nasfeo.taildf3445.ts.net"
+    NOTIFY_URL="http://127.0.0.1:8091"
+    PYTHON_MODE="local"
+    RESTART_COMMAND_PREFIX=""
+    LOCAL_CONTAINER=""
+    RUNNER_LABEL="actions.runner.feocco-homelab-config.macmini-homelab"
+    ;;
+  nasfeo)
+    if [[ "$(uname -s)" != "Linux" ]]; then echo "nasfeo must run on the NAS" >&2; exit 2; fi
+    if [[ "$(id -u)" != "0" && "${DRY_RUN}" != "true" ]]; then echo "nasfeo install needs root: run with sudo" >&2; exit 2; fi
+    AUTH_USER="feocco"
+    INSTALL_DIR="/volume1/docker/runner-watchdog"
+    PEER_NAME="macmini-homelab"
+    PEER_USER="maclab"
+    PEER_HOST="maclabs-mac-mini.taildf3445.ts.net"
+    NOTIFY_URL="http://maclabs-mac-mini.taildf3445.ts.net:8091"
+    PYTHON_MODE="docker"
+    RESTART_COMMAND_PREFIX="sudo -n "
+    LOCAL_CONTAINER="github-runner-homelab"
+    ;;
+  *) echo "host must be macmini or nasfeo" >&2; exit 2 ;;
+esac
+
+KEY="${INSTALL_DIR}/watchdog_ed25519"
+user_home() { eval "printf '%s' ~$1"; }
+
+ensure_key() {
+  if [[ -f "${KEY}" ]]; then
+    run chmod 600 "${KEY}"
+    return
+  fi
+  run mkdir -p "${INSTALL_DIR}"
+  run ssh-keygen -q -t ed25519 -N "" -C "runner-watchdog@${host}" -f "${KEY}"
+  # Synology shares hand out 755 through inherited ACLs, and ssh refuses that.
+  run chmod 600 "${KEY}"
+}
+
+install_files() {
+  run mkdir -p "${INSTALL_DIR}" "${INSTALL_DIR}/state"
+  run chmod 700 "${INSTALL_DIR}"
+  for name in "${FILES[@]}"; do
+    run cp "${SCRIPT_DIR}/${name}" "${INSTALL_DIR}/${name}.new"
+    run chmod 755 "${INSTALL_DIR}/${name}.new"
+    run mv "${INSTALL_DIR}/${name}.new" "${INSTALL_DIR}/${name}"
+  done
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    echo "would write ${INSTALL_DIR}/watchdog.conf"
+    return
+  fi
+  {
+    echo "# Written by scripts/install-runner-watchdog. Rerun it instead of editing."
+    echo "PEER_NAME=${PEER_NAME}"
+    echo "PEER_SSH=${PEER_USER}@${PEER_HOST}"
+    echo "NOTIFY_URL=${NOTIFY_URL}"
+    echo "PYTHON_MODE=${PYTHON_MODE}"
+    echo "SSH_KEY=${KEY}"
+    echo "KNOWN_HOSTS=${INSTALL_DIR}/known_hosts"
+    echo "STATE_DIR=${INSTALL_DIR}/state"
+    echo "ENV_FILE=${INSTALL_DIR}/watchdog.env"
+    echo "LOG_FILE=${INSTALL_DIR}/watchdog.log"
+    if [[ "${PYTHON_MODE}" == "docker" ]]; then
+      echo "PYTHON_IMAGE=python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
+    fi
+    if [[ -n "${LOCAL_CONTAINER}" ]]; then echo "LOCAL_CONTAINER=${LOCAL_CONTAINER}"; fi
+  } > "${INSTALL_DIR}/watchdog.conf.new"
+  chmod 644 "${INSTALL_DIR}/watchdog.conf.new"
+  mv "${INSTALL_DIR}/watchdog.conf.new" "${INSTALL_DIR}/watchdog.conf"
+}
+
+ensure_known_hosts() {
+  # Pin the peer's host key once, here, so the watchdog can use strict checking.
+  # Older DSM ssh has no StrictHostKeyChecking=accept-new and no ssh-keyscan,
+  # so fall back to a connection that offers no credentials and records the key.
+  local known="${INSTALL_DIR}/known_hosts"
+  if [[ "${DRY_RUN}" == "true" ]]; then echo "would pin ${PEER_HOST} in ${known}"; return; fi
+  if [[ -s "${known}" ]] && ssh-keygen -F "${PEER_HOST}" -f "${known}" >/dev/null 2>&1; then return; fi
+  if command -v ssh-keyscan >/dev/null 2>&1; then
+    ssh-keyscan -T 10 -t ed25519 "${PEER_HOST}" 2>/dev/null | grep -v '^#' >> "${known}" || true
+  else
+    ssh -o BatchMode=yes -o PreferredAuthentications=none -o ConnectTimeout=10 \
+      -o StrictHostKeyChecking=no -o UserKnownHostsFile="${known}" "${PEER_USER}@${PEER_HOST}" true >/dev/null 2>&1 || true
+  fi
+  ssh-keygen -F "${PEER_HOST}" -f "${known}" >/dev/null 2>&1 || { echo "could not read ${PEER_HOST}'s host key; is it reachable?" >&2; exit 2; }
+}
+
+install_token() {
+  if [[ "${TOKEN_STDIN}" == "true" ]]; then
+    if [[ "${DRY_RUN}" == "true" ]]; then echo "would store the token from stdin in ${INSTALL_DIR}/watchdog.env (mode 600)"; return; fi
+    local token
+    token="$(tr -d '\r\n' | sed 's/[[:space:]]//g')"
+    [[ -n "${token}" ]] || { echo "token on stdin was empty" >&2; exit 2; }
+    ( umask 077; printf 'HOMELAB_FUNCTIONS_TOKEN=%s\n' "${token}" > "${INSTALL_DIR}/watchdog.env.new" )
+    mv "${INSTALL_DIR}/watchdog.env.new" "${INSTALL_DIR}/watchdog.env"
+    token=""
+  fi
+  if [[ "${DRY_RUN}" != "true" && ! -s "${INSTALL_DIR}/watchdog.env" ]]; then
+    echo "missing ${INSTALL_DIR}/watchdog.env: rerun with --token-stdin" >&2
+    exit 2
+  fi
+  run chmod 600 "${INSTALL_DIR}/watchdog.env" 2>/dev/null || true
+}
+
+plist_set_true() {
+  # plist_set_true <plist> <key>: make a boolean key true; print "changed" when it was not.
+  local plist="$1" key="$2" current
+  current="$(/usr/libexec/PlistBuddy -c "Print :${key}" "${plist}" 2>/dev/null || true)"
+  if [[ "${current}" == "true" ]]; then return 1; fi
+  if [[ "${DRY_RUN}" == "true" ]]; then echo "would set ${key}=true in ${plist}"; return 0; fi
+  if [[ -n "${current}" ]]; then
+    /usr/libexec/PlistBuddy -c "Set :${key} true" "${plist}"
+  else
+    /usr/libexec/PlistBuddy -c "Add :${key} bool true" "${plist}"
+  fi
+  return 0
+}
+
+reload_agent() {
+  # reload_agent <label> <plist>: bootout is asynchronous, so wait until launchd
+  # has dropped the job before bootstrapping it again, and retry a busy bootstrap.
+  local label="$1" plist="$2" uid i
+  uid="$(id -u)"
+  if [[ "${DRY_RUN}" == "true" ]]; then echo "would reload ${label} from ${plist}"; return; fi
+  launchctl bootout "gui/${uid}/${label}" 2>/dev/null || true
+  for i in $(seq 1 20); do
+    launchctl print "gui/${uid}/${label}" >/dev/null 2>&1 || break
+    sleep 1
+  done
+  for i in $(seq 1 10); do
+    if launchctl bootstrap "gui/${uid}" "${plist}" 2>/dev/null; then return; fi
+    sleep 1
+  done
+  echo "launchctl could not load ${label}; the job is NOT running. Load it with: launchctl bootstrap gui/${uid} ${plist}" >&2
+  exit 1
+}
+
+mac_keepalive() {
+  local plist="${HOME}/Library/LaunchAgents/${RUNNER_LABEL}.plist" uid changed="false"
+  uid="$(id -u)"
+  [[ -f "${plist}" ]] || { echo "runner LaunchAgent not found: ${plist}" >&2; exit 2; }
+  plist_set_true "${plist}" KeepAlive && changed="true"
+  plist_set_true "${plist}" RunAtLoad && changed="true"
+  if [[ "${changed}" != "true" ]]; then
+    echo "runner LaunchAgent already has KeepAlive and RunAtLoad"
+    return
+  fi
+  if pgrep -f 'Runner\.Worker' >/dev/null 2>&1; then
+    echo "a job is running; the plist is updated but launchd keeps the old job until it is reloaded." >&2
+    echo "rerun install when the runner is idle." >&2
+    exit 3
+  fi
+  reload_agent "${RUNNER_LABEL}" "${plist}"
+  echo "reloaded ${RUNNER_LABEL} with KeepAlive"
+}
+
+mac_schedule() {
+  local label="com.feocco.runner-watchdog" uid plist logs
+  uid="$(id -u)"
+  plist="${HOME}/Library/LaunchAgents/${label}.plist"
+  logs="${HOME}/Library/Logs/runner-watchdog"
+  if [[ "${DRY_RUN}" == "true" ]]; then echo "would write ${plist} and load it"; return; fi
+  mkdir -p "${logs}"
+  cat > "${plist}.new" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${label}</string>
+  <key>ProgramArguments</key>
+  <array><string>${INSTALL_DIR}/runner-watchdog</string><string>run</string></array>
+  <key>StartInterval</key><integer>$((INTERVAL_MINUTES * 60))</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>${logs}/stdout.log</string>
+  <key>StandardErrorPath</key><string>${logs}/stderr.log</string>
+</dict>
+</plist>
+PLIST
+  mv "${plist}.new" "${plist}"
+  reload_agent "${label}" "${plist}"
+  echo "loaded ${label}, every ${INTERVAL_MINUTES} minutes"
+}
+
+TASKS_FILE="/usr/syno/etc/scheduled_tasks"
+
+nas_schedule() {
+  local cmd="${INSTALL_DIR}/runner-watchdog run" encoded id
+  if [[ "${DRY_RUN}" == "true" ]]; then echo "would add DSM task ${CRON_NAME} to ${TASKS_FILE} and run synoschedtask --sync"; return; fi
+  if grep -q "^name=${CRON_NAME}\$" "${TASKS_FILE}"; then
+    echo "DSM task ${CRON_NAME} already exists"
+    return
+  fi
+  encoded="$(printf '%s' "${cmd}" | base64 | tr -d '\n')"
+  id="$(awk -F= '/^id=/{ if ($2+0 > m) m = $2+0 } END { print m+1 }' "${TASKS_FILE}")"
+  mkdir -p /usr/syno/etc/scheduled_tasks_backup
+  cp -p "${TASKS_FILE}" "/usr/syno/etc/scheduled_tasks_backup/scheduled_tasks_$(date +%s)"
+  cp -p "${TASKS_FILE}" "${TASKS_FILE}.new"
+  cat >> "${TASKS_FILE}.new" <<TASK
+
+[${id}]
+id=${id}
+last work hour=23
+can edit owner=1
+can delete from ui=1
+edit dialog=SYNO.SDS.TaskScheduler.EditDialog
+type=daily
+action=#common:run#: ${cmd}
+can edit from ui=1
+week=1111111
+app name=#common:command_line#
+name=${CRON_NAME}
+can run app same time=1
+owner=0
+repeat min store config=[1,5,10,15,20,30]
+repeat hour store config=
+simple edit form=1
+repeat hour=0
+listable=1
+app args={"notify_enable":false,"notify_if_error":false,"notify_mail":"","script":"${cmd}"} 
+state=enabled
+can run task same time=0
+start day=0
+cmd=${encoded}
+run hour=0
+edit form=SYNO.SDS.TaskScheduler.Script.FormPanel
+app=SYNO.SDS.TaskScheduler.Script
+run min=0
+start month=0
+can edit name=1
+start year=0
+can run from ui=1
+repeat min=${INTERVAL_MINUTES}
+TASK
+  mv "${TASKS_FILE}.new" "${TASKS_FILE}"
+  /usr/syno/bin/synoschedtask --sync
+  echo "added DSM task ${CRON_NAME} (id ${id}), every ${INTERVAL_MINUTES} minutes"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if grep -q "synoschedtask --run id=${id}\$" /etc/crontab; then
+      echo "crontab line for id ${id} is in place"
+      return
+    fi
+    sleep 1
+  done
+  echo "warning: no crontab line for id ${id} yet; check 'status' in a minute" >&2
+}
+
+forced_command() {
+  printf '%s%s/runner-restart-local' "${RESTART_COMMAND_PREFIX}" "${INSTALL_DIR}"
+}
+
+# The source IP of the peer on the tailnet. Never written to the repo; resolved
+# on the host. --from lets a test pass a documentation address.
+peer_from_ip() {
+  if [[ -n "${FROM_IP}" ]]; then
+    printf '%s' "${FROM_IP}"
+    return
+  fi
+  local ip
+  ip="$(getent ahostsv4 "${PEER_HOST}" 2>/dev/null | awk '{print $1; exit}')"
+  if [[ -z "${ip}" ]]; then
+    ip="$(getent hosts "${PEER_HOST}" 2>/dev/null | awk '{print $1; exit}')"
+  fi
+  for py in python3 python; do
+    if [[ -z "${ip}" ]] && command -v "${py}" >/dev/null 2>&1; then
+      ip="$("${py}" -c "import socket,sys; print(socket.getaddrinfo(sys.argv[1], 22, socket.AF_INET)[0][4][0])" "${PEER_HOST}" 2>/dev/null || true)"
+    fi
+  done
+  if [[ -z "${ip}" ]] && [[ -s "${INSTALL_DIR}/known_hosts" ]]; then
+    ip="$(awk -v h="${PEER_HOST}" 'index($1, h)==1 { n=$1; sub(/.*?,/,"",n); if (n ~ /^[0-9.]+$/) { print n; exit } }' "${INSTALL_DIR}/known_hosts")"
+  fi
+  if [[ -z "${ip}" || ! "${ip}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "could not resolve ${PEER_HOST} to a tailnet IPv4 for from=; pass --from" >&2
+    exit 2
+  fi
+  printf '%s' "${ip}"
+}
+
+case "${action}" in
+  install)
+    install_files
+    ensure_key
+    ensure_known_hosts
+    install_token
+    if [[ "${host}" == "macmini" ]]; then
+      mac_keepalive
+      mac_schedule
+    else
+      nas_schedule
+    fi
+    echo "Next: public-key here, authorize-key on the peer, and the same the other way."
+    ;;
+  public-key)
+    ensure_key
+    cat "${KEY}.pub"
+    ;;
+  authorize-key)
+    key_line="$(head -n 1)"
+    if [[ ! "${key_line}" =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+\ runner-watchdog@[A-Za-z0-9._-]+$ ]]; then
+      echo "stdin must be one ssh-ed25519 public key commented runner-watchdog@<host>" >&2
+      exit 2
+    fi
+    comment="${key_line##* }"
+    auth_home="$(user_home "${AUTH_USER}")"
+    auth_file="${auth_home}/.ssh/authorized_keys"
+    from_ip="$(peer_from_ip)"
+    entry="from=\"${from_ip}\",restrict,command=\"$(forced_command)\" ${key_line}"
+    if [[ "${DRY_RUN}" == "true" ]]; then echo "would write to ${auth_file}: ${entry}"; exit 0; fi
+    mkdir -p "${auth_home}/.ssh"
+    touch "${auth_file}"
+    { grep -v " ${comment}\$" "${auth_file}" || true; printf '%s\n' "${entry}"; } > "${auth_file}.new"
+    chmod 600 "${auth_file}.new"
+    if [[ "$(id -u)" == "0" ]]; then chown --reference="${auth_file}" "${auth_file}.new" 2>/dev/null || true; fi
+    mv "${auth_file}.new" "${auth_file}"
+    echo "authorized ${comment} for ${AUTH_USER}: from=<set>, forced to $(forced_command)"
+    ;;
+  status)
+    echo "install dir: ${INSTALL_DIR} mode=$(stat -c %a "${INSTALL_DIR}" 2>/dev/null || stat -f %OLp "${INSTALL_DIR}")"
+    for name in "${FILES[@]}" watchdog.conf; do
+      if [[ -f "${INSTALL_DIR}/${name}" ]]; then
+        if command -v sha256sum >/dev/null 2>&1; then sum="$(sha256sum "${INSTALL_DIR}/${name}" | cut -c1-12)"; else sum="$(shasum -a 256 "${INSTALL_DIR}/${name}" | cut -c1-12)"; fi
+        echo "  ${name} ${sum}"
+      else
+        echo "  ${name} MISSING"
+      fi
+    done
+    [[ -s "${INSTALL_DIR}/watchdog.env" ]] && echo "  watchdog.env present" || echo "  watchdog.env MISSING"
+    if [[ "${host}" == "macmini" ]]; then
+      plist="${HOME}/Library/LaunchAgents/${RUNNER_LABEL}.plist"
+      echo "  runner KeepAlive: $(/usr/libexec/PlistBuddy -c 'Print :KeepAlive' "${plist}" 2>&1)"
+      echo "  runner RunAtLoad: $(/usr/libexec/PlistBuddy -c 'Print :RunAtLoad' "${plist}" 2>&1)"
+      launchctl print "gui/$(id -u)/com.feocco.runner-watchdog" 2>&1 | grep -E 'state =|run interval|runs =|last exit' || echo "  watchdog LaunchAgent not loaded"
+    else
+      grep -A1 -E "^name=${CRON_NAME}\$" "${TASKS_FILE}" >/dev/null && echo "  DSM task ${CRON_NAME} present" || echo "  DSM task ${CRON_NAME} MISSING"
+      grep "runner-watchdog" /etc/crontab || echo "  no crontab line yet"
+    fi
+    ;;
+  *) usage; exit 2 ;;
+esac

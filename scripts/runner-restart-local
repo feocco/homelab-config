@@ -1,0 +1,101 @@
+#!/bin/sh
+# Restart this host's GitHub Actions runner and say what happened.
+#
+# Runs on the host that owns the runner. The peer host's watchdog reaches it
+# through an ssh key whose authorized_keys entry is forced to run only this
+# script, so the key cannot do anything else. It takes no arguments.
+#
+#   macOS: launchctl kickstart -k on the runner's LaunchAgent
+#   DSM:   docker restart on the runner container
+#
+# It refuses while a job is running, so a restart never kills a Deploy.
+# Exit 0: restarted and the listener is back. 1: restart failed or the
+# listener did not return. 4: refused because a job is running. 5: refused
+# because state/maintenance exists (touch it to pause restarts on purpose).
+#
+# Overrides, used by tests and by hosts with other names:
+#   RUNNER_LAUNCHD_LABEL  RUNNER_CONTAINER  RUNNER_DOCKER_BIN  RUNNER_WAIT_SECONDS
+
+set -u
+# RUNNER_TEST_BIN puts stub commands first in tests. sshd does not pass
+# environment variables to a forced command, so the peer cannot set it.
+PATH="${RUNNER_TEST_BIN:+$RUNNER_TEST_BIN:}/usr/local/bin:/usr/syno/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH
+
+LABEL="${RUNNER_LAUNCHD_LABEL:-actions.runner.feocco-homelab-config.macmini-homelab}"
+CONTAINER="${RUNNER_CONTAINER:-github-runner-homelab}"
+DOCKER="${RUNNER_DOCKER_BIN:-docker}"
+WAIT="${RUNNER_WAIT_SECONDS:-60}"
+
+say() { printf '%s\n' "$*"; }
+
+here=$(cd "$(dirname "$0")" && pwd)
+if [ -e "$here/state/maintenance" ]; then
+  say "refused: $here/state/maintenance exists"
+  exit 5
+fi
+
+wait_for() {
+  # wait_for <command...>: poll once a second until it succeeds or WAIT passes.
+  waited=0
+  while [ "$waited" -lt "$WAIT" ]; do
+    if "$@" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  return 1
+}
+
+mac_listener() { pgrep -f 'Runner\.Listener' >/dev/null 2>&1; }
+mac_worker() { pgrep -f 'Runner\.Worker' >/dev/null 2>&1; }
+
+restart_macos() {
+  uid=$(id -u)
+  if mac_worker; then
+    say "refused: a job is running on $LABEL"
+    return 4
+  fi
+  if ! launchctl kickstart -k "gui/$uid/$LABEL"; then
+    say "failed: launchctl kickstart -k gui/$uid/$LABEL"
+    return 1
+  fi
+  if wait_for mac_listener; then
+    say "restarted $LABEL; listener pid $(pgrep -f 'Runner\.Listener' | head -n 1)"
+    return 0
+  fi
+  say "failed: $LABEL restarted but Runner.Listener did not return in ${WAIT}s"
+  return 1
+}
+
+container_state() { "$DOCKER" inspect -f '{{.State.Status}}' "$CONTAINER" 2>/dev/null; }
+container_top() { "$DOCKER" top "$CONTAINER" 2>/dev/null; }
+container_listener() { [ "$(container_state)" = running ] && container_top | grep -q 'Runner\.Listener'; }
+
+restart_docker() {
+  if ! state=$(container_state); then
+    say "failed: container $CONTAINER not found"
+    return 1
+  fi
+  if [ "$state" = running ] && container_top | grep -q 'Runner\.Worker'; then
+    say "refused: a job is running in $CONTAINER"
+    return 4
+  fi
+  if ! "$DOCKER" restart "$CONTAINER" >/dev/null; then
+    say "failed: docker restart $CONTAINER"
+    return 1
+  fi
+  if wait_for container_listener; then
+    say "restarted container $CONTAINER; Runner.Listener is running"
+    return 0
+  fi
+  say "failed: $CONTAINER restarted but Runner.Listener did not return in ${WAIT}s"
+  return 1
+}
+
+case "$(uname -s)" in
+  Darwin) restart_macos ;;
+  Linux) restart_docker ;;
+  *) say "failed: unsupported OS $(uname -s)"; exit 1 ;;
+esac

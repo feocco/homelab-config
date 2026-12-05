@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""Prove the runner watchdog alerts once, restarts the peer, reports the outcome and stops."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import shutil
+import json
+import os
+import stat
+import subprocess
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPTS = REPO / "scripts"
+WATCHDOG = SCRIPTS / "runner-watchdog"
+RESTART = SCRIPTS / "runner-restart-local"
+INSTALL = SCRIPTS / "install-runner-watchdog"
+RUNNER_WATCH = SCRIPTS / "runner-watch"
+
+
+def load_broker():
+    loader = importlib.machinery.SourceFileLoader("check_runner_watch", str(SCRIPTS / "tests" / "check-runner-watch"))
+    spec = importlib.util.spec_from_loader("check_runner_watch", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+WATCH = load_broker()
+TOKEN = WATCH.TOKEN
+PEER = "macmini-homelab"
+OPENED = "2026-12-04T22:00:00Z"
+INCIDENT_TAG = "rw-runner-offline-25-20261204T220000Z"
+
+
+def offline_state(name: str = PEER) -> dict:
+    key = "runner-offline:25"
+    return {
+        "incidents": {
+            key: {
+                "message": f"Self-hosted runner {name} (id 25) status is offline.",
+                "opened_at": OPENED,
+                "tag": INCIDENT_TAG,
+                "title": f"{name} runner is offline",
+                "url": "https://github.com/feocco/homelab-config/settings/actions/runners",
+            }
+        },
+        "resolved": {},
+    }
+
+
+def write_exe(path: Path, body: str) -> None:
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
+class Setup:
+    """A throwaway install directory with a stub ssh that records its arguments."""
+
+    def __init__(self, root: Path, broker_url: str) -> None:
+        self.dir = root
+        self.state_file = root / "state.json"
+        self.ssh_log = root / "ssh.log"
+        self.ssh_rc = root / "ssh.rc"
+        self.ssh_out = root / "ssh.out"
+        self.bin = root / "bin"
+        self.bin.mkdir(parents=True)
+        write_exe(
+            self.bin / "ssh",
+            f'echo "$@" >> "{self.ssh_log}"\n'
+            f'cat "{self.ssh_out}" 2>/dev/null\n'
+            f'exit "$(cat "{self.ssh_rc}" 2>/dev/null || echo 0)"\n',
+        )
+        (root / "watchdog.env").write_text(f"HOMELAB_FUNCTIONS_TOKEN={TOKEN}\n")
+        (root / "watchdog.conf").write_text(
+            "\n".join(
+                [
+                    f"PEER_NAME={PEER}",
+                    "PEER_SSH=maclab@peer.example.test",
+                    f"NOTIFY_URL={broker_url}",
+                    f"SSH_KEY={root}/key",
+                    f"KNOWN_HOSTS={root}/known_hosts",
+                    f"STATE_DIR={root}/attempts",
+                    f"STATE_FILE={self.state_file}",
+                    f"SSH_BIN={self.bin}/ssh",
+                    "PYTHON_BIN=python3",
+                    "MAX_ATTEMPTS=3",
+                ]
+            )
+            + "\n"
+        )
+        for name in ("runner-watch", "runner-watchdog"):
+            (root / name).write_bytes((SCRIPTS / name).read_bytes())
+            (root / name).chmod(0o755)
+
+    def set_state(self, state: dict) -> None:
+        self.state_file.write_text(json.dumps(state))
+
+    def ssh_calls(self) -> list[str]:
+        return self.ssh_log.read_text().splitlines() if self.ssh_log.exists() else []
+
+    def run(self, **env: str) -> subprocess.CompletedProcess[str]:
+        merged = {**os.environ, "RUNNER_WATCHDOG_CONFIG": str(self.dir / "watchdog.conf"), "COOLDOWN_SECONDS": "0", **env}
+        return subprocess.run(
+            [str(self.dir / "runner-watchdog"), "run"], text=True, capture_output=True, env=merged, check=False
+        )
+
+
+def expect(condition: bool, message: str) -> None:
+    if not condition:
+        raise AssertionError(message)
+
+
+def titles(broker) -> list[str]:
+    return [item["title"] for item in broker.notifications]
+
+
+def test_peer_incident(tmp: Path) -> None:
+    state = tmp / "peer-state.json"
+
+    def peer(name: str, fmt: str = "json") -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(RUNNER_WATCH), "peer-incident", "--peer-name", name, "--state-file", str(state), "--format", fmt],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    state.write_text(json.dumps(offline_state()))
+    found = peer(PEER)
+    expect(found.returncode == 0 and json.loads(found.stdout)["tag"] == INCIDENT_TAG, f"offline peer not found: {found}")
+    lines = peer(PEER, "lines").stdout.splitlines()
+    expect(len(lines) == 4 and lines[0] == INCIDENT_TAG, f"lines format wrong: {lines}")
+    expect(peer("nasfeo-homelab").stdout == "", "a different runner must not match")
+    queued = offline_state()
+    queued["incidents"]["deploy-queued:9"] = queued["incidents"].pop("runner-offline:25")
+    state.write_text(json.dumps(queued))
+    expect(peer(PEER).stdout == "", "only runner-offline incidents match")
+    state.write_text(json.dumps({"incidents": {}, "resolved": {}}))
+    expect(peer(PEER).stdout == "", "no incident means no output")
+    state.write_text("not json")
+    expect(peer(PEER).returncode != 0, "a corrupt state file must fail")
+    bad = offline_state()
+    bad["incidents"]["runner-offline:25"]["tag"] = "../../outside/pwn"
+    state.write_text(json.dumps(bad))
+    rejected = peer(PEER)
+    expect(
+        rejected.returncode != 0 and "../../outside/pwn" not in rejected.stdout,
+        f"a path-traversal tag must fail closed: {rejected.returncode} {rejected.stdout!r} {rejected.stderr!r}",
+    )
+
+
+def test_watchdog_flow(tmp: Path, broker) -> None:
+    setup = Setup(tmp / "flow", broker.url)
+    setup.set_state({"incidents": {}, "resolved": {}})
+    quiet = setup.run()
+    expect(quiet.returncode == 0 and not setup.ssh_calls() and not broker.notifications, f"quiet run acted: {quiet.stdout}")
+
+    setup.set_state(offline_state("nasfeo-homelab"))
+    other = setup.run()
+    expect(other.returncode == 0 and not setup.ssh_calls(), "an offline runner that is not the peer must be ignored")
+
+    setup.set_state(offline_state())
+    setup.ssh_out.write_text("restarted actions.runner.test; listener pid 99\n")
+    first = setup.run()
+    expect(first.returncode == 0, f"first run failed:\n{first.stdout}\n{first.stderr}")
+    expect(len(setup.ssh_calls()) == 1, f"expected one restart, got {setup.ssh_calls()}")
+    call = setup.ssh_calls()[0]
+    for needle in ("-i " + str(tmp / "flow" / "key"), "BatchMode=yes", "IdentitiesOnly=yes", "maclab@peer.example.test"):
+        expect(needle in call, f"ssh call lacks {needle}: {call}")
+    expect(
+        [item["tag"] for item in broker.notifications] == [INCIDENT_TAG, INCIDENT_TAG + "-restart-1"],
+        f"alert then outcome expected, got {[item['tag'] for item in broker.notifications]}",
+    )
+    expect(titles(broker)[0] == f"{PEER} runner is offline", f"alert title wrong: {titles(broker)}")
+    expect("listener pid 99" in broker.notifications[1]["message"], "outcome must carry the restart output")
+    expect(all(item["group"] == "runner-watch" for item in broker.notifications), "notifications must use the runner-watch group")
+
+    # Same ledger tag as the runner-watch notify job: a second pass must not phone again.
+    broker.posts = 0
+    setup.run(COOLDOWN_SECONDS="3600")
+    expect(len(setup.ssh_calls()) == 1 and broker.posts == 0, "cooldown must hold off a second restart and any resend")
+
+    setup.ssh_rc.write_text("4")
+    setup.ssh_out.write_text("refused: a job is running on actions.runner.test\n")
+    second = setup.run()
+    expect(second.returncode == 0 and len(setup.ssh_calls()) == 2, "second attempt should run after the cooldown")
+    expect(
+        broker.notifications[-1]["tag"] == INCIDENT_TAG + "-restart-2" and "Refused" in broker.notifications[-1]["message"],
+        f"refusal not reported: {broker.notifications[-1]}",
+    )
+
+    setup.ssh_rc.write_text("255")
+    setup.ssh_out.write_text("ssh: connect to host peer.example.test port 22: Connection refused\n")
+    setup.run()
+    expect("Restart failed (exit 255)" in broker.notifications[-1]["message"], f"failure not reported: {broker.notifications[-1]}")
+
+    before = len(broker.notifications)
+    setup.run()
+    setup.run()
+    expect(len(setup.ssh_calls()) == 3, "no restart after MAX_ATTEMPTS")
+    gave_up = [item for item in broker.notifications[before:] if item["tag"] == INCIDENT_TAG + "-gave-up"]
+    expect(len(gave_up) == 1, f"gave-up must be sent exactly once, got {len(gave_up)}")
+
+    setup.set_state({"incidents": {}, "resolved": {}})
+    setup.run()
+    expect(not (tmp / "flow" / "attempts" / "restart-floor").exists(), "the restart floor must clear once the peer stays up past the cooldown")
+
+
+
+def test_flap_keeps_the_attempt_floor(tmp: Path, broker) -> None:
+    """A flap must not reset the 3-attempt cap or page Joe again."""
+    setup = Setup(tmp / "flap", broker.url)
+    setup.ssh_out.write_text("restarted actions.runner.test; listener pid 99\n")
+    setup.set_state(offline_state())
+    first = setup.run()
+    expect(first.returncode == 0 and len(setup.ssh_calls()) == 1, f"first restart failed: {first.stdout}")
+    expect((tmp / "flap" / "attempts" / "restart-floor").exists(), "floor should be written after a restart")
+
+    broker.posts = 0
+    setup.set_state({"incidents": {}, "resolved": {}})
+    cleared = setup.run(COOLDOWN_SECONDS="3600")
+    expect(cleared.returncode == 0 and len(setup.ssh_calls()) == 1 and broker.posts == 0, "clearing the incident must not restart or page")
+    expect((tmp / "flap" / "attempts" / "restart-floor").exists(), "floor must survive the incident ending")
+
+    setup.set_state(offline_state())
+    # New tag, same peer, still inside the floor window.
+    again = json.loads(setup.state_file.read_text())
+    again["incidents"]["runner-offline:25"]["tag"] = "rw-runner-offline-25-20261204T230000Z"
+    again["incidents"]["runner-offline:25"]["opened_at"] = "2026-12-04T23:00:00Z"
+    setup.set_state(again)
+    second = setup.run()  # cooldown 0, but incident is open so the floor is not reset
+    expect(second.returncode == 0 and len(setup.ssh_calls()) == 2, f"second restart should continue the floor, not start over: {second.stdout}")
+    expect(broker.posts == 1 and broker.notifications[-1]["tag"] == "rw-runner-offline-25-20261204T230000Z-restart-2", f"flap must not send a new offline alert, only restart 2: {[i['tag'] for i in broker.notifications]}")
+
+    setup.run()  # restart 3
+    broker.posts = 0
+    last = setup.run()
+    expect(len(setup.ssh_calls()) == 3, "the cap must hold across the flap")
+    expect(last.returncode == 0 and broker.posts == 1 and broker.notifications[-1]["tag"].endswith("-gave-up"), f"gave-up once after 3 attempts across flaps: {broker.notifications[-1]}")
+
+    broker.posts = 0
+    setup.set_state({"incidents": {}, "resolved": {}})
+    setup.run(COOLDOWN_SECONDS="3600")
+    setup.set_state(offline_state())
+    setup.run(COOLDOWN_SECONDS="3600")
+    expect(len(setup.ssh_calls()) == 3 and broker.posts == 0, "a flap after giving up must not restart or page again")
+
+
+def test_alert_not_repeated_when_notify_job_already_sent(tmp: Path, broker) -> None:
+    broker.notifications.clear()
+    setup = Setup(tmp / "dedupe", broker.url)
+    setup.set_state(offline_state())
+    broker.notifications.append({"tag": INCIDENT_TAG, "title": "sent by the notify job"})
+    broker.posts = 0
+    setup.run()
+    expect(broker.posts == 1, f"only the restart outcome should post, got {broker.posts} posts")
+    expect(broker.notifications[-1]["tag"] == INCIDENT_TAG + "-restart-1", "outcome should be the only new notification")
+
+
+def test_failures_do_not_restart(tmp: Path, broker) -> None:
+    setup = Setup(tmp / "failures", broker.url)
+    setup.set_state(offline_state())
+    broker.notifications.clear()
+    broker.list_status = 500
+    try:
+        failed = setup.run()
+    finally:
+        broker.list_status = 200
+    expect(len(setup.ssh_calls()) == 1, "a broker outage must not block the restart")
+    expect(failed.returncode == 0, "the watchdog should still finish")
+    setup.state_file.write_text("not json")
+    corrupt = setup.run()
+    expect(corrupt.returncode == 1 and len(setup.ssh_calls()) == 1, "unreadable state must not restart anything")
+
+
+def test_maintenance_and_local_start(tmp: Path, broker) -> None:
+    setup = Setup(tmp / "maint", broker.url)
+    setup.set_state(offline_state())
+    broker.notifications.clear()
+    (tmp / "maint" / "attempts").mkdir(parents=True, exist_ok=True)
+    (tmp / "maint" / "attempts" / "maintenance").write_text("")
+    paused = setup.run()
+    expect(paused.returncode == 0 and not setup.ssh_calls() and not broker.notifications, "maintenance flag must pause the watchdog")
+    expect("paused" in paused.stdout, f"pause not logged: {paused.stdout}")
+    (tmp / "maint" / "attempts" / "maintenance").unlink()
+
+    docker_log = tmp / "maint" / "docker.log"
+    docker = tmp / "maint" / "docker"
+    write_exe(docker, f'echo "$@" >> "{docker_log}"\ncase "$1" in inspect) echo "$FAKE_CONTAINER_STATE" ;; esac\n')
+    setup.set_state({"incidents": {}, "resolved": {}})
+    conf = tmp / "maint" / "watchdog.conf"
+    conf.write_text(conf.read_text() + f"LOCAL_CONTAINER=runner-test\nDOCKER_BIN={docker}\n")
+    setup.run(FAKE_CONTAINER_STATE="exited")
+    expect("start runner-test" in docker_log.read_text(), f"an exited local runner must be started: {docker_log.read_text()}")
+    docker_log.unlink()
+    setup.run(FAKE_CONTAINER_STATE="running")
+    expect("start" not in docker_log.read_text(), "a running local runner must be left alone")
+
+
+def restart_env(tmp: Path, **extra: str) -> dict[str, str]:
+    return {**os.environ, "RUNNER_TEST_BIN": str(tmp / "bin"), "RUNNER_WAIT_SECONDS": "2", **extra}
+
+
+def run_restart(tmp: Path, **extra: str) -> subprocess.CompletedProcess[str]:
+    script = tmp / "runner-restart-local"
+    if not script.exists():
+        script = RESTART
+    return subprocess.run([str(script)], text=True, capture_output=True, env=restart_env(tmp, **extra), check=False)
+
+
+def test_restart_macos(tmp: Path) -> None:
+    root = tmp / "mac"
+    bin_dir = root / "bin"
+    bin_dir.mkdir(parents=True)
+    log = root / "launchctl.log"
+    write_exe(bin_dir / "uname", 'echo Darwin\n')
+    write_exe(bin_dir / "id", 'echo 501\n')
+    write_exe(bin_dir / "launchctl", f'echo "$@" >> "{log}"\nexit "${{FAKE_LAUNCHCTL_RC:-0}}"\n')
+    write_exe(
+        bin_dir / "pgrep",
+        'case "$2" in\n'
+        f'  *Worker*) [ -f "{root}/worker" ] && echo 321 && exit 0; exit 1 ;;\n'
+        f'  *Listener*) [ -f "{root}/listener" ] && echo 123 && exit 0; exit 1 ;;\n'
+        'esac\nexit 1\n',
+    )
+    (root / "listener").write_text("")
+    ok = run_restart(root, RUNNER_LAUNCHD_LABEL="actions.runner.test")
+    expect(ok.returncode == 0, f"mac restart failed:\n{ok.stdout}{ok.stderr}")
+    expect("kickstart -k gui/501/actions.runner.test" in log.read_text(), f"wrong launchctl call: {log.read_text()}")
+    expect("listener pid 123" in ok.stdout, f"mac outcome text wrong: {ok.stdout}")
+
+    log.unlink()
+    (root / "worker").write_text("")
+    busy = run_restart(root)
+    expect(busy.returncode == 4 and not log.exists(), "a running job must block the restart")
+    expect("refused" in busy.stdout, f"busy text wrong: {busy.stdout}")
+    (root / "worker").unlink()
+
+    (root / "listener").unlink()
+    gone = run_restart(root)
+    expect(gone.returncode == 1 and "did not return" in gone.stdout, f"missing listener not reported: {gone.stdout}")
+    (root / "listener").write_text("")
+    bad = run_restart(root, FAKE_LAUNCHCTL_RC="5")
+    expect(bad.returncode == 1 and "failed: launchctl kickstart" in bad.stdout, f"kickstart failure not reported: {bad.stdout}")
+
+
+def test_restart_docker(tmp: Path) -> None:
+    root = tmp / "nas"
+    bin_dir = root / "bin"
+    bin_dir.mkdir(parents=True)
+    log = root / "docker.log"
+    write_exe(bin_dir / "uname", 'echo Linux\n')
+    docker = root / "docker"
+    write_exe(
+        docker,
+        f'echo "$@" >> "{log}"\n'
+        'case "$1" in\n'
+        '  inspect) [ -f "$FAKE_DIR/missing" ] && exit 1; echo running ;;\n'
+        '  top) [ -f "$FAKE_DIR/listener" ] && echo "root 1 /runner/bin/Runner.Listener run"; [ -f "$FAKE_DIR/worker" ] && echo "root 2 /runner/bin/Runner.Worker spawnclient"; exit 0 ;;\n'
+        '  restart) exit "${FAKE_RESTART_RC:-0}" ;;\n'
+        'esac\n',
+    )
+    (root / "listener").write_text("")
+    (root / "state").mkdir()
+    shutil.copy(RESTART, root / "runner-restart-local")
+    env = {"RUNNER_DOCKER_BIN": str(docker), "RUNNER_CONTAINER": "runner-test", "FAKE_DIR": str(root)}
+    ok = run_restart(root, **env)
+    expect(ok.returncode == 0 and "restart runner-test" in log.read_text(), f"docker restart failed:\n{ok.stdout}{ok.stderr}")
+    expect("Runner.Listener is running" in ok.stdout, f"docker outcome text wrong: {ok.stdout}")
+
+    (root / "state" / "maintenance").write_text("")
+    paused = run_restart(root, **env)
+    expect(paused.returncode == 5 and "maintenance" in paused.stdout, f"maintenance flag must refuse a restart: {paused.stdout}")
+    (root / "state" / "maintenance").unlink()
+
+    log.unlink()
+    (root / "worker").write_text("")
+    busy = run_restart(root, **env)
+    expect(busy.returncode == 4 and "restart" not in (log.read_text() if log.exists() else ""), "a running job must block docker restart")
+    (root / "worker").unlink()
+
+    (root / "missing").write_text("")
+    missing = run_restart(root, **env)
+    expect(missing.returncode == 1 and "not found" in missing.stdout, f"missing container not reported: {missing.stdout}")
+    (root / "missing").unlink()
+
+    (root / "listener").unlink()
+    gone = run_restart(root, **env)
+    expect(gone.returncode == 1 and "did not return" in gone.stdout, f"missing listener not reported: {gone.stdout}")
+
+
+PUBLIC_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGVAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA runner-watchdog@nasfeo"
+
+
+def installer(host: str, action: str, *args: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(INSTALL), host, action, *args], input=stdin, text=True, capture_output=True, check=False
+    )
+
+
+def test_installer() -> None:
+    if os_is_mac():
+        mac = installer("macmini", "authorize-key", "--dry-run", "--from", "192.0.2.1", stdin=PUBLIC_KEY + "\n")
+        expect(
+            mac.returncode == 0 and 'from="192.0.2.1",restrict,command="/' in mac.stdout and "sudo" not in mac.stdout,
+            f"macmini authorize-key wrong:\n{mac.stdout}{mac.stderr}",
+        )
+    nas = installer("nasfeo", "authorize-key", "--dry-run", "--from", "192.0.2.1", stdin=PUBLIC_KEY + "\n")
+    expect(
+        nas.returncode == 0
+        and 'from="192.0.2.1",restrict,command="sudo -n /volume1/docker/runner-watchdog/runner-restart-local" ' + PUBLIC_KEY in nas.stdout,
+        f"nasfeo authorize-key wrong:\n{nas.stdout}{nas.stderr}",
+    )
+    for bad in ("ssh-rsa AAAA x", PUBLIC_KEY + " extra", 'ssh-ed25519 AAAA runner-watchdog@x"; rm -rf /', ""):
+        rejected = installer("nasfeo", "authorize-key", "--dry-run", "--from", "192.0.2.1", stdin=bad + "\n")
+        expect(rejected.returncode == 2 and "stdin must be" in rejected.stderr, f"bad key accepted: {bad!r}")
+    plan = installer("nasfeo", "install", "--dry-run")
+    expect(plan.returncode == 0 and "DSM task hl-runner-watchdog" in plan.stdout, f"nas dry run wrong:\n{plan.stdout}{plan.stderr}")
+    expect(installer("nowhere", "install").returncode == 2, "an unknown host must be refused")
+
+
+def os_is_mac() -> bool:
+    return os.uname().sysname == "Darwin"
+
+
+def main() -> None:
+    broker = WATCH.Broker()
+    try:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            test_peer_incident(tmp)
+            test_watchdog_flow(tmp, broker)
+            test_flap_keeps_the_attempt_floor(tmp, broker)
+            test_alert_not_repeated_when_notify_job_already_sent(tmp, broker)
+            test_failures_do_not_restart(tmp, broker)
+            test_maintenance_and_local_start(tmp, broker)
+            test_restart_macos(tmp)
+            test_restart_docker(tmp)
+            test_installer()
+    finally:
+        broker.close()
+    print("Runner watchdog checks passed.")
+
+
+if __name__ == "__main__":
+    main()
