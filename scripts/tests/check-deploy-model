@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Check the TLA+ model of scripts/homelab-deploy and that the real script matches it.
+
+1. TLC proves every invariant in specs/homelab-deploy/HomelabDeploy.cfg.
+2. TLC must still find the ConfigProof counterexample in
+   specs/homelab-deploy/HomelabDeployConfigProof.cfg. This is a strict xfail:
+   when the script is fixed the check fails, and the fix is to move ConfigProof
+   into HomelabDeploy.cfg and delete the other cfg.
+3. The real script is run on stubbed fixtures for the situations the model names.
+   The validator-missing probe asserts today's behavior (provenance without
+   config proof) and fails once the script refuses, for the same reason.
+
+Needs Java 17+ and tla2tools.jar: set TLA2TOOLS_JAR (and JAVA if java is not on
+PATH). Missing tools fail the check. --allow-missing-tools skips only step 1 and 2.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+SPEC_DIR = REPO / "specs" / "homelab-deploy"
+SCRIPT = REPO / "scripts" / "homelab-deploy"
+
+
+def fail(message: str) -> None:
+    print(f"FAIL: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def run_tlc(java: str, jar: str, cfg: str) -> subprocess.CompletedProcess[str]:
+    # TLC writes error traces next to the spec, so run it on a copy.
+    with tempfile.TemporaryDirectory() as work:
+        for name in ("HomelabDeploy.tla", cfg):
+            shutil.copy(SPEC_DIR / name, work)
+        return subprocess.run(
+            [java, "-cp", jar, "tlc2.TLC", "-workers", "1", "-cleanup", "-metadir", str(Path(work) / "meta"),
+             "-config", cfg, "HomelabDeploy.tla"],
+            cwd=work, text=True, capture_output=True, check=False,
+        )
+
+
+def check_model(java: str, jar: str) -> None:
+    held = run_tlc(java, jar, "HomelabDeploy.cfg")
+    if held.returncode != 0 or "No error has been found" not in held.stdout:
+        fail("TLC found an error in HomelabDeploy.cfg:\n" + held.stdout[-3000:])
+    print("model: every invariant in HomelabDeploy.cfg holds")
+    known = run_tlc(java, jar, "HomelabDeployConfigProof.cfg")
+    if "Invariant ConfigProof is violated" not in known.stdout:
+        fail(
+            "ConfigProof now holds. The script no longer deploys without config proof. "
+            "Move INVARIANT ConfigProof into HomelabDeploy.cfg and delete HomelabDeployConfigProof.cfg."
+        )
+    if 'configProof = "skipped_absent"' not in known.stdout:
+        fail("ConfigProof is violated by a different path than a missing validator:\n" + known.stdout[-3000:])
+    print("model: ConfigProof counterexample still found (known finding, validator missing)")
+
+
+class Fixture:
+    """A git repo plus runtime dir with stub docker tools, for one deploy invocation."""
+
+    def __init__(self, root: Path, service: str = "demo", compose: str | None = None) -> None:
+        self.root = root
+        self.repo = root / "repo"
+        self.runtime = root / "runtime"
+        self.bin = root / "bin"
+        self.log = root / "compose.log"
+        self.service = service
+        for path in (self.repo / "scripts", self.repo / "hosts" / "macmini",
+                     self.runtime / "services" / service, self.runtime / "scripts", self.bin):
+            path.mkdir(parents=True)
+        shutil.copy(SCRIPT, self.repo / "scripts" / "homelab-deploy")
+        shutil.copy(REPO / "scripts" / "lib-service-secrets", self.repo / "scripts" / "lib-service-secrets")
+        (self.repo / "scripts" / "homelab-deploy").chmod(0o755)
+        (self.repo / "hosts" / "macmini" / "services.yaml").write_text(
+            f"host:\n  name: macmini\n  deploy_base_dir: {self.runtime}\n\n"
+            f"services:\n  {service}:\n    path: services/{service}\n    enabled: true\n"
+        )
+        (self.runtime / "services" / service / "docker-compose.yml").write_text(
+            compose or f"services:\n  {service}:\n    image: ghcr.io/feocco/{service}:latest\n"
+        )
+        self.set_validator("pass")
+        self.write_tool("docker-compose", (
+            '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$COMPOSE_LOG"\n'
+            'if [ "$1" = pull ] && [ -n "${PULL_DENIED:-}" ]; then echo "denied: access forbidden"; exit 1; fi\n'
+            'if [ "$1" = up ] && [ -n "${COMPOSE_FAIL:-}" ]; then exit 1; fi\nexit 0\n'
+        ))
+        self.write_tool("docker", (
+            '#!/usr/bin/env bash\ncase "$1" in\n'
+            '  ps) echo "CONTAINER ID   IMAGE   NAMES";;\n'
+            '  run) if [ -n "${SOCKET_FAIL:-}" ]; then exit 1; fi; echo 999;;\nesac\nexit 0\n'
+        ))
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "user.name", "Deploy Model Test")
+        self.commit()
+
+    def git(self, *args: str) -> None:
+        subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True)
+
+    def commit(self) -> None:
+        self.git("add", ".")
+        self.git("commit", "-q", "--allow-empty", "-m", "fixture")
+
+    def write_tool(self, name: str, body: str) -> None:
+        path = self.bin / name
+        path.write_text(body)
+        path.chmod(0o755)
+
+    def set_validator(self, mode: str) -> None:
+        path = self.repo / "scripts" / "validate-service-rollout"
+        if mode == "absent":
+            path.unlink(missing_ok=True)
+            return
+        path.write_text("#!/usr/bin/env bash\nexit " + ("0" if mode == "pass" else "1") + "\n")
+        path.chmod(0o755)
+
+    def deploy(self, *flags: str, env: dict[str, str] | None = None, commit: bool = True) -> subprocess.CompletedProcess[str]:
+        if commit:
+            self.commit()
+        environment = {k: v for k, v in os.environ.items() if k not in ("GITHUB_REF_NAME", "DOCKER_SOCKET_GID")}
+        environment.update(PATH=f"{self.bin}:{os.environ['PATH']}", COMPOSE_LOG=str(self.log),
+                           HOMELAB_CONFIG_DIR=str(self.repo), **(env or {}))
+        return subprocess.run(
+            [str(self.repo / "scripts" / "homelab-deploy"), "--host", "macmini", self.service, *flags,
+             "--deploy-base-dir", str(self.runtime)],
+            text=True, capture_output=True, env=environment, check=False, cwd=self.root,
+        )
+
+    @property
+    def compose_calls(self) -> str:
+        return self.log.read_text() if self.log.exists() else ""
+
+    @property
+    def provenance(self) -> dict | None:
+        path = self.runtime / ".homelab-deploy-state" / "macmini" / f"{self.service}.json"
+        return json.loads(path.read_text()) if path.exists() else None
+
+
+def expect(condition: bool, label: str, result: subprocess.CompletedProcess[str] | None = None) -> None:
+    if not condition:
+        detail = f"\n--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}" if result else ""
+        fail(f"{label}{detail}")
+    print(f"script: {label}")
+
+
+def stopped_before_compose(fx: Fixture, result: subprocess.CompletedProcess[str], code: int, label: str) -> None:
+    expect(result.returncode == code and "up -d" not in fx.compose_calls and fx.provenance is None,
+           f"{label}: exit {code}, no compose up, no provenance", result)
+
+
+def check_script() -> None:
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+
+        def fixture(name: str, **kwargs) -> Fixture:
+            return Fixture(root / name, **kwargs)
+
+        fx = fixture("clean")
+        result = fx.deploy()
+        expect(result.returncode == 0 and "up -d" in fx.compose_calls and fx.provenance is not None
+               and fx.provenance["git_dirty"] is False and fx.provenance["canary"] is False,
+               "clean deploy runs compose up and records provenance", result)
+
+        fx = fixture("dry-run")
+        fx.set_validator("fail")
+        result = fx.deploy("--dry-run")
+        expect(result.returncode == 0 and fx.compose_calls == "" and fx.provenance is None,
+               "dry-run skips validation and writes nothing", result)
+
+        fx = fixture("dirty")
+        (fx.repo / "dirty.txt").write_text("x")
+        result = fx.deploy(commit=False)
+        stopped_before_compose(fx, result, 3, "dirty tree is refused")
+
+        fx = fixture("canary")
+        fx.git("checkout", "-q", "-b", "feature")
+        result = fx.deploy()
+        stopped_before_compose(fx, result, 3, "feature branch without --canary is refused")
+        result = fx.deploy("--canary")
+        expect(result.returncode == 0 and fx.provenance is not None and fx.provenance["canary"] is True,
+               "feature branch with --canary deploys and records canary", result)
+
+        fx = fixture("config-fail")
+        fx.set_validator("fail")
+        result = fx.deploy()
+        stopped_before_compose(fx, result, 3, "failing config validation is refused")
+        result = fx.deploy("--skip-config-validate")
+        expect(result.returncode == 0 and fx.provenance is not None,
+               "--skip-config-validate still deploys past a failing validator", result)
+
+        fx = fixture("validator-absent")
+        fx.set_validator("absent")
+        result = fx.deploy()
+        if result.returncode != 0 or fx.provenance is None:
+            fail(
+                "a missing validator now stops the deploy. The ConfigProof gap is closed. "
+                "Promote ConfigProof into HomelabDeploy.cfg and make this probe assert the refusal."
+            )
+        expect("deploying without config proof" in result.stderr,
+               "KNOWN GAP: a missing validator deploys and records provenance without config proof", result)
+
+        fx = fixture("prepare-ok", service="caddy")
+        (fx.runtime / "scripts" / "generate-caddy-config").write_text("#!/usr/bin/env bash\nexit 0\n")
+        (fx.runtime / "scripts" / "generate-caddy-config").chmod(0o755)
+        result = fx.deploy()
+        expect(result.returncode == 0 and fx.provenance is not None,
+               "caddy deploys when its generator succeeds (control for the next probe)", result)
+
+        fx = fixture("prepare-fail", service="caddy")
+        (fx.runtime / "scripts" / "generate-caddy-config").write_text("#!/usr/bin/env bash\nexit 1\n")
+        (fx.runtime / "scripts" / "generate-caddy-config").chmod(0o755)
+        result = fx.deploy()
+        expect(result.returncode != 0 and "up -d" not in fx.compose_calls and fx.provenance is None,
+               "a failing generator stops the deploy before compose up", result)
+
+        fx = fixture("pull-auth")
+        result = fx.deploy(env={"PULL_DENIED": "1"})
+        stopped_before_compose(fx, result, 2, "a denied image pull is refused")
+
+        fx = fixture("socket", compose="services:\n  demo:\n    image: ghcr.io/feocco/demo:latest\n"
+                                       "    environment:\n      - DOCKER_SOCKET_GID=${DOCKER_SOCKET_GID}\n")
+        result = fx.deploy(env={"SOCKET_FAIL": "1"})
+        stopped_before_compose(fx, result, 1, "an unreadable Docker socket group is refused")
+
+        fx = fixture("compose-fail")
+        result = fx.deploy(env={"COMPOSE_FAIL": "1"})
+        expect(result.returncode == 1 and fx.provenance is None,
+               "a failing compose up exits 1 and records no provenance", result)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--allow-missing-tools", action="store_true",
+                        help="skip the TLC steps when java or tla2tools.jar is missing")
+    args = parser.parse_args()
+    java = os.environ.get("JAVA") or shutil.which("java") or ""
+    jar = os.environ.get("TLA2TOOLS_JAR", "")
+    if java and jar and Path(jar).is_file():
+        check_model(java, jar)
+    elif args.allow_missing_tools:
+        print("model: skipped (java or TLA2TOOLS_JAR missing)")
+    else:
+        fail("java and TLA2TOOLS_JAR are required (use --allow-missing-tools to skip TLC)")
+    check_script()
+    print("Deploy model checks passed.")
+
+
+if __name__ == "__main__":
+    main()
