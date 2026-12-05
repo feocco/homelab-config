@@ -27,6 +27,7 @@ from typing import Any, Callable
 GITHUB_API = "https://api.github.com"
 STATE_FILE = "state.json"
 DEFAULT_BRANCH = "runner-watch-state"
+DEFAULT_STATE_URL = "https://raw.githubusercontent.com/feocco/homelab-config/runner-watch-state/state.json"
 DEFAULT_THRESHOLD_SECONDS = 15 * 60
 NOTIFY_GROUP = "runner-watch"
 RETRY_STATUSES = {502, 504}
@@ -750,6 +751,88 @@ def command_deliver(args: argparse.Namespace) -> int:
     return 0
 
 
+def read_state_url(url: str) -> dict[str, Any] | None:
+    """Read state.json from the public repo. None when the branch does not exist yet."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        die("state URL must be https")
+    request = urllib.request.Request(url, headers={"User-Agent": "homelab-runner-watch"})
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=20) as response:
+            text = response.read().decode()
+    except urllib.error.HTTPError as exc:
+        exc.read()
+        if exc.code == 404:
+            return None
+        die(f"could not read runner-watch state: HTTP {exc.code}")
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        die(f"could not read runner-watch state: {exc}")
+    try:
+        return load_state(text)
+    except ValueError as exc:
+        die(str(exc))
+    return None
+
+
+def peer_incident(state: dict[str, Any], peer_name: str) -> dict[str, str] | None:
+    """The open incident saying the named runner is offline, if any."""
+    wanted = f"{peer_name} runner is offline"
+    for key in sorted(state["incidents"]):
+        incident = state["incidents"][key]
+        if key.startswith("runner-offline:") and usable_incident(incident):
+            frozen = freeze_incident(incident)
+            if frozen["title"] == wanted:
+                return frozen
+    return None
+
+
+def command_peer_incident(args: argparse.Namespace) -> int:
+    """Print the peer runner's open offline incident, or nothing.
+
+    json is one line. lines is tag, title, message and url, one per line, for
+    a shell caller with no JSON parser.
+
+    A host watchdog uses this to learn that its peer runner is down without a
+    GitHub token, because the detect job already published the state.
+    """
+    if args.state_file is not None:
+        try:
+            state: dict[str, Any] | None = load_state(args.state_file.read_text())
+        except (OSError, ValueError) as exc:
+            die(str(exc))
+    else:
+        state = read_state_url(args.state_url)
+    if state is None:
+        return 0
+    incident = peer_incident(state, args.peer_name)
+    if incident is None:
+        return 0
+    if args.format == "lines":
+        for field in ("tag", "title", "message", "url"):
+            print(" ".join(incident[field].split()))
+    else:
+        print(json.dumps(incident, sort_keys=True))
+    return 0
+
+
+def command_notify_once(args: argparse.Namespace) -> int:
+    """Phone Joe once for this tag, using the same ledger check as deliver."""
+    base_url = validate_notify_url(args.notify_url)
+    token = os.environ.get("HOMELAB_FUNCTIONS_TOKEN", "").strip()
+    if not token:
+        die("HOMELAB_FUNCTIONS_TOKEN is unset")
+    incident = {
+        "title": args.title.strip(),
+        "message": args.message.strip(),
+        "tag": args.tag.strip(),
+        "url": (args.url or "").strip(),
+    }
+    for field in ("title", "message", "tag"):
+        if not incident[field]:
+            die(f"notify-once needs a non-empty --{field}")
+    return 1 if send_incident(base_url, token, incident) == "hard" else 0
+
+
 def add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--threshold-seconds", type=int, default=DEFAULT_THRESHOLD_SECONDS)
     parser.add_argument("--now")
@@ -782,6 +865,21 @@ def build_parser() -> argparse.ArgumentParser:
     deliver.add_argument("--state-file", type=Path)
     deliver.add_argument("--fetch", action="store_true")
     deliver.set_defaults(func=command_deliver)
+
+    peer = commands.add_parser("peer-incident", help="print the peer runner's open offline incident")
+    peer.add_argument("--peer-name", required=True)
+    peer.add_argument("--state-url", default=DEFAULT_STATE_URL)
+    peer.add_argument("--state-file", type=Path)
+    peer.add_argument("--format", choices=("json", "lines"), default="json")
+    peer.set_defaults(func=command_peer_incident)
+
+    once = commands.add_parser("notify-once", help="phone Joe once for a tag")
+    once.add_argument("--notify-url", required=True)
+    once.add_argument("--tag", required=True)
+    once.add_argument("--title", required=True)
+    once.add_argument("--message", required=True)
+    once.add_argument("--url")
+    once.set_defaults(func=command_notify_once)
     return parser
 
 

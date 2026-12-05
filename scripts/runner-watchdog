@@ -1,0 +1,156 @@
+#!/bin/sh
+# Watch the peer host's GitHub runner and fix it. Runs on both hosts, from
+# launchd on the Mac mini and from DSM Task Scheduler on the NAS, every 5 minutes.
+#
+#   runner-watchdog run
+#
+# The GitHub-hosted detect job (runner-watch) already publishes which runners
+# are offline in the public runner-watch-state branch. This script reads that,
+# so it needs no GitHub token. When the peer runner is offline it:
+#   1. phones Joe once through homelab-functions (same ledger tag as the
+#      runner-watch notify job, so he is never told twice),
+#   2. restarts the peer runner over ssh, with a key that can only run
+#      scripts/runner-restart-local,
+#   3. phones Joe the outcome.
+# It stops after MAX_ATTEMPTS and phones once that it gave up. The peer's own
+# watchdog restarts this host's runner the same way. The notify job needs the
+# Mac mini runner, so the NAS side is the one that tells Joe when it is down.
+#
+# Config: watchdog.conf next to this script (install-runner-watchdog writes it).
+
+set -u
+PATH=/usr/local/bin:/usr/syno/bin:/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
+DIR=$(cd "$(dirname "$0")" && pwd)
+CONFIG="${RUNNER_WATCHDOG_CONFIG:-$DIR/watchdog.conf}"
+if [ ! -f "$CONFIG" ]; then
+  echo "runner-watchdog: missing config $CONFIG" >&2
+  exit 2
+fi
+# shellcheck disable=SC1090
+. "$CONFIG"
+
+: "${PEER_NAME:?watchdog.conf must set PEER_NAME}"
+: "${NOTIFY_URL:?watchdog.conf must set NOTIFY_URL}"
+STATE_DIR="${STATE_DIR:-$DIR/state}"
+ENV_FILE="${ENV_FILE:-$DIR/watchdog.env}"
+MAX_ATTEMPTS="${MAX_ATTEMPTS:-3}"
+COOLDOWN_SECONDS="${COOLDOWN_SECONDS:-1200}"
+PYTHON_MODE="${PYTHON_MODE:-local}"
+PYTHON_BIN="${PYTHON_BIN:-/usr/bin/python3}"
+PYTHON_IMAGE="${PYTHON_IMAGE:-python:3.12-slim}"
+DOCKER_BIN="${DOCKER_BIN:-/usr/local/bin/docker}"
+SSH_BIN="${SSH_BIN:-ssh}"
+STATE_URL="${STATE_URL:-}"
+STATE_FILE="${STATE_FILE:-}"
+LOG_FILE="${LOG_FILE:-}"
+
+log() { printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*"; }
+
+rw() {
+  # One runner-watch call, with the broker token in its environment.
+  if [ "$PYTHON_MODE" = docker ]; then
+    "$DOCKER_BIN" run --rm --network host --env-file "$ENV_FILE" \
+      -v "$DIR:/rw:ro" "$PYTHON_IMAGE" python /rw/runner-watch "$@"
+  else
+    (
+      set -a
+      # shellcheck disable=SC1090
+      [ -f "$ENV_FILE" ] && . "$ENV_FILE"
+      set +a
+      "$PYTHON_BIN" "$DIR/runner-watch" "$@"
+    )
+  fi
+}
+
+notify() {
+  # notify <tag> <title> <message>
+  rw notify-once --notify-url "$NOTIFY_URL" --tag "$1" --title "$2" --message "$3"
+}
+
+mkdir -p "$STATE_DIR"
+if [ -n "$LOG_FILE" ]; then
+  if [ -f "$LOG_FILE" ] && [ "$(wc -l < "$LOG_FILE")" -gt 2000 ]; then
+    tail -n 1000 "$LOG_FILE" > "$LOG_FILE.tmp" && mv "$LOG_FILE.tmp" "$LOG_FILE"
+  fi
+  exec >> "$LOG_FILE" 2>&1
+fi
+
+[ "${1:-run}" = run ] || { echo "usage: runner-watchdog run" >&2; exit 2; }
+
+if [ -n "$STATE_FILE" ]; then
+  incident=$(rw peer-incident --peer-name "$PEER_NAME" --state-file "$STATE_FILE" --format lines)
+elif [ -n "$STATE_URL" ]; then
+  incident=$(rw peer-incident --peer-name "$PEER_NAME" --state-url "$STATE_URL" --format lines)
+else
+  incident=$(rw peer-incident --peer-name "$PEER_NAME" --format lines)
+fi
+status=$?
+if [ "$status" -ne 0 ]; then
+  log "could not read runner state; will retry next run"
+  exit 1
+fi
+
+if [ -z "$incident" ]; then
+  rm -f "$STATE_DIR"/*.attempts "$STATE_DIR"/*.gaveup 2>/dev/null
+  exit 0
+fi
+
+tag=$(printf '%s\n' "$incident" | sed -n 1p)
+title=$(printf '%s\n' "$incident" | sed -n 2p)
+message=$(printf '%s\n' "$incident" | sed -n 3p)
+url=$(printf '%s\n' "$incident" | sed -n 4p)
+log "peer runner $PEER_NAME is offline (incident $tag)"
+
+if [ -n "$url" ]; then
+  rw notify-once --notify-url "$NOTIFY_URL" --tag "$tag" --title "$title" --message "$message" --url "$url" || log "alert not sent; will retry"
+else
+  notify "$tag" "$title" "$message" || log "alert not sent; will retry"
+fi
+
+attempt_file="$STATE_DIR/$tag.attempts"
+count=0
+last=0
+if [ -f "$attempt_file" ]; then
+  read -r count last < "$attempt_file" || true
+fi
+now=$(date +%s)
+
+if [ "$count" -ge "$MAX_ATTEMPTS" ]; then
+  if [ ! -f "$STATE_DIR/$tag.gaveup" ]; then
+    notify "$tag-gave-up" "Runner still offline: $PEER_NAME" \
+      "$count restart attempts did not bring $PEER_NAME back. It needs a look." \
+      && : > "$STATE_DIR/$tag.gaveup"
+  fi
+  log "gave up after $count attempts"
+  exit 0
+fi
+
+if [ $((now - last)) -lt "$COOLDOWN_SECONDS" ]; then
+  log "last restart was $((now - last))s ago; waiting out the ${COOLDOWN_SECONDS}s cooldown"
+  exit 0
+fi
+
+attempt=$((count + 1))
+# Record the attempt first, so a crash here cannot turn into a restart loop.
+printf '%s %s\n' "$attempt" "$now" > "$attempt_file"
+
+: "${PEER_SSH:?watchdog.conf must set PEER_SSH}"
+: "${SSH_KEY:?watchdog.conf must set SSH_KEY}"
+: "${KNOWN_HOSTS:?watchdog.conf must set KNOWN_HOSTS}"
+output=$("$SSH_BIN" -T -i "$SSH_KEY" \
+  -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 \
+  -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN_HOSTS" \
+  "$PEER_SSH" 2>&1)
+rc=$?
+detail=$(printf '%s\n' "$output" | tail -n 1)
+log "restart attempt $attempt/$MAX_ATTEMPTS rc=$rc: $detail"
+
+case "$rc" in
+  0) result="$detail. GitHub should show it online within about 10 minutes." ;;
+  4) result="Refused, a job is running there: $detail" ;;
+  *) result="Restart failed (exit $rc): $detail" ;;
+esac
+notify "$tag-restart-$attempt" "Restart $attempt of $MAX_ATTEMPTS: $PEER_NAME" "$result" \
+  || log "outcome not sent"
