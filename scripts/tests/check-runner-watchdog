@@ -493,6 +493,10 @@ def test_wifi_self_heal(tmp: Path, broker) -> None:
     expect((setup.dir / "attempts" / "wifi-last-cycle").read_text().strip().isdigit(), "cooldown starts only after a full off+on")
     heals = [item for item in broker.notifications if item["title"] == "Mac mini Wi-Fi was cycled"]
     expect(len(heals) == 1 and heals[0]["tag"].startswith("rw-wifi-heal-"), f"expected one heal notify, got {broker.notifications}")
+    expect(
+        "state/maintenance" in heals[0]["message"],
+        f"heal notify must mention the maintenance pause: {heals[0]}",
+    )
 
     net_log.write_text("")
     setup.run(**env)
@@ -620,6 +624,19 @@ def test_wifi_self_heal(tmp: Path, broker) -> None:
         f"power off must issue on with no default route: {orphan_log!r}\n{orphaned.stdout}",
     )
     expect(power_file.read_text().strip() == "On", "orphan recovery should turn the radio on")
+
+    # state/maintenance pauses the agent before any off/on, including a stuck-off on.
+    net_log.write_text("")
+    power_file.write_text("Off\n")
+    (setup.dir / "attempts" / "maintenance").write_text("")
+    paused_wifi = setup.run(**env)
+    expect(paused_wifi.returncode == 0, f"maintenance wifi pause failed: {paused_wifi.stdout}{paused_wifi.stderr}")
+    expect(
+        "setairportpower" not in (net_log.read_text() if net_log.exists() else ""),
+        "maintenance must prevent a stuck-off on",
+    )
+    expect(power_file.read_text().strip() == "Off", "maintenance must leave the radio off")
+    (setup.dir / "attempts" / "maintenance").unlink()
 
 
 def test_installer() -> None:

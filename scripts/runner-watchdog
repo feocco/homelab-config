@@ -13,7 +13,7 @@
 #      scripts/runner-restart-local,
 #   3. phones Joe the outcome.
 # It stops after MAX_ATTEMPTS and phones once that it gave up. Create
-# state/maintenance to pause the watchdog and the restarts it receives. The peer's own
+# state/maintenance to pause the watchdog, including Wi-Fi self-heal and the restarts it receives. The peer's own
 # watchdog restarts this host's runner the same way. The notify job needs the
 # Mac mini runner, so the NAS side is the one that tells Joe when it is down.
 #
@@ -100,7 +100,7 @@ wifi_notify_heal() {
   tag="$1"
   iface="$2"
   notify "$tag" "Mac mini Wi-Fi was cycled" \
-    "The watchdog turned Wi-Fi ($iface) back on after the gateway and the internet were unreachable." \
+    "The watchdog turned Wi-Fi ($iface) back on after the gateway and the internet were unreachable. To leave Wi-Fi off on purpose, pause first: touch ~/runner-watchdog/state/maintenance (delete the file to resume)." \
     || log "wifi self-heal: notify not sent"
 }
 
