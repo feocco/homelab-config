@@ -7,6 +7,13 @@ services:
     enabled: true
     http_port: 7576
     target: http://127.0.0.1:7576
+  # Leftover: Homarr already left the catalog, but a tailnet HTTP handler
+  # on 7575 is still advertised. enabled: false makes the next serve apply
+  # turn that handler off. Do not delete this entry until that apply has
+  # run, or the leftover port will stay advertised.
+  homarr:
+    enabled: false
+    http_port: 7575
   plant-monitor:
     enabled: true
     http_port: 8088
