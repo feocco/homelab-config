@@ -42,10 +42,10 @@ groups:
               type: reduce
         noDataState: Alerting
         execErrState: Error
-        for: 5m
+        for: 15m
         annotations:
           summary: A Prometheus scrape target is down.
-          description: Check Grafana target health, native node_exporter, and the corresponding exporter container.
+          description: Check Grafana target health, native node_exporter, and the corresponding exporter container. This waits 15 minutes so a brief scrape timeout, such as a host filesystem collector stall, does not page every time it flaps.
         labels:
           severity: critical
 
@@ -83,12 +83,12 @@ groups:
               reducer: last
               refId: C
               type: reduce
-        noDataState: Alerting
+        noDataState: OK
         execErrState: Error
         for: 5m
         annotations:
           summary: A self-hosted HTTP endpoint is failing its blackbox probe.
-          description: Check the service container, endpoint health path, and Mac mini or NAS networking.
+          description: Check the service container, endpoint health path, and Mac mini or NAS networking. A probe that disappears after a service is removed is not an alert.
         labels:
           severity: critical
 

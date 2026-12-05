@@ -10,7 +10,29 @@ source "${REPO_DIR}/scripts/tests/lib-test-helpers"
 export GITHUB_REF_NAME="${GITHUB_REF_NAME:-50/merge}"
 
 "${REPO_DIR}/scripts/apply-tailscale-serve" --host macmini --base-dir "${REPO_DIR}" --dry-run >/dev/null
-"${REPO_DIR}/scripts/ensure-macmini-node-exporter" --dry-run >/dev/null
+ensure_dry="$(mktemp)"
+"${REPO_DIR}/scripts/ensure-macmini-node-exporter" --dry-run > "${ensure_dry}"
+for needle in \
+  "--web.listen-address=127.0.0.1:9100" \
+  "--collector.filesystem.mount-points-exclude=^/(dev|Volumes)(\$|/)" \
+  "--no-collector.thermal"
+do
+  if ! grep -Fq -- "${needle}" "${ensure_dry}"; then
+    echo "Expected node_exporter dry-run to contain: ${needle}" >&2
+    cat "${ensure_dry}" >&2
+    exit 1
+  fi
+done
+rm -f "${ensure_dry}"
+# Target-down must stay pending long enough that a brief scrape timeout does not page.
+if ! awk 'found && /for:/ {print; exit} /uid: homelab_target_down/ {found=1}'     "${REPO_DIR}/services/homelab-monitor/grafana/provisioning/alerting/rules.yml"     | grep -q 'for: 15m'; then
+  echo "homelab_target_down must use for: 15m so scrape flaps do not page." >&2
+  exit 1
+fi
+if ! awk 'found && /noDataState:/ {print; exit} /uid: homelab_http_probe_down/ {found=1}'     "${REPO_DIR}/services/homelab-monitor/grafana/provisioning/alerting/rules.yml"     | grep -q 'noDataState: OK'; then
+  echo "homelab_http_probe_down must use noDataState: OK so removed probes do not page." >&2
+  exit 1
+fi
 bash -n "${REPO_DIR}/scripts/check-macmini-monitor-health"
 bash -n "${REPO_DIR}/scripts/list-homelab-services"
 bash -n "${REPO_DIR}/scripts/redeploy-image"

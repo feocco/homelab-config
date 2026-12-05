@@ -3,14 +3,25 @@ set -euo pipefail
 
 DRY_RUN="false"
 
+# Bind loopback only so metrics stay off the LAN. Exclude /Volumes so a Time
+# Machine SMB mount cannot stall scrapes past Prometheus's 10s timeout.
+# Disable thermal: on this hardware it only logs "no CPU power status".
+NODE_EXPORTER_ARGS=(
+  '--web.listen-address=127.0.0.1:9100'
+  '--collector.filesystem.mount-points-exclude=^/(dev|Volumes)($|/)'
+  '--no-collector.thermal'
+)
+
 usage() {
-  cat <<'EOF'
+  cat <<'USAGE'
 Usage:
   ensure-macmini-node-exporter [--dry-run]
 
 Installs and starts Homebrew node_exporter on macOS, bound to 127.0.0.1:9100
-for scraping from Docker containers through host.docker.internal.
-EOF
+for scraping from Docker containers through host.docker.internal. Filesystem
+metrics skip /Volumes so a Time Machine or other network mount cannot stall
+scrapes, and the thermal collector is off because it fails closed on this host.
+USAGE
 }
 
 while [[ $# -gt 0 ]]; do
@@ -33,7 +44,10 @@ done
 
 if [[ "${DRY_RUN}" == "true" ]]; then
   echo "Would install Homebrew node_exporter if missing."
-  echo "Would write the Homebrew node_exporter args file with --web.listen-address=127.0.0.1:9100."
+  echo "Would write the Homebrew node_exporter args file with:"
+  for arg in "${NODE_EXPORTER_ARGS[@]}"; do
+    printf '  %s\n' "${arg}"
+  done
   echo "Would restart the node_exporter brew service and verify /metrics."
   exit 0
 fi
@@ -56,7 +70,7 @@ if ! brew list --versions node_exporter >/dev/null 2>&1; then
 fi
 
 mkdir -p "$(dirname "${args_file}")"
-printf '%s\n' '--web.listen-address=127.0.0.1:9100' > "${args_file}"
+printf '%s\n' "${NODE_EXPORTER_ARGS[@]}" > "${args_file}"
 
 if ! brew services restart node_exporter; then
   brew services start node_exporter
