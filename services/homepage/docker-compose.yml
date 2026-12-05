@@ -12,6 +12,8 @@ services:
       - "${HOST_BIND_ADDR:-127.0.0.1}:${HOMEPAGE_HTTP_PORT:-7576}:3000"
     volumes:
       - ./config:/app/config
+      # Directory bind, not single files: deploy replaces inodes.
+      - ./icons:/app/public/icons:ro
     logging:
       driver: local
       options:

@@ -32,7 +32,7 @@ route_dns: unifi
 dashboard_name: homelab-functions
 dashboard_group: Runtime Services
 dashboard_description: Notification and homelab API service
-dashboard_icon: python.png
+dashboard_icon: mdi-bell-ring
 redeploy_on:
   - ^scripts/(generate-smoke-signal-config|generate-service-catalog|lib/homelab_catalog.py)$
   - ^services/[^/]+/ops.yaml$

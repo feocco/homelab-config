@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
-"""Mirror a git checkout into a host runtime directory, then drop stale files.
+"""Mirror a git checkout into a host runtime directory, then drop files git removed.
 
 Deploy used to copy with `tar | tar -x`, which never removes paths that left
 git. This keeps the same copy rules (skip .git, rendered .env files, and
-service data dirs), then deletes dest paths that are not in the new commit and
-are not protected runtime state.
+service data dirs), then deletes only files that:
 
-Protected paths are never deleted: rendered .env files, service data/state
-dirs, generated runtime config (Caddyfile, service config dirs), certs, and
-deploy markers.
+1. were tracked in the commit the host last deployed (`--since-marker`, the
+   `.deployed-sha` file deploy-sha-guard writes), and
+2. are not tracked in the new commit, and
+3. still hold exactly the bytes git had for them in that old commit.
+
+So every delete is a file git can give back byte for byte. Paths git never
+tracked (backups, hand-made .env copies, dashboard user data, old-layout
+leftovers) are never candidates. Without a usable old commit the prune is
+skipped and only the copy runs.
+
+The protect list below is a second guard on top of that rule.
 """
 
 from __future__ import annotations
@@ -47,7 +54,19 @@ PROTECTED_PATTERNS = (
     "**/certs/**",
     "**/*.pem",
     "**/*.key",
+    "backups",
+    "backups/**",
+    "migration-backups",
+    "migration-backups/**",
+    "*/user-data",
+    "*/user-data/**",
+    ".env",
+    "*/.env",
 )
+
+# Tracked env templates may be pruned when their service leaves git. Any other
+# .env.* file (backups like .env.bak-*, .env.before-*) is host state.
+ENV_TEMPLATE_NAMES = (".env.config", ".env.example")
 
 TAR_EXCLUDES = (
     "./.git",
@@ -78,6 +97,9 @@ def posix_rel(path: Path) -> str:
 def is_protected(rel: str) -> bool:
     if rel.startswith("./"):
         rel = rel[2:]
+    name = rel.rsplit("/", 1)[-1]
+    if name.startswith(".env.") and name not in ENV_TEMPLATE_NAMES:
+        return True
     for pattern in PROTECTED_PATTERNS:
         if fnmatch.fnmatch(rel, pattern):
             return True
@@ -105,14 +127,59 @@ def resolve_inside(dest: Path, candidate: Path) -> Path | None:
     return None
 
 
-def tracked_paths(repo: Path, sha: str) -> set[str]:
+def git(repo: Path, *args: str, stdin: str | None = None) -> str:
     result = subprocess.run(
-        ["git", "-C", str(repo), "ls-tree", "-r", "--name-only", sha],
+        ["git", "-C", str(repo), *args],
         check=True,
         capture_output=True,
         text=True,
+        input=stdin,
     )
-    return {line for line in result.stdout.splitlines() if line}
+    return result.stdout
+
+
+def tracked_paths(repo: Path, sha: str) -> set[str]:
+    out = git(repo, "ls-tree", "-r", "-z", "--name-only", sha)
+    return {line for line in out.split("\0") if line}
+
+
+def tracked_blobs(repo: Path, sha: str) -> dict[str, tuple[str, str]]:
+    """Map path -> (mode, blob sha) for every file in sha."""
+    blobs: dict[str, tuple[str, str]] = {}
+    for entry in git(repo, "ls-tree", "-r", "-z", sha).split("\0"):
+        if not entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        mode, _kind, blob = meta.split(" ")
+        blobs[path] = (mode, blob)
+    return blobs
+
+
+def read_since(marker: Path | None, repo: Path) -> tuple[str | None, str]:
+    """Return (old commit, reason). None means: do not prune."""
+    if marker is None:
+        return None, "no --since-marker given"
+    if not marker.is_file():
+        return None, f"no deployed-commit marker at {marker}"
+    first = marker.read_text(errors="replace").splitlines()[:1]
+    since = first[0].strip() if first else ""
+    if len(since) != 40 or any(c not in "0123456789abcdef" for c in since):
+        return None, f"marker {marker} has no commit sha"
+    try:
+        return resolve_sha(repo, since), "ok"
+    except subprocess.CalledProcessError:
+        return None, f"deployed commit {since[:12]} is not in this checkout"
+
+
+def dest_blob(repo: Path, path: Path, mode: str) -> str | None:
+    """Blob sha of the dest file as git would store it, or None if it cannot match."""
+    if mode == "120000":
+        if not path.is_symlink():
+            return None
+        return git(repo, "hash-object", "--stdin", stdin=os.readlink(path)).strip()
+    if path.is_symlink() or not path.is_file():
+        return None
+    return git(repo, "hash-object", "--no-filters", "--", str(path)).strip()
 
 
 def copy_checkout(repo: Path, dest: Path) -> None:
@@ -140,64 +207,55 @@ def copy_checkout(repo: Path, dest: Path) -> None:
         (dest / rel_dir).mkdir(parents=True, exist_ok=True)
 
 
-def iter_dest_files(dest: Path) -> list[Path]:
-    files: list[Path] = []
-    for root, dirnames, filenames in os.walk(dest, followlinks=False, topdown=True):
-        root_path = Path(root)
-        rel_root = root_path.relative_to(dest)
-        rel_root_s = posix_rel(rel_root) if rel_root.parts else ""
-        # Do not descend into protected directories.
-        keep: list[str] = []
-        for name in dirnames:
-            child = posix_rel(rel_root / name) if rel_root.parts else name
-            if is_protected(child):
-                continue
-            keep.append(name)
-        dirnames[:] = keep
-        if rel_root_s and is_protected(rel_root_s):
-            continue
-        for name in filenames:
-            rel = posix_rel(rel_root / name) if rel_root.parts else name
-            files.append(dest / rel)
-    return files
-
-
-def stale_files(dest: Path, tracked: set[str]) -> list[str]:
+def stale_files(
+    repo: Path, dest: Path, since: str, sha: str
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Files to delete, and (path, reason) for removed paths that are kept."""
+    old = tracked_blobs(repo, since)
+    new = tracked_paths(repo, sha)
     stale: list[str] = []
-    for path in iter_dest_files(dest):
-        rel = posix_rel(path.relative_to(dest))
-        if rel in tracked or is_protected(rel):
+    kept: list[tuple[str, str]] = []
+    for rel in sorted(set(old) - new):
+        path = dest / rel
+        if not path.exists() and not path.is_symlink():
+            continue
+        if is_protected(rel):
+            kept.append((rel, "protected"))
+            continue
+        if resolve_inside(dest, path.parent) is None:
+            kept.append((rel, "outside dest"))
+            continue
+        mode, blob = old[rel]
+        if dest_blob(repo, path, mode) != blob:
+            kept.append((rel, f"changed on host since {since[:12]}"))
             continue
         stale.append(rel)
-    stale.sort()
-    return stale
+    return stale, kept
 
 
-def empty_dirs_to_remove(dest: Path, tracked: set[str]) -> list[str]:
-    """Empty dest directories that are not needed by a tracked path or protect rule."""
+def empty_parents(dest: Path, deleted: list[str], tracked: set[str]) -> list[str]:
+    """Parents of deleted files that are now empty and not needed by git or protected."""
     tracked_dirs: set[str] = set()
     for rel in tracked:
         parent = Path(rel).parent
         while parent.parts:
             tracked_dirs.add(posix_rel(parent))
             parent = parent.parent
-    candidates: list[str] = []
-    for root, dirnames, filenames in os.walk(dest, followlinks=False, topdown=False):
-        root_path = Path(root)
-        if root_path == dest:
+    candidates: set[str] = set()
+    for rel in deleted:
+        parent = Path(rel).parent
+        while parent.parts:
+            candidates.add(posix_rel(parent))
+            parent = parent.parent
+    removable: list[str] = []
+    for rel in sorted(candidates, key=lambda item: item.count("/"), reverse=True):
+        path = dest / rel
+        if rel in tracked_dirs or is_protected(rel) or path.is_symlink() or not path.is_dir():
             continue
-        rel = posix_rel(root_path.relative_to(dest))
-        if is_protected(rel) or rel in tracked_dirs:
-            continue
-        # After file deletes, only remove directories that are now empty.
-        try:
-            entries = list(root_path.iterdir())
-        except OSError:
-            continue
-        if not entries:
-            candidates.append(rel)
-    candidates.sort(key=lambda item: item.count("/"), reverse=True)
-    return candidates
+        if not any(path.iterdir()):
+            removable.append(rel)
+            path.rmdir()
+    return removable
 
 
 def delete_path(dest: Path, rel: str) -> None:
@@ -218,6 +276,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--repo", default=".", help="Git checkout to copy (default: cwd)")
     parser.add_argument("--dest", required=True, help="Host runtime directory")
     parser.add_argument("--sha", default="HEAD", help="Commit whose tracked files should remain")
+    parser.add_argument(
+        "--since-marker",
+        help="File whose first line is the commit last deployed to dest "
+        "(deploy-sha-guard's .deployed-sha). Only files tracked there and "
+        "removed in --sha are pruned. Without it, nothing is pruned.",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -265,8 +329,14 @@ def main(argv: list[str] | None = None) -> int:
     else:
         copy_checkout(repo, dest)
 
-    tracked = tracked_paths(repo, sha)
-    stale = stale_files(dest, tracked)
+    since, reason = read_since(Path(args.since_marker) if args.since_marker else None, repo)
+    if since is None:
+        print(f"sync-runtime-checkout: skip prune ({reason}); copied only")
+        return 0
+
+    stale, kept = stale_files(repo, dest, since, sha)
+    for rel, why in kept:
+        print(f"sync-runtime-checkout: keep {rel} ({why})")
     if len(stale) > args.max_deletes:
         print(
             f"sync-runtime-checkout: would delete {len(stale)} files, "
@@ -281,20 +351,16 @@ def main(argv: list[str] | None = None) -> int:
     for rel in stale:
         print(f"sync-runtime-checkout: {mode} {rel}")
         if not args.dry_run:
-            # Refuse to follow a symlink out of dest.
-            if resolve_inside(dest, dest / rel) is None and not (dest / rel).is_symlink():
-                return usage_error(f"refusing to delete path that escapes dest: {rel}")
             delete_path(dest, rel)
 
     if not args.dry_run:
-        for rel in empty_dirs_to_remove(dest, tracked):
+        for rel in empty_parents(dest, stale, tracked_paths(repo, sha)):
             print(f"sync-runtime-checkout: remove empty dir {rel}")
-            try:
-                (dest / rel).rmdir()
-            except OSError as exc:
-                return usage_error(f"failed to remove empty dir {rel}: {exc}")
 
-    print(f"sync-runtime-checkout: {mode} {len(stale)} file(s) for {sha}")
+    print(
+        f"sync-runtime-checkout: {mode} {len(stale)} file(s) removed by git "
+        f"between {since[:12]} and {sha[:12]}"
+    )
     return 0
 
 

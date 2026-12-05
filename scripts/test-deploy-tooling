@@ -127,6 +127,7 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-deploy-tooling-timer offline
   run_check check-service-inventory offline
   run_check check-secret-rendering offline
+  run_check check-declared-secrets-set offline
   run_check check-service-rollout offline --offline
   run_check check-validator-runner-python offline
   run_check check-tailscale-services offline
@@ -135,6 +136,7 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-docs-site offline --offline
   run_check check-service-docs-migration offline --offline
   run_check check-homepage-catalog offline
+  run_check check-dashboard-icons offline
   run_check check-smoke-signal-config offline
   run_check check-forward-auth-host-pin offline
   run_check check-caddy-routes offline

@@ -23,7 +23,7 @@ route_dns: unifi
 dashboard_name: Laundry Monitor
 dashboard_group: Runtime Services
 dashboard_description: Washer and dryer notification service
-dashboard_icon: home-assistant.png
+dashboard_icon: mdi-washing-machine
 secrets:
   - HA_URL
   - HA_LONG_LIVED_TOKEN

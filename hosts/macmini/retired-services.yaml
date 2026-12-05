@@ -1,0 +1,7 @@
+# Leftover stacks that already left this host catalog but may still have a
+# runtime checkout or container. Deploy compose-downs them. Leftover runtime
+# files are left in place until the runtime sync protect list is widened. A
+# name that is still enabled in services.yaml is ignored.
+services:
+  - dashy
+  - homarr
