@@ -10,16 +10,16 @@ An Authentik route answers an unauthenticated GET of `/` with a redirect to the 
 
 ## How to get to it (user POV)
 
-- Open `https://waiting.home.feocco.com/` with no cookie. `waiting` is `authentik_forward_auth`.
+- Open `https://homelab-functions.home.feocco.com/` with no cookie. `homelab-functions` is `authentik_forward_auth`.
 - Open `https://reader.home.feocco.com/` with no cookie. `pirate-radio` is `authentik_oidc` on that hostname.
-- Do not use `/health` or `/v1/` on `waiting`. Those paths skip forward auth.
+- Do not use `/health` or `/v1/` on `homelab-functions`. Those paths skip forward auth.
 - `tailnet_open`, `api_token`, and `idp` routes are not this feature.
 
 ## Driving it with verify-homelab-config
 
 Preconditions:
 
-- `scripts/verify-homelab-config doctor` exits 0 and lists `waiting` and `pirate-radio` with `authentik_redirect=yes`.
+- `scripts/verify-homelab-config doctor` exits 0 and lists `homelab-functions` and `pirate-radio` with `authentik_redirect=yes`.
 - For `live`, the host can resolve those names. No Authentik password is required. The check stops at the redirect.
 
 - **Fixture forward auth.** Run `scripts/verify-homelab-config self-test`. The transcript contains `PASS authentik_redirect gated` with a Location on `auth.home.feocco.com`.
@@ -27,7 +27,7 @@ Preconditions:
 - **Fixture OIDC.** The same transcript contains `PASS authentik_redirect oidc` with a Location on `auth.home.feocco.com`.
 - **Reject a bare 200.** The same transcript contains `FAIL authentik_redirect no-redirect`.
 - **Reject another host.** The same transcript contains `FAIL authentik_redirect evil` and a Location on `evil.example`.
-- **Probe the homelab.** Run `scripts/verify-homelab-config live`. `waiting` and `pirate-radio` each have `PASS authentik_redirect`. Exit code is 0.
+- **Probe the homelab.** Run `scripts/verify-homelab-config live`. `homelab-functions` and `pirate-radio` each have `PASS authentik_redirect`. Exit code is 0.
 - **Proof.** Keep the transcript. `self-test: ok` and exit 0 are required for the fixture. A missing `FAIL` line is a failed proof even when the process exits 0. The script exits 0 only when those `FAIL` lines are present.
 
 ## Gotchas

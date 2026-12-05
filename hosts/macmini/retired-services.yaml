@@ -5,3 +5,5 @@
 services:
   - dashy
   - homarr
+  - waiting
+  - fleet-catchup

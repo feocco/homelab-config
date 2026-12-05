@@ -25,14 +25,12 @@ services:
       # SQLite stores (generated list checked by scripts/generate-backup-inventory
       # --check). Read-write only so SQLite can share WAL locks; backups open
       # each database with mode=ro.
-      - ../fleet-catchup/data:/stores/fleet-catchup/data
       - ../homebox/data:/stores/homebox/data
       - ../homelab-functions/data:/stores/homelab-functions/data
       - ../homelab-sre-agent/data:/stores/homelab-sre-agent/data
       - ../instacart-history-service/data:/stores/instacart-history-service/data
       - ../mealie-planner/data:/stores/mealie-planner/data
       - ../streaming-sessions/data:/stores/streaming-sessions/data
-      - ../waiting/data:/stores/waiting/data
       # files: stores, archived weekly (BACKUP_FILES_WEEKDAY).
       - ../authentik/data/media:/stores/authentik/data/media:ro
       - ../mealie/data/app/recipes:/stores/mealie/data/app/recipes:ro

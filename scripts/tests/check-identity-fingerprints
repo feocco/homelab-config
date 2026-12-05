@@ -24,17 +24,12 @@ KEY = re.compile(
     r"^([A-Z0-9_]*(?:APP_ID|INSTALLATION_ID|S3_BUCKET|HA_NOTIFY_[A-Z0-9_]*SERVICE))=(\S+)\s*$",
     re.M,
 )
-# Paths that already hold a non-placeholder fingerprint. Two keys on
-# services/waiting/.env.config, two on services/waiting/.env.example, one on
-# services/homelab-functions/.env.config, and one on
+# Paths that already hold a non-placeholder fingerprint: one key on
+# services/homelab-functions/.env.config and one on
 # services/homelab-functions/.env.example. Laundry-monitor's notify entities
 # moved to the private overlay in #120, so they are not debt.
 FINGERPRINT_DEBT = frozenset(
     {
-        "7cba26e95493543c",
-        "f1d90fe5793f455b",
-        "4a29c326b671bc23",
-        "cf79c13db8de76c8",
         "09618b4298784a86",
         "d16df423d7739009",
     }
@@ -152,20 +147,20 @@ def self_test() -> None:
     live = fingerprint_errors(REPO)
     if live:
         raise SystemExit("self-test: current tree does not match the debt set:\n" + "\n".join(live))
-    # Drop one waiting app-id hash. The real file must fail, and the message
-    # must name the key without echoing the value.
-    waiting = REPO / "services" / "waiting" / ".env.config"
-    value = ""
-    for key, raw in KEY.findall(waiting.read_text(encoding="utf-8")):
-        if debt_id("services/waiting/.env.config", key) == "7cba26e95493543c":
-            value = raw
+    # Drop one tracked debt hash. The real file must fail, and the message must
+    # name the key without echoing the value.
+    rel = "services/homelab-functions/.env.config"
+    value, name, digest = "", "", ""
+    for key, raw in KEY.findall((REPO / rel).read_text(encoding="utf-8")):
+        if debt_id(rel, key) in FINGERPRINT_DEBT:
+            value, name, digest = raw, key, debt_id(rel, key)
             break
     if not value:
-        raise SystemExit("self-test: waiting debt hash 7cba26e95493543c is not in the tree")
-    narrowed = fingerprint_errors(REPO, FINGERPRINT_DEBT - {"7cba26e95493543c"})
+        raise SystemExit(f"self-test: no debt hash for {rel} is in the tree")
+    narrowed = fingerprint_errors(REPO, FINGERPRINT_DEBT - {digest})
     blob = "\n".join(narrowed)
-    if "services/waiting/.env.config" not in blob or "DASHBOARD_GH_APP_ID" not in blob:
-        raise SystemExit("self-test: removing a waiting debt hash did not fail the real file")
+    if rel not in blob or name not in blob:
+        raise SystemExit("self-test: removing a debt hash did not fail the real file")
     if value in blob:
         raise SystemExit("self-test: the failure echoed the tracked value")
 

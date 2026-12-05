@@ -210,7 +210,7 @@ def catalog_problems(routes: list[Route]) -> list[str]:
     problems: list[str] = []
     authentik = [route for route in routes if route.auth in AUTHENTIK_AUTHS]
     present = {route.service for route in authentik}
-    for service in ("waiting", "pirate-radio"):
+    for service in ("homelab-functions", "pirate-radio"):
         if service not in present:
             problems.append(f"missing Authentik route for {service}")
     for route in authentik:

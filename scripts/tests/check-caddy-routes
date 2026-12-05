@@ -22,8 +22,6 @@ assert_contains "${caddy_tmp}/Caddyfile" 'mealie.feocco.com {'
 assert_contains "${caddy_tmp}/Caddyfile" 'reverse_proxy host.docker.internal:9925'
 assert_contains "${caddy_tmp}/Caddyfile" 'mealie.home.feocco.com {'
 assert_contains "${caddy_tmp}/Caddyfile" 'redir https://mealie.feocco.com{uri} 308'
-assert_contains "${caddy_tmp}/Caddyfile" 'waiting.home.feocco.com {'
-assert_contains "${caddy_tmp}/Caddyfile" 'reverse_proxy host.docker.internal:8106'
 assert_contains "${caddy_tmp}/Caddyfile" 'tls {'
 assert_contains "${caddy_tmp}/Caddyfile" 'dns cloudflare {env.CLOUDFLARE_API_TOKEN}'
 assert_contains "${caddy_tmp}/Caddyfile" 'http://home.arpa {'
@@ -48,11 +46,8 @@ assert "Authorization" not in bypass_handle and "X-Homelab-Proxy-Auth" not in by
 fa_body = re.search(r"forward_auth .*?\{(.*?)\n\t\t\}", auth_handle, re.S).group(1)
 assert "header_up X-Forwarded-Host {host}" in fa_body, "forward_auth must pin X-Forwarded-Host to {host} (NV-1)"
 assert auth_handle.index("forward_auth") < auth_handle.index("request_header -Authorization") < auth_handle.index("request_header X-Homelab-Proxy-Auth {env.HOMELAB_FUNCTIONS_PROXY_SECRET}") < auth_handle.index("reverse_proxy"), "authenticated handle: forward_auth, drop Authorization, add proxy secret, then proxy"
-waiting = re.search(r"^waiting\.home\.feocco\.com \{\n(.*?)^\}", text, re.M | re.S).group(1)
-assert "request_header -X-Homelab-Proxy-Auth" in waiting and "{env.WAITING_PROXY_SECRET}" in waiting, "waiting must get its own proxy secret (HL-SEC-014)"
-assert "{env.HOMELAB_FUNCTIONS_PROXY_SECRET}" not in waiting, "waiting must not reuse the homelab-functions proxy secret"
-catchup = re.search(r"^catchup\.home\.feocco\.com \{\n(.*?)^\}", text, re.M | re.S).group(1)
-assert "{env.FLEET_CATCHUP_PROXY_SECRET}" in catchup, "fleet-catchup must get its own proxy secret (HL-SEC-014)"
+for retired in ("waiting.home.feocco.com", "catchup.home.feocco.com"):
+    assert retired not in text, f"{retired} was decommissioned and must have no Caddy site or redirect"
 sites = text.split("\n}\n", 1)[1]
 assert not re.search(r"^\s+log(\s|$)", sites, re.M), "a site-level log directive would bypass the global redaction filter"
 PY
@@ -76,11 +71,6 @@ if [[ "${dns_dry_run}" != *"Would upsert A docs.home.feocco.com -> 192.168.1.43"
 fi
 if [[ "${dns_dry_run}" != *"Would upsert A streaming-sessions.home.feocco.com -> 192.168.1.43"* ]]; then
   echo "UniFi DNS dry-run should show Streaming Sessions A record upsert" >&2
-  echo "${dns_dry_run}" >&2
-  exit 1
-fi
-if [[ "${dns_dry_run}" != *"Would upsert A waiting.home.feocco.com -> 192.168.1.43"* ]]; then
-  echo "UniFi DNS dry-run should show the waiting service A record" >&2
   echo "${dns_dry_run}" >&2
   exit 1
 fi

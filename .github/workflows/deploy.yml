@@ -24,7 +24,6 @@ on:
           - authentik
           - bedtime
           - caddy
-          - fleet-catchup
           - hass-janitor
           - hello-nas
           - home-ops
@@ -298,8 +297,6 @@ jobs:
           BEDTIME__HA_URL: ${{ secrets.BEDTIME__HA_URL }}
           BEDTIME__HOMELAB_FUNCTIONS_TOKEN: ${{ secrets.BEDTIME__HOMELAB_FUNCTIONS_TOKEN }}
           CADDY__CLOUDFLARE_API_TOKEN: ${{ secrets.CADDY__CLOUDFLARE_API_TOKEN }}
-          FLEET_CATCHUP__INGEST_TOKEN: ${{ secrets.FLEET_CATCHUP__INGEST_TOKEN }}
-          FLEET_CATCHUP__SMOKE_TOKEN: ${{ secrets.FLEET_CATCHUP__SMOKE_TOKEN }}
           HASS_JANITOR__HASS_JANITOR_API_TOKEN: ${{ secrets.HASS_JANITOR__HASS_JANITOR_API_TOKEN }}
           HASS_JANITOR__HA_BASE_URL: ${{ secrets.HASS_JANITOR__HA_BASE_URL }}
           HASS_JANITOR__HA_TOKEN: ${{ secrets.HASS_JANITOR__HA_TOKEN }}
@@ -368,9 +365,6 @@ jobs:
           STREAMING_SESSIONS_POSTGRES__POSTGRES_PASSWORD: ${{ secrets.STREAMING_SESSIONS_POSTGRES__POSTGRES_PASSWORD }}
           STREAMING_SESSIONS__DATABASE_URL: ${{ secrets.STREAMING_SESSIONS__DATABASE_URL }}
           STREAMING_SESSIONS__STREAMING_SESSIONS_API_TOKEN: ${{ secrets.STREAMING_SESSIONS__STREAMING_SESSIONS_API_TOKEN }}
-          WAITING__CURSOR_API_KEY: ${{ secrets.WAITING__CURSOR_API_KEY }}
-          WAITING__DASHBOARD_GH_APP_KEY: ${{ secrets.WAITING__DASHBOARD_GH_APP_KEY }}
-          WAITING__WAITING_TOKEN: ${{ secrets.WAITING__WAITING_TOKEN }}
           # END GENERATED SERVICE SECRETS
         run: |
           MACMINI_RUNTIME_DIR="${HOME}/homelab-config-runtime"

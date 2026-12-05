@@ -227,46 +227,6 @@ services:
       autofix: false
       repo_daily_limit: 1
 
-  fleet-catchup:
-    containers:
-      - fleet-catchup
-    images:
-      - ghcr.io/feocco/fleet-catchup:*
-    source:
-      repo: feocco/fleet-catchup
-      path_hint: /Users/feocco/code/fleet-catchup
-    issue_repo: feocco/fleet-catchup
-    deploy:
-      path: services/fleet-catchup
-    runbook_url: https://github.com/feocco/homelab-config/tree/main/services/fleet-catchup
-    labels:
-      - homelab-sre
-      - fleet-catchup
-    sre:
-      enabled: true
-      autofix: false
-      repo_daily_limit: 1
-
-  waiting:
-    containers:
-      - waiting
-    images:
-      - ghcr.io/feocco/waiting:*
-    source:
-      repo: feocco/waiting
-      path_hint: /Users/feocco/code/waiting
-    issue_repo: feocco/homelab-config
-    deploy:
-      path: services/waiting
-    runbook_url: https://github.com/feocco/homelab-config/tree/main/services/waiting
-    labels:
-      - homelab-sre
-      - waiting
-    sre:
-      enabled: true
-      autofix: false
-      repo_daily_limit: 1
-
   homebox:
     containers:
       - homebox

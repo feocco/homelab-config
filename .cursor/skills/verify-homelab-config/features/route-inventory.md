@@ -20,7 +20,7 @@ Preconditions:
 - No server is required.
 
 - **List routes.** Run `scripts/verify-homelab-config doctor`. Exit code is 0. The last line is `doctor: ok routes=` followed by the route count. Each earlier line names a service, a hostname, `auth`, `health`, and `authentik_redirect=yes` or `no`.
-- **Confirm the IdP routes.** The same output includes `waiting` with `authentik_redirect=yes` and `pirate-radio` with `authentik_redirect=yes`.
+- **Confirm the IdP routes.** The same output includes `homelab-functions` with `authentik_redirect=yes` and `pirate-radio` with `authentik_redirect=yes`.
 - **Confirm open routes stay open in the list.** The same output includes `homepage` with `authentik_redirect=no`.
 - **Proof.** Save the command stdout. Doctor writes no transcript. The stdout is the proof.
 

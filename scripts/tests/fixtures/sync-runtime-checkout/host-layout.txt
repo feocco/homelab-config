@@ -41,7 +41,6 @@ macmini never-tracked docs/generated/services/authentik.md
 macmini never-tracked docs/generated/services/bedtime.md
 macmini never-tracked docs/generated/services/caddy.md
 macmini never-tracked docs/generated/services/dog-bowl-monitor.md
-macmini never-tracked docs/generated/services/fleet-catchup.md
 macmini never-tracked docs/generated/services/hass-janitor.md
 macmini never-tracked docs/generated/services/hello-nas.md
 macmini never-tracked docs/generated/services/home-ops.md
@@ -70,7 +69,6 @@ macmini never-tracked docs/generated/services/streaming-sessions-kafka.md
 macmini never-tracked docs/generated/services/streaming-sessions-postgres.md
 macmini never-tracked docs/generated/services/streaming-sessions.md
 macmini never-tracked docs/generated/services/tailnet-client-probe.md
-macmini never-tracked docs/generated/services/waiting.md
 macmini never-tracked docs/setup-status.md
 macmini never-tracked hosts/macmini/dashy.env.config
 macmini never-tracked hosts/macmini/homarr.env.config

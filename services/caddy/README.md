@@ -38,7 +38,7 @@ Homepage is the first HTTPS route:
 ## Default route convention
 
 This is the one path for user-facing homelab services (Homepage, docs, Reader,
-homelab-functions, the waiting service, and anything new). Change it
+homelab-functions, and anything new). Change it
 centrally here, in `scripts/lib/homelab_catalog.py` (Caddy), and in
 `scripts/sync-unifi-dns` / `scripts/sync-cloudflare-dns`; never per service.
 
