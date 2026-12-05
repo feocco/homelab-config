@@ -3,9 +3,16 @@ Homelab engineering charter: every section below must be filled in.
 The PR evidence check fails on an empty section, on a Verification section
 with no http(s) link, or on a blank Changelog line. HTML comments like this
 one do not count. Rules: AGENTS.md "Engineering charter".
+
+Keep the `Tier:` and `Changelog:` lines below their headings. The evidence
+check looks for those labels, and the headings make the body readable.
 -->
 
+## Tier
+
 Tier: <!-- normal, audited or major (see .github/risk-paths.yml). Audited needs a second bot's plan review and an audit log link. Major waits for Joe's yes. -->
+
+## Changelog
 
 Changelog: <!-- One line: what changed, why, and what Joe gets. -->
 
