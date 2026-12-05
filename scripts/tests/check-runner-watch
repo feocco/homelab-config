@@ -655,6 +655,90 @@ def test_notify_failures(tmp: Path, broker: Broker) -> None:
     assert_exit(broken, 1)
 
 
+def test_recovery(tmp: Path, broker: Broker) -> None:
+    open_tag = "rw-runner-offline-17-20261116T170000Z"
+    offline_state = tmp / "offline-state.json"
+    offline_state.write_text(
+        json.dumps(
+            {
+                "incidents": {
+                    "runner-offline:17": {
+                        "message": "Self-hosted runner nasfeo (id 17) status is offline.",
+                        "opened_at": "2026-11-16T17:00:00Z",
+                        "tag": open_tag,
+                        "title": "nasfeo runner is offline",
+                        "url": f"https://github.com/{SLUG}/settings/actions/runners",
+                    }
+                }
+            }
+        )
+    )
+    online = {runners_url(1): page([runner(17, "nasfeo", "online")], 1, "runners"), **quiet_runs()}
+
+    cleared = plan(tmp, online, previous=offline_state)
+    if cleared["incidents"]:
+        raise AssertionError(f"a back-online runner must close the incident: {cleared}")
+    entry = cleared["resolved"].get(open_tag)
+    if entry is None or entry["resolved_at"] != NOW or entry["opened_at"] != "2026-11-16T17:00:00Z":
+        raise AssertionError(f"resolved entry missing or wrong: {cleared}")
+
+    still_open = plan(
+        tmp,
+        {runners_url(1): page([runner(17, "nasfeo", "offline")], 1, "runners"), **quiet_runs()},
+        previous=offline_state,
+    )
+    if still_open["incidents"]["runner-offline:17"]["tag"] != open_tag or "resolved" in still_open:
+        raise AssertionError(f"an unchanged outage must stay one incident: {still_open}")
+
+    cleared_state = tmp / "cleared-state.json"
+    cleared_state.write_text(json.dumps(cleared))
+    again = plan(tmp, online, previous=cleared_state, now="2026-11-17T18:15:00Z")
+    if again["resolved"].get(open_tag, {}).get("resolved_at") != NOW:
+        raise AssertionError(f"resolved_at must not move on later runs: {again}")
+    pruned = plan(tmp, online, previous=cleared_state, now="2026-11-24T18:15:01Z")
+    if "resolved" in pruned:
+        raise AssertionError(f"resolved entries should expire after 7 days: {pruned}")
+
+    notes_before = len(broker.notifications)
+    posts_before = broker.posts
+    silent = deliver(["deliver", "--state-file", str(cleared_state), "--notify-url", broker.url])
+    assert_exit(silent, 0)
+    if broker.posts != posts_before or "skipping recovery" not in silent.stdout:
+        raise AssertionError(f"no recovery push without an earlier alert:\n{silent.stdout}")
+
+    broker.notifications.append({"tag": open_tag, "title": "nasfeo runner is offline"})
+    broker.post_status = 502
+    pending = deliver(["deliver", "--state-file", str(cleared_state), "--notify-url", broker.url])
+    assert_exit(pending, 0)
+    if "pending" not in pending.stdout or len(broker.notifications) != notes_before + 1:
+        raise AssertionError(f"a 502 must leave the recovery pending:\n{pending.stdout}")
+    broker.post_status = 200
+
+    sent = deliver(["deliver", "--state-file", str(cleared_state), "--notify-url", broker.url])
+    assert_exit(sent, 0)
+    pushed = broker.notifications[notes_before + 1 :]
+    if len(pushed) != 1:
+        raise AssertionError(f"exactly one recovery push expected: {pushed}")
+    push = pushed[0]
+    if (
+        push["tag"] != open_tag + "-recovered"
+        or push["title"] != "Cleared: nasfeo runner is offline"
+        or "1 h 15 min" not in push["message"]
+        or push["group"] != "runner-watch"
+    ):
+        raise AssertionError(f"recovery push has the wrong shape: {push}")
+
+    posts = broker.posts
+    repeat = deliver(["deliver", "--state-file", str(cleared_state), "--notify-url", broker.url])
+    assert_exit(repeat, 0)
+    if broker.posts != posts or "already sent" not in repeat.stdout:
+        raise AssertionError(f"a delivered recovery must not repeat:\n{repeat.stdout}")
+
+    bad = tmp / "bad-resolved.json"
+    bad.write_text('{"incidents": {}, "resolved": []}')
+    assert_exit(deliver(["deliver", "--state-file", str(bad), "--notify-url", broker.url]), 1)
+
+
 def workflow_on(document: dict) -> dict:
     if "on" in document:
         return document["on"]
@@ -714,6 +798,7 @@ def main() -> None:
             test_git_and_failures(tmp)
             test_push_retry_and_fetch(tmp, broker)
             test_notify_failures(tmp, broker)
+            test_recovery(tmp, broker)
         test_workflows()
     finally:
         broker.close()

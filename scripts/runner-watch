@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Record offline runners and queued Deploy jobs, then phone Joe once per incident.
+"""Record offline runners and queued Deploy jobs, then phone Joe once per incident
+and once more when the incident clears.
 
 The GitHub-hosted detect job is the only writer of branch runner-watch-state.
 The macmini notify job reads that branch and uses the homelab-functions
@@ -30,6 +31,8 @@ DEFAULT_THRESHOLD_SECONDS = 15 * 60
 NOTIFY_GROUP = "runner-watch"
 RETRY_STATUSES = {502, 504}
 PAGE_LIMIT = 20
+RESOLVED_KEEP_SECONDS = 7 * 24 * 60 * 60
+RECOVERED_SUFFIX = "-recovered"
 Getter = Callable[[str], tuple[int, Any]]
 
 
@@ -48,11 +51,14 @@ def die(message: str, code: int = 1) -> None:
 
 
 def empty_state() -> dict[str, Any]:
-    return {"incidents": {}}
+    return {"incidents": {}, "resolved": {}}
 
 
 def dump_state(state: dict[str, Any]) -> str:
-    return json.dumps({"incidents": state["incidents"]}, indent=2, sort_keys=True) + "\n"
+    document: dict[str, Any] = {"incidents": state["incidents"]}
+    if state.get("resolved"):
+        document["resolved"] = state["resolved"]
+    return json.dumps(document, indent=2, sort_keys=True) + "\n"
 
 
 def load_state(text: str) -> dict[str, Any]:
@@ -64,7 +70,10 @@ def load_state(text: str) -> dict[str, Any]:
         raise ValueError(f"runner-watch state is not JSON: {exc}") from exc
     if not isinstance(data, dict) or not isinstance(data.get("incidents"), dict):
         raise ValueError("runner-watch state must contain an incidents object")
-    return {"incidents": data["incidents"]}
+    resolved = data.get("resolved", {})
+    if not isinstance(resolved, dict):
+        raise ValueError("runner-watch state resolved must be an object")
+    return {"incidents": data["incidents"], "resolved": resolved}
 
 
 def parse_time(value: str) -> datetime:
@@ -119,7 +128,21 @@ def freeze_incident(value: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def reconcile(previous: dict[str, Any], detected: dict[str, dict[str, str]]) -> dict[str, Any]:
+def usable_resolved(value: Any) -> bool:
+    if not usable_incident(value):
+        return False
+    resolved_at = value.get("resolved_at")
+    return isinstance(resolved_at, str) and bool(resolved_at.strip())
+
+
+def reconcile(
+    previous: dict[str, Any],
+    detected: dict[str, dict[str, str]],
+    now_text: str,
+) -> dict[str, Any]:
+    """Open incidents stay frozen. An incident that stopped being detected moves
+    to resolved so deliver can phone the recovery once. Resolved entries are
+    keyed by the incident tag and dropped after RESOLVED_KEEP_SECONDS."""
     old = previous.get("incidents") or {}
     merged: dict[str, dict[str, str]] = {}
     for key, incident in detected.items():
@@ -128,7 +151,19 @@ def reconcile(previous: dict[str, Any], detected: dict[str, dict[str, str]]) -> 
             merged[key] = freeze_incident(existing)
         else:
             merged[key] = incident
-    return {"incidents": merged}
+    now = parse_time(now_text)
+    resolved: dict[str, dict[str, str]] = {}
+    for tag, entry in (previous.get("resolved") or {}).items():
+        if not usable_resolved(entry):
+            continue
+        if age_seconds(entry["resolved_at"], now) <= RESOLVED_KEEP_SECONDS:
+            resolved[tag] = {**freeze_incident(entry), "resolved_at": entry["resolved_at"].strip()}
+    for key, existing in old.items():
+        if key in detected or not usable_incident(existing):
+            continue
+        frozen = freeze_incident(existing)
+        resolved.setdefault(frozen["tag"], {**frozen, "resolved_at": now_text})
+    return {"incidents": merged, "resolved": resolved}
 
 
 def first_timestamp(*values: Any) -> str | None:
@@ -510,7 +545,7 @@ def command_plan(args: argparse.Namespace) -> int:
         detected = detect_incidents(snapshot, repo, now_text, args.threshold_seconds)
     except GitHubAPIError as exc:
         die(str(exc))
-    sys.stdout.write(dump_state(reconcile(previous, detected)))
+    sys.stdout.write(dump_state(reconcile(previous, detected, now_text)))
     return 0
 
 
@@ -540,7 +575,7 @@ def command_sync(args: argparse.Namespace) -> int:
             local_ref = f"refs/heads/{args.branch}"
             parent_ref = local_ref if ref_exists(args.git_repo, local_ref) else None
         previous = read_state_ref(args.git_repo, parent_ref)
-        text = dump_state(reconcile(previous, detected))
+        text = dump_state(reconcile(previous, detected, now_text))
         result = publish_text(args.git_repo, args.branch, text, parent_ref)
         if result == "unchanged":
             print("unchanged")
@@ -582,8 +617,8 @@ def request_json(method: str, url: str, token: str, body: dict[str, Any] | None 
         return None, None
 
 
-def send_incident(base_url: str, token: str, incident: dict[str, str]) -> str:
-    tag = incident["tag"]
+def ledger_has(base_url: str, token: str, tag: str) -> str:
+    """Ask the notification ledger whether tag was sent: yes, no, pending, or hard."""
     query = urllib.parse.urlencode({"tag": tag, "limit": "1"})
     status, body = request_json("GET", f"{base_url}/v1/notifications?{query}", token)
     if status is None or status in RETRY_STATUSES:
@@ -595,7 +630,27 @@ def send_incident(base_url: str, token: str, incident: dict[str, str]) -> str:
     if not isinstance(body, dict) or not isinstance(body.get("notifications"), list):
         print(f"notification list for {tag} was not usable", file=sys.stderr)
         return "hard"
-    if body["notifications"]:
+    return "yes" if body["notifications"] else "no"
+
+
+def post_notification(base_url: str, token: str, tag: str, payload: dict[str, str]) -> str:
+    status, _body = request_json("POST", f"{base_url}/v1/notify/joe", token, payload)
+    if status is not None and 200 <= status < 300:
+        print(f"sent {tag}")
+        return "sent"
+    if status is None or status in RETRY_STATUSES:
+        print(f"pending {tag}")
+        return "pending"
+    print(f"notify for {tag} failed with HTTP {status}", file=sys.stderr)
+    return "hard"
+
+
+def send_incident(base_url: str, token: str, incident: dict[str, str]) -> str:
+    tag = incident["tag"]
+    known = ledger_has(base_url, token, tag)
+    if known in ("pending", "hard"):
+        return known
+    if known == "yes":
         print(f"already sent {tag}")
         return "sent"
     payload: dict[str, str] = {
@@ -606,15 +661,45 @@ def send_incident(base_url: str, token: str, incident: dict[str, str]) -> str:
     }
     if incident.get("url"):
         payload["url"] = incident["url"]
-    status, _body = request_json("POST", f"{base_url}/v1/notify/joe", token, payload)
-    if status is not None and 200 <= status < 300:
-        print(f"sent {tag}")
+    return post_notification(base_url, token, tag, payload)
+
+
+def duration_text(opened_at: str, resolved_at: str) -> str:
+    minutes = max(0, int((parse_time(resolved_at) - parse_time(opened_at)).total_seconds() // 60))
+    if minutes < 60:
+        return f"{minutes} min"
+    hours, rest = divmod(minutes, 60)
+    if hours < 48:
+        return f"{hours} h {rest} min"
+    return f"{hours // 24} days"
+
+
+def send_recovery(base_url: str, token: str, entry: dict[str, str]) -> str:
+    """Phone Joe once that a reported incident cleared. Silent when Joe was
+    never told about it, because a recovery without an alert only confuses."""
+    open_tag = entry["tag"]
+    recovered_tag = open_tag + RECOVERED_SUFFIX
+    alerted = ledger_has(base_url, token, open_tag)
+    if alerted in ("pending", "hard"):
+        return alerted
+    if alerted == "no":
+        print(f"no alert was sent for {open_tag}; skipping recovery")
+        return "skipped"
+    done = ledger_has(base_url, token, recovered_tag)
+    if done in ("pending", "hard"):
+        return done
+    if done == "yes":
+        print(f"already sent {recovered_tag}")
         return "sent"
-    if status is None or status in RETRY_STATUSES:
-        print(f"pending {tag}")
-        return "pending"
-    print(f"notify for {tag} failed with HTTP {status}", file=sys.stderr)
-    return "hard"
+    payload: dict[str, str] = {
+        "title": f"Cleared: {entry['title']}",
+        "message": f"{entry['title']} cleared after {duration_text(entry['opened_at'], entry['resolved_at'])}.",
+        "tag": recovered_tag,
+        "group": NOTIFY_GROUP,
+    }
+    if entry.get("url"):
+        payload["url"] = entry["url"]
+    return post_notification(base_url, token, recovered_tag, payload)
 
 
 def load_deliver_state(args: argparse.Namespace) -> dict[str, Any] | None:
@@ -641,7 +726,8 @@ def command_deliver(args: argparse.Namespace) -> int:
         print("nothing to send")
         return 0
     incidents = state["incidents"]
-    if not incidents:
+    resolved = state.get("resolved") or {}
+    if not incidents and not resolved:
         print("nothing to send")
         return 0
     token = os.environ.get("HOMELAB_FUNCTIONS_TOKEN", "").strip()
@@ -653,6 +739,13 @@ def command_deliver(args: argparse.Namespace) -> int:
             die(f"incident {key} is missing title, message, tag, or opened_at")
         outcome = send_incident(base_url, token, freeze_incident(incident))
         if outcome == "hard":
+            return 1
+    for tag in sorted(resolved):
+        entry = resolved[tag]
+        if not usable_resolved(entry):
+            die(f"resolved incident {tag} is missing title, message, tag, opened_at, or resolved_at")
+        frozen = {**freeze_incident(entry), "resolved_at": entry["resolved_at"].strip()}
+        if send_recovery(base_url, token, frozen) == "hard":
             return 1
     return 0
 

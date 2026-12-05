@@ -175,6 +175,36 @@ the send record, and each incident is phoned once.
 When the macmini runner is down, the state branch still records the incident.
 The phone waits until that runner is back.
 
+When an incident clears (the runner is online again, or the queued job started),
+the next detect run moves it to `resolved` on the state branch. The notify job
+then phones one `Cleared: ...` follow-up with how long it lasted, but only if
+Joe got the original alert. Resolved entries expire after 7 days.
+
+### Why there is no automatic restart yet
+
+Runner watch alerts and reports the outcome. It does not restart a runner,
+because no job can reach the dead runner's host with the access that exists today:
+
+- The Mac mini runner is the launchd agent
+  `actions.runner.feocco-homelab-config.macmini-homelab` (user `maclab`). Only a
+  job on that Mac mini could kick it, and that job cannot run while the runner is
+  down. Its plist has `RunAtLoad` but no `KeepAlive`, so launchd does not bring
+  the runner back after the process exits.
+- The NAS runner is the `github-runner-homelab` container. A job on the Mac mini
+  has no SSH key or Docker context for the NAS, and the NAS runner cannot
+  restart itself while offline.
+
+Automatic restart needs one of these first (each is an audited-tier host
+change that needs a reviewed plan):
+
+1. Mac mini: add `KeepAlive` (`SuccessfulExit` false) to the runner plist, then
+   reload that one launchd agent. This restarts the runner without any workflow.
+2. NAS: a restricted SSH key on the Mac mini whose forced command is only
+   `docker restart github-runner-homelab`, or a Portainer API token limited to
+   that container, stored as an Actions secret.
+3. A second notify job on the NAS runner, so an outage of the Mac mini runner
+   phones Joe instead of waiting for it to return.
+
 ## Security Notes
 
 - Publish ports on the narrowest useful interface.
