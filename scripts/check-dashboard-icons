@@ -130,10 +130,58 @@ def check_icon(icon: str, icons_dir: pathlib.Path) -> str | None:
     )
 
 
+def parse_bookmarks(text: str) -> list[dict[str, str | None]]:
+    return parse_cards(text)
+
+
+def parse_layout_groups(text: str) -> list[dict[str, str | None]]:
+    groups: list[dict[str, str | None]] = []
+    in_layout = False
+    current: dict[str, str | None] | None = None
+    for raw in text.splitlines():
+        if raw.strip() == "layout:":
+            in_layout = True
+            continue
+        if not in_layout:
+            continue
+        if raw and not raw.startswith(" ") and raw.strip() != "layout:":
+            break
+        if re.match(r"^  [^\s].*:\s*$", raw):
+            if current is not None:
+                groups.append(current)
+            current = {"name": raw.strip().rstrip(":"), "icon": None}
+            continue
+        if current is not None and raw.strip().startswith("icon:"):
+            current["icon"] = clean(raw.strip().split(":", 1)[1])
+    if current is not None:
+        groups.append(current)
+    return groups
+
+
+def check_named_icons(
+    items: list[dict[str, str | None]],
+    icons_dir: pathlib.Path,
+    kind: str,
+) -> list[str]:
+    failures: list[str] = []
+    for item in items:
+        name = item["name"] or "(unnamed)"
+        icon = item["icon"]
+        if not icon:
+            failures.append(f"{kind} {name}: missing icon")
+            continue
+        reason = check_icon(icon, icons_dir)
+        if reason:
+            failures.append(f"{kind} {name}: {icon} ({reason})")
+    return failures
+
+
 def evaluate(
     services_yaml: str,
     icons_dir: pathlib.Path,
     compose_text: str,
+    bookmarks_yaml: str = "",
+    settings_yaml: str = "",
 ) -> list[str]:
     failures: list[str] = []
     if not compose_has_icons_mount(compose_text):
@@ -145,19 +193,21 @@ def evaluate(
     if not cards:
         failures.append("generated services.yaml has no service tiles")
         return failures
-    for card in cards:
-        name = card["name"] or "(unnamed)"
-        icon = card["icon"]
-        if not icon:
-            failures.append(f"{name}: missing icon")
-            continue
-        reason = check_icon(icon, icons_dir)
-        if reason:
-            failures.append(f"{name}: {icon} ({reason})")
+    failures.extend(check_named_icons(cards, icons_dir, "tile"))
+    if bookmarks_yaml:
+        bookmarks = parse_bookmarks(bookmarks_yaml)
+        if not bookmarks:
+            failures.append("generated bookmarks.yaml has no bookmarks")
+        failures.extend(check_named_icons(bookmarks, icons_dir, "bookmark"))
+    if settings_yaml:
+        groups = parse_layout_groups(settings_yaml)
+        if not groups:
+            failures.append("generated settings.yaml has no layout groups")
+        failures.extend(check_named_icons(groups, icons_dir, "group"))
     return failures
 
 
-def generate_services(repo: pathlib.Path) -> str:
+def generate_config(repo: pathlib.Path) -> dict[str, str]:
     with tempfile.TemporaryDirectory() as tmp:
         output = pathlib.Path(tmp)
         subprocess.run(
@@ -165,7 +215,11 @@ def generate_services(repo: pathlib.Path) -> str:
             check=True,
             stdout=subprocess.DEVNULL,
         )
-        return (output / "services.yaml").read_text()
+        return {
+            "services": (output / "services.yaml").read_text(),
+            "bookmarks": (output / "bookmarks.yaml").read_text(),
+            "settings": (output / "settings.yaml").read_text(),
+        }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -182,16 +236,27 @@ def main(argv: list[str] | None = None) -> int:
     repo = args.repo.resolve()
     icons_dir = (args.icons_dir or (repo / "services/homepage/icons")).resolve()
     compose_file = args.compose_file or (repo / "services/homepage/docker-compose.yml")
-    services_yaml = (
-        args.services_yaml.read_text()
-        if args.services_yaml
-        else generate_services(repo)
+    if args.services_yaml:
+        config = {
+            "services": args.services_yaml.read_text(),
+            "bookmarks": "",
+            "settings": "",
+        }
+    else:
+        config = generate_config(repo)
+    failures = evaluate(
+        config["services"],
+        icons_dir,
+        compose_file.read_text(),
+        config["bookmarks"],
+        config["settings"],
     )
-    failures = evaluate(services_yaml, icons_dir, compose_file.read_text())
-    cards = parse_cards(services_yaml)
+    cards = parse_cards(config["services"])
+    bookmarks = parse_bookmarks(config["bookmarks"]) if config["bookmarks"] else []
+    groups = parse_layout_groups(config["settings"]) if config["settings"] else []
     print(
-        f"Checked {len(cards)} Homepage tiles against {icons_dir} "
-        f"({sum(1 for c in cards if c['icon'])} icons)."
+        f"Checked {len(cards)} tiles, {len(bookmarks)} bookmarks, "
+        f"and {len(groups)} groups against {icons_dir}."
     )
     if failures:
         print("\nUnresolvable or missing icons:", file=sys.stderr)

@@ -28,7 +28,7 @@ route_dns: unifi
 dashboard_name: Waiting on me
 dashboard_group: Runtime Services
 dashboard_description: Action inbox of everything waiting on Joe
-dashboard_icon: python.png
+dashboard_icon: mdi-inbox
 secrets:
   - WAITING_TOKEN
   - DASHBOARD_GH_APP_KEY

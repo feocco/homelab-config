@@ -821,44 +821,46 @@ def homepage_services(catalog: dict[str, Any], manual_links: list[dict[str, str]
 
 
 def homepage_settings() -> str:
-    return """---
-title: Homelab
-description: Generated from homelab-config
-statusStyle: dot
-layout:
-  Daily Ops:
-    style: row
-    columns: 4
-  Infrastructure:
-    style: row
-    columns: 5
-  Sources of Truth:
-    style: row
-    columns: 4
-  Runtime Services:
-    style: row
-    columns: 4
-  Monitoring & Cost:
-    style: row
-    columns: 3
-  Cloud & External:
-    style: row
-    columns: 5
-  Disabled / Legacy:
-    style: row
-    columns: 3
-"""
+    # Remote Access is a real service group; keep it in the layout so it gets
+    # the same row styling and a category icon as the other sections.
+    groups = [
+        ("Daily Ops", 4, "mdi-home"),
+        ("Infrastructure", 5, "mdi-server"),
+        ("Sources of Truth", 4, "mdi-bookshelf"),
+        ("Remote Access", 4, "mdi-remote-desktop"),
+        ("Runtime Services", 4, "mdi-application-cog"),
+        ("Monitoring & Cost", 3, "mdi-chart-line"),
+        ("Cloud & External", 5, "mdi-cloud-outline"),
+        ("Disabled / Legacy", 3, "mdi-archive"),
+        ("Repositories", None, "github.png"),
+    ]
+    lines = [
+        "---",
+        "title: Homelab",
+        "description: Generated from homelab-config",
+        "statusStyle: dot",
+        "layout:",
+    ]
+    for name, columns, icon in groups:
+        lines.append(f"  {name}:")
+        if columns is not None:
+            lines.append("    style: row")
+            lines.append(f"    columns: {columns}")
+        lines.append(f"    icon: {homepage_icon(icon)}")
+    return "\n".join(lines) + "\n"
 
 
 def homepage_bookmarks() -> str:
-    return """---
+    return f"""---
 - Repositories:
     - homelab-config:
         - abbr: HC
           href: https://github.com/feocco/homelab-config
+          icon: {homepage_icon("github.png")}
     - Actions:
         - abbr: GA
           href: https://github.com/feocco/homelab-config/actions
+          icon: {homepage_icon("si-githubactions")}
 """
 
 

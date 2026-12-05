@@ -96,6 +96,21 @@ failures = check.evaluate(
 )
 assert failures == [], failures
 
+# Bookmarks and layout groups must have vendored icons too.
+failures = check.evaluate(
+    cards(
+        "GitHub:",
+        "        href: https://example.com/",
+        "        icon: /icons/github.png",
+    ),
+    icons_dir,
+    compose_ok,
+    bookmarks_yaml="- Repositories:\n    - Actions:\n        - href: https://example.com/\n",
+    settings_yaml="layout:\n  Daily Ops:\n    style: row\n",
+)
+assert any("bookmark Actions: missing icon" in item for item in failures), failures
+assert any("group Daily Ops: missing icon" in item for item in failures), failures
+
 
 # GET, not HEAD: a server that HEADs 200 and GETs 403 must fail.
 class HeadOkGetForbidden(http.server.BaseHTTPRequestHandler):

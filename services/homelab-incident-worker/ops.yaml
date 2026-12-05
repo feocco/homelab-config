@@ -16,7 +16,7 @@ route_exempt_reason: internal worker called only by homelab-sre-agent on the sam
 dashboard_name: homelab-incident-worker
 dashboard_group: Runtime Services
 dashboard_description: Agent SDK worker that triages app errors
-dashboard_icon: grafana.png
+dashboard_icon: mdi-alert-decagram
 dashboard_url: https://homelab-sre-agent.home.feocco.com/incidents
 secrets:
   - SRE_WORKER_TOKEN

@@ -8,11 +8,12 @@ Generated homelab front door sourced from `homelab-config`.
 - Config files in `config/` are generated during deploy
 - Service tiles come from `dashboard_*` fields in service `ops.yaml` files
 - External/manual links come from `manual-links.yaml`
-- Tile icons are vendored in `icons/` and mounted at `/app/public/icons`.
-  Homepage would otherwise load them from the jsDelivr dashboard-icons CDN,
-  which 403s because that repo is larger than jsDelivr's 50 MB package limit.
-  `scripts/check-dashboard-icons` fails CI if a tile is missing an icon, a
-  file is missing, or a tile still points at that CDN.
+- Tile, bookmark, and section icons are vendored in `icons/` and mounted at
+  `/app/public/icons`. Homepage would otherwise load them from the jsDelivr
+  dashboard-icons CDN, which 403s because that repo is larger than jsDelivr's
+  50 MB package limit. `scripts/check-dashboard-icons` fails CI if a tile,
+  bookmark, or layout group is missing an icon, a file is missing, or an
+  icon still points at that CDN.
 - Remote access links in `manual-links.yaml` use browser protocol handlers such
   as `ssh://` and `vnc://`; client machines must allow those handlers.
 - Generated service tiles for enabled Mac mini HTTP services include Homepage

@@ -22,7 +22,7 @@ route_dns: unifi
 dashboard_name: Mealie Planner
 dashboard_group: Runtime Services
 dashboard_description: Meal planning helper service
-dashboard_icon: mealie.png
+dashboard_icon: mdi-silverware-fork-knife
 secrets:
   - OPENAI_API_KEY
   - MEALIE_API_TOKEN

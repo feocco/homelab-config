@@ -29,7 +29,7 @@ route_hosts:
 dashboard_name: homelab-log-watcher
 dashboard_group: Runtime Services
 dashboard_description: Docker log watcher
-dashboard_icon: docker.png
+dashboard_icon: mdi-text-box-search
 secrets:
   - HOMELAB_FUNCTIONS_TOKEN
   - LOG_WATCHER_INCIDENT_WEBHOOK_TOKEN

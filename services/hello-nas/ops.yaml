@@ -23,5 +23,5 @@ route_dns: unifi
 dashboard_name: Hello NAS
 dashboard_group: Runtime Services
 dashboard_description: Deployment smoke test service
-dashboard_icon: docker.png
+dashboard_icon: mdi-check-circle
 secrets:
