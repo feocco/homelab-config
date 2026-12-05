@@ -1,130 +1,173 @@
 #!/usr/bin/env bash
-# sync-runtime-checkout must mirror tracked files, delete paths that left git,
-# and never touch protected runtime state.
+# sync-runtime-checkout copies tracked files and deletes only files that the
+# previously deployed commit tracked, the new commit dropped, and the host did
+# not change. Everything else on the host survives.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SYNC="${REPO_DIR}/scripts/sync-runtime-checkout"
+LAYOUT="${REPO_DIR}/scripts/tests/fixtures/sync-runtime-checkout/host-layout.txt"
 python3 -m py_compile "${SYNC}"
 
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
+fail() { echo "FAIL $*" >&2; exit 1; }
 
+new_repo() {
+  local repo="$1"
+  git init -q -b main "${repo}"
+  git -C "${repo}" config user.name t
+  git -C "${repo}" config user.email t@example.invalid
+}
+
+# --- Real host layout (eng-gates#43) -------------------------------------------
+for host in macmini nasfeo; do
+  repo="${work}/${host}-repo"
+  dest="${work}/${host}-dest"
+  marker="${dest}/.deployed-sha"
+  new_repo "${repo}"
+  mkdir -p "${repo}/docs"
+  echo "keep" > "${repo}/docs/keep.md"
+  while read -r h class path; do
+    [[ "${h}" == "${host}" && "${class}" == "removed-by-git" ]] || continue
+    mkdir -p "$(dirname "${repo}/${path}")"
+    echo "tracked ${path}" > "${repo}/${path}"
+  done < <(grep -v '^#' "${LAYOUT}")
+  git -C "${repo}" add -A
+  git -C "${repo}" commit -q -m deployed
+  old="$(git -C "${repo}" rev-parse HEAD)"
+
+  "${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${old}" --since-marker "${marker}" >"${work}/first.txt"
+  grep -q "skip prune (no deployed-commit marker" "${work}/first.txt" || fail "${host}: first sync did not skip prune"
+  echo "${old}" > "${marker}"
+
+  # Host state that git never had at the deployed commit.
+  while read -r h class path; do
+    [[ "${h}" == "${host}" && "${class}" != "removed-by-git" ]] || continue
+    mkdir -p "$(dirname "${dest}/${path}")"
+    echo "host ${path}" > "${dest}/${path}"
+  done < <(grep -v '^#' "${LAYOUT}")
+
+  while read -r h class path; do
+    [[ "${h}" == "${host}" && "${class}" == "removed-by-git" ]] || continue
+    git -C "${repo}" rm -q "${path}"
+  done < <(grep -v '^#' "${LAYOUT}")
+  git -C "${repo}" commit -q -m drop
+  new="$(git -C "${repo}" rev-parse HEAD)"
+
+  "${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${new}" --since-marker "${marker}" --max-deletes 500 >"${work}/${host}.txt"
+  while read -r h class path; do
+    [[ "${h}" == "${host}" ]] || continue
+    if [[ "${class}" == "removed-by-git" ]]; then
+      [[ ! -e "${dest}/${path}" ]] || fail "${host}: ${path} left git but was not pruned"
+    else
+      [[ "$(cat "${dest}/${path}" 2>/dev/null)" == "host ${path}" ]] || fail "${host}: ${class} ${path} was deleted or changed"
+    fi
+  done < <(grep -v '^#' "${LAYOUT}")
+  [[ -f "${dest}/docs/keep.md" ]] || fail "${host}: tracked doc was removed"
+done
+
+# --- Unit cases ----------------------------------------------------------------
 repo="${work}/repo"
 dest="${work}/dest"
-git init -q -b main "${repo}"
-git -C "${repo}" config user.name t
-git -C "${repo}" config user.email t@example.invalid
-
-mkdir -p \
-  "${repo}/docs/reports" \
-  "${repo}/scripts" \
-  "${repo}/services/demo/data" \
-  "${repo}/services/caddy" \
-  "${repo}/services/homepage/config"
+marker="${dest}/.deployed-sha"
+new_repo "${repo}"
+mkdir -p "${repo}/docs/reports" "${repo}/services/demo/data" "${repo}/services/old" "${repo}/services/dashy/user-data"
 echo "keep" > "${repo}/docs/keep.md"
 echo "stale-report" > "${repo}/docs/reports/setup-status.md"
 echo "checklist" > "${repo}/docs/public-repo-owner-checklist.md"
-echo "script" > "${repo}/scripts/ok.sh"
+echo "edited-later" > "${repo}/docs/edited.md"
 echo "compose" > "${repo}/services/demo/docker-compose.yml"
 echo "gitkeep" > "${repo}/services/demo/data/.gitkeep"
+echo "cfg" > "${repo}/services/old/.env.config"
+echo "dash" > "${repo}/services/dashy/user-data/conf.yml"
 git -C "${repo}" add -A
 git -C "${repo}" commit -q -m first
 first="$(git -C "${repo}" rev-parse HEAD)"
 
-# First sync copies tracked files and seeds the data dir.
-"${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${first}"
-[[ -f "${dest}/docs/reports/setup-status.md" ]] || { echo "FAIL copy missed setup-status" >&2; exit 1; }
-[[ -d "${dest}/services/demo/data" ]] || { echo "FAIL data dir was not seeded" >&2; exit 1; }
+"${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${first}" --since-marker "${marker}" >/dev/null
+[[ -f "${dest}/docs/reports/setup-status.md" ]] || fail "copy missed setup-status"
+[[ -d "${dest}/services/demo/data" ]] || fail "data dir was not seeded"
+echo "${first}" > "${marker}"
 
-# Host runtime state that must survive a later prune.
-mkdir -p "${dest}/services/caddy" "${dest}/services/homepage/config" "${dest}/services/demo/certs" \
-  "${dest}/.site/docs/setup-status" "${dest}/.local/docs-venv"
 echo "runtime-env" > "${dest}/services/demo/.env"
+echo "env-backup" > "${dest}/services/demo/.env.bak-20261115"
 echo "volume" > "${dest}/services/demo/data/state.sqlite"
-echo "generated-caddy" > "${dest}/services/caddy/Caddyfile"
-echo "homepage-cfg" > "${dest}/services/homepage/config/services.yaml"
-echo "36b03aecdce205f3f463931678edfc780ac1c2b0" > "${dest}/.deployed-sha"
-echo "caddy" > "${dest}/.render-env-skipped"
-mkdir -p "${dest}/.site/docs/setup-status" "${dest}/.local/docs-venv" "${dest}/services/demo/certs"
-echo "old-html" > "${dest}/.site/docs/setup-status/index.html"
-echo "venv" > "${dest}/.local/docs-venv/pyvenv.cfg"
-echo "cert" > "${dest}/services/demo/certs/tls.pem"
 echo "never-in-git" > "${dest}/docs/setup-status.md"
-mkdir -p "${dest}/docs/generated/services"
-echo "retired-generated" > "${dest}/docs/generated/services/dog-bowl-monitor.md"
+echo "host edit" >> "${dest}/docs/edited.md"
 
-# Next commit drops the two tracked docs pages (the #137 case).
-git -C "${repo}" rm -q docs/reports/setup-status.md docs/public-repo-owner-checklist.md
-git -C "${repo}" commit -q -m drop-stale-docs
+git -C "${repo}" rm -q docs/reports/setup-status.md docs/public-repo-owner-checklist.md \
+  docs/edited.md services/old/.env.config services/dashy/user-data/conf.yml
+git -C "${repo}" commit -q -m drop
 second="$(git -C "${repo}" rev-parse HEAD)"
 
-dry_log="${work}/dry.txt"
-"${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${second}" --dry-run >"${dry_log}"
-# Dry-run must not delete.
-[[ -f "${dest}/docs/reports/setup-status.md" ]] || { echo "FAIL dry-run deleted setup-status" >&2; exit 1; }
-[[ -f "${dest}/docs/setup-status.md" ]] || { echo "FAIL dry-run deleted untracked setup-status" >&2; exit 1; }
-grep -qx "sync-runtime-checkout: would delete docs/public-repo-owner-checklist.md" "${dry_log}" \
-  || { echo "FAIL dry-run missed checklist:" >&2; cat "${dry_log}" >&2; exit 1; }
-grep -qx "sync-runtime-checkout: would delete docs/reports/setup-status.md" "${dry_log}" \
-  || { echo "FAIL dry-run missed reports/setup-status" >&2; exit 1; }
-grep -qx "sync-runtime-checkout: would delete docs/setup-status.md" "${dry_log}" \
-  || { echo "FAIL dry-run missed untracked docs/setup-status.md" >&2; exit 1; }
-grep -qx "sync-runtime-checkout: would delete docs/generated/services/dog-bowl-monitor.md" "${dry_log}" \
-  || { echo "FAIL dry-run missed generated retired service page" >&2; exit 1; }
-
-# Protected paths must not appear in the delete list.
-if grep -E "services/demo/\.env$|services/demo/data/|Caddyfile|\.deployed-sha|\.site/|\.local/|certs/|homepage/config/" "${dry_log}"; then
-  echo "FAIL dry-run listed a protected path" >&2
-  cat "${dry_log}" >&2
-  exit 1
+"${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${second}" --since-marker "${marker}" --dry-run >"${work}/dry.txt"
+[[ -f "${dest}/docs/reports/setup-status.md" ]] || fail "dry-run deleted a file"
+for rel in docs/reports/setup-status.md docs/public-repo-owner-checklist.md services/old/.env.config; do
+  grep -qx "sync-runtime-checkout: would delete ${rel}" "${work}/dry.txt" || { cat "${work}/dry.txt" >&2; fail "dry-run missed ${rel}"; }
+done
+grep -q "keep docs/edited.md (changed on host" "${work}/dry.txt" || fail "host-edited file not reported as kept"
+grep -q "keep services/dashy/user-data/conf.yml (protected)" "${work}/dry.txt" || fail "user-data not protected"
+if grep -E "would delete .*(setup-status\.md$|\.env|data/|edited|user-data)" "${work}/dry.txt" | grep -vE "reports/setup-status\.md|services/old/\.env\.config"; then
+  fail "dry-run listed host state"
 fi
 
-"${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${second}"
+"${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${second}" --since-marker "${marker}" >"${work}/run.txt"
+[[ ! -e "${dest}/docs/reports/setup-status.md" ]] || fail "setup-status still present"
+[[ ! -e "${dest}/docs/public-repo-owner-checklist.md" ]] || fail "checklist still present"
+[[ ! -e "${dest}/services/old/.env.config" ]] || fail "tracked .env.config not pruned"
+[[ ! -d "${dest}/services/old" ]] || fail "emptied dir services/old not removed"
+[[ ! -d "${dest}/docs/reports" ]] || fail "emptied dir docs/reports not removed"
+[[ -f "${dest}/docs/keep.md" ]] || fail "kept doc removed"
+[[ -f "${dest}/docs/setup-status.md" ]] || fail "never-tracked file was pruned"
+grep -q "host edit" "${dest}/docs/edited.md" || fail "host-edited tracked file was pruned"
+[[ -f "${dest}/services/dashy/user-data/conf.yml" ]] || fail "user-data was pruned"
+[[ "$(cat "${dest}/services/demo/.env")" == "runtime-env" ]] || fail ".env changed"
+[[ -f "${dest}/services/demo/.env.bak-20261115" ]] || fail ".env backup pruned"
+[[ "$(cat "${dest}/services/demo/data/state.sqlite")" == "volume" ]] || fail "data volume changed"
 
-# Stale docs are gone; kept docs remain.
-[[ ! -e "${dest}/docs/reports/setup-status.md" ]] || { echo "FAIL setup-status still present" >&2; exit 1; }
-[[ ! -e "${dest}/docs/public-repo-owner-checklist.md" ]] || { echo "FAIL checklist still present" >&2; exit 1; }
-[[ ! -e "${dest}/docs/setup-status.md" ]] || { echo "FAIL untracked setup-status still present" >&2; exit 1; }
-[[ ! -e "${dest}/docs/generated/services/dog-bowl-monitor.md" ]] || { echo "FAIL generated stale page still present" >&2; exit 1; }
-[[ -f "${dest}/docs/keep.md" ]] || { echo "FAIL kept doc was removed" >&2; exit 1; }
+# Same commit deployed again: nothing to prune.
+echo "${second}" > "${marker}"
+"${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${second}" --since-marker "${marker}" --dry-run >"${work}/again.txt"
+grep -q "would delete 0 file(s)" "${work}/again.txt" || { cat "${work}/again.txt" >&2; fail "redeploy was not a no-op"; }
 
-# Protected runtime state is intact, including a Caddyfile that differs from git.
-[[ "$(cat "${dest}/services/demo/.env")" == "runtime-env" ]] || { echo "FAIL .env was changed" >&2; exit 1; }
-[[ "$(cat "${dest}/services/demo/data/state.sqlite")" == "volume" ]] || { echo "FAIL data volume was changed" >&2; exit 1; }
-[[ "$(cat "${dest}/services/caddy/Caddyfile")" == "generated-caddy" ]] || { echo "FAIL Caddyfile was replaced or deleted" >&2; exit 1; }
-[[ "$(cat "${dest}/services/homepage/config/services.yaml")" == "homepage-cfg" ]] || { echo "FAIL homepage config was deleted" >&2; exit 1; }
-[[ "$(cat "${dest}/.deployed-sha")" == "36b03aecdce205f3f463931678edfc780ac1c2b0" ]] || { echo "FAIL .deployed-sha was deleted" >&2; exit 1; }
-[[ -f "${dest}/.render-env-skipped" ]] || { echo "FAIL .render-env-skipped was deleted" >&2; exit 1; }
-[[ -f "${dest}/.site/docs/setup-status/index.html" ]] || { echo "FAIL .site was pruned" >&2; exit 1; }
-[[ -f "${dest}/.local/docs-venv/pyvenv.cfg" ]] || { echo "FAIL .local was pruned" >&2; exit 1; }
-[[ -f "${dest}/services/demo/certs/tls.pem" ]] || { echo "FAIL cert was deleted" >&2; exit 1; }
+# Unknown or garbage marker: copy only, no prune.
+echo "0123456789012345678901234567890123456789" > "${marker}"
+"${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${second}" --since-marker "${marker}" >"${work}/unknown.txt"
+grep -q "skip prune (deployed commit 012345678901 is not in this checkout)" "${work}/unknown.txt" || fail "unknown marker did not skip"
+echo "not-a-sha" > "${marker}"
+"${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${second}" --since-marker "${marker}" >"${work}/garbage.txt"
+grep -q "skip prune (marker .* has no commit sha)" "${work}/garbage.txt" || fail "garbage marker did not skip"
+"${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${second}" >"${work}/nomarker.txt"
+grep -q "skip prune (no --since-marker given)" "${work}/nomarker.txt" || fail "missing flag did not skip"
+[[ -f "${dest}/docs/setup-status.md" ]] || fail "skip path deleted something"
 
-# Idempotent: a second run deletes nothing.
-second_log="${work}/second.txt"
-"${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${second}" --prune-only --dry-run >"${second_log}"
-grep -q "would delete 0 file(s)" "${second_log}" \
-  || { echo "FAIL second dry-run was not empty:" >&2; cat "${second_log}" >&2; exit 1; }
+# A tracked path under a directory symlinked out of dest is never followed.
+echo "linkdoc" > "${repo}/docs/link.md"
+git -C "${repo}" add -A && git -C "${repo}" commit -q -m link
+third="$(git -C "${repo}" rev-parse HEAD)"
+echo "${third}" > "${marker}"
+outside="${work}/outside"
+mkdir -p "${outside}"
+echo "linkdoc" > "${outside}/link.md"
+rm -rf "${dest}/docs"
+ln -s "${outside}" "${dest}/docs"
+git -C "${repo}" rm -q docs/link.md && git -C "${repo}" commit -q -m unlink
+fourth="$(git -C "${repo}" rev-parse HEAD)"
+"${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${fourth}" --since-marker "${marker}" --prune-only >"${work}/escape.txt"
+[[ -f "${outside}/link.md" ]] || fail "followed a symlink out of dest"
+rm "${dest}/docs"
 
-# A symlink that points outside dest must not cause an escape delete of the target.
-outside="${work}/outside.txt"
-echo "secret" > "${outside}"
-ln -s "${outside}" "${dest}/docs/escape.md"
-# escape.md is not tracked and not protected, so the symlink itself is removed,
-# but the outside target must stay.
-"${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${second}" --prune-only
-[[ ! -e "${dest}/docs/escape.md" ]] || { echo "FAIL dangling escape symlink remained" >&2; exit 1; }
-[[ "$(cat "${outside}")" == "secret" ]] || { echo "FAIL pruned a symlink target outside dest" >&2; exit 1; }
-
-# Over-max aborts before deleting.
-mkdir -p "${dest}/docs/extra"
-echo a > "${dest}/docs/extra/one.md"
-echo b > "${dest}/docs/extra/two.md"
-if "${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${second}" --prune-only --max-deletes 1 >"${work}/over.txt" 2>"${work}/over.err"; then
-  echo "FAIL over-max should have exited 2" >&2
-  exit 1
+# Over --max-deletes aborts before deleting.
+rm -rf "${dest}"
+mkdir -p "${dest}"
+git -C "${repo}" checkout -q "${first}"
+"${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${first}" >/dev/null
+git -C "${repo}" checkout -q main
+echo "${first}" > "${marker}"
+if "${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${second}" --since-marker "${marker}" --prune-only --max-deletes 1 >/dev/null 2>"${work}/over.err"; then
+  fail "over-max should have exited 2"
 fi
-[[ -f "${dest}/docs/extra/one.md" && -f "${dest}/docs/extra/two.md" ]] \
-  || { echo "FAIL over-max deleted files before aborting" >&2; exit 1; }
+[[ -f "${dest}/docs/reports/setup-status.md" ]] || fail "over-max deleted before aborting"
 
 echo "ok sync-runtime-checkout"

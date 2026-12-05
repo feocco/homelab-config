@@ -149,8 +149,15 @@ When adding keys:
 ```bash
 ./scripts/generate-service-secret-workflow-env
 ./scripts/check-service-secrets
+./scripts/check-declared-secrets-set --service <service> --live --strict
 LC_ALL=C ./scripts/test-deploy-tooling
 ```
+
+`check-declared-secrets-set --service` reports, per declared secret, whether
+it is named in `service-secrets.yaml`, present as an Actions secret, wired
+in `deploy.yml`, and (with `--live`, on the Docker host) set in the running
+container. It prints names and lengths only, never values. Run it before
+claiming anything about a service's secrets.
 
 ## Manual Host Deploys
 
