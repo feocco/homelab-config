@@ -359,5 +359,25 @@ class ExporterTest(unittest.TestCase):
         return self.success_body(req)
 
 
+class BlindAlertRuleTest(unittest.TestCase):
+    """The low and out pushes live in homelab-functions; this rule only says the exporter feeding it went blind."""
+
+    def rule(self) -> str:
+        text = (HERE / "grafana" / "provisioning" / "alerting" / "rules.yml").read_text(encoding="utf-8")
+        start = text.index("- uid: homelab_api_credit_watch_blind")
+        return text[start:]
+
+    def test_rule_watches_exporter_up_for_an_hour(self) -> None:
+        rule = self.rule()
+        self.assertIn("expr: api_credit_exporter_up == bool 0", rule)
+        self.assertIn("for: 1h", rule)
+        self.assertIn("service: xai", rule)
+
+    def test_balance_threshold_is_not_duplicated_in_grafana(self) -> None:
+        text = (HERE / "grafana" / "provisioning" / "alerting" / "rules.yml").read_text(encoding="utf-8")
+        self.assertNotIn("api_credit_balance_usd", text)
+        self.assertNotIn("api_credit_burn_usd_per_day", text)
+
+
 if __name__ == "__main__":
     unittest.main()

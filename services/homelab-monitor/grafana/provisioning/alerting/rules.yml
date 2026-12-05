@@ -583,3 +583,48 @@ groups:
           severity: critical
           category: cost
           service: openai
+
+      - uid: homelab_api_credit_watch_blind
+        title: API credit watch blind
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: api_credit_exporter_up == bool 0
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: __expr__
+            model:
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              reducer: last
+              refId: C
+              type: reduce
+        noDataState: OK
+        execErrState: Error
+        for: 1h
+        annotations:
+          summary: The xAI credit exporter has not read or reported a balance for an hour.
+          description: Low-credit and out-of-credit pushes come from homelab-functions, which only knows a balance when this exporter reports it. A missing key or team id, an xAI API error, or a failed report to homelab-functions all show up here. Credit errors from services still alert on their own.
+        labels:
+          severity: warning
+          category: cost
+          service: xai
