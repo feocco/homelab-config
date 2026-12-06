@@ -13,8 +13,11 @@ Entry format (flat, like every ops.yaml field):
       `nas-only` keeps it out of the S3 archive (large, regenerable data).
 
 --check fails when an inventory is stale, an entry is malformed, two stores
-share a name, a service on another host declares storage, or a store's path
-is not mounted into its backup container at /stores/<service>/<path>.
+share a name, a service on another host declares storage, a store's path
+is not mounted into its backup container at /stores/<service>/<path>, or a
+files: store is bind-mounted as a single file. Mount that file's parent
+directory (`../<service>/<dir>:/stores/<service>/<dir>:ro`). A file bind
+pins the inode and goes stale when the file is replaced.
 """
 from __future__ import annotations
 
@@ -83,15 +86,79 @@ def build(base: pathlib.Path) -> dict[str, dict]:
     return inventories
 
 
+def is_file_source(source: str) -> bool:
+    """A path whose last component contains a dot is a file, not a directory."""
+    return "." in pathlib.PurePosixPath(source).name
+
+
+def mount_spec(store: dict) -> str | None:
+    """Host:container mount that covers the store.
+
+    SQLite files and file-shaped files: stores mount the parent directory.
+    A bind of the file itself pins one inode and breaks when the file is replaced.
+    """
+    if store["kind"] not in ("sqlite", "files"):
+        return None
+    source = pathlib.PurePosixPath(store["source"])
+    if store["kind"] == "sqlite" or is_file_source(store["source"]):
+        parent = source.parent
+        relative = "" if str(parent) == "." else str(parent)
+    else:
+        relative = store["source"]
+    host = f"../{store['service']}" + (f"/{relative}" if relative else "")
+    container = f"/stores/{store['service']}" + (f"/{relative}" if relative else "")
+    return f"{host}:{container}"
+
+
 def required_mounts(inventory: dict) -> set[str]:
     mounts = set()
     for store in inventory["stores"]:
-        if store["kind"] == "sqlite":
-            directory = str(pathlib.PurePosixPath(store["source"]).parent)
-            mounts.add(f"../{store['service']}/{directory}:/stores/{store['service']}/{directory}")
-        elif store["kind"] == "files":
-            mounts.add(f"../{store['service']}/{store['source']}:/stores/{store['service']}/{store['source']}")
+        spec = mount_spec(store)
+        if spec:
+            mounts.add(spec)
     return mounts
+
+
+def compose_binds(compose: str) -> list[tuple[str, str]]:
+    binds = []
+    for line in compose.splitlines():
+        line = line.strip().removeprefix("- ").strip()
+        parts = line.split(":")
+        if len(parts) >= 2 and parts[0].startswith("../"):
+            binds.append((parts[0], parts[1]))
+    return binds
+
+
+def single_file_bind_errors(inventory: dict, compose: str, compose_name: str) -> tuple[list[str], set[str]]:
+    """Reject a bind of a files: store file. Return errors and parent mounts already named."""
+    binds = compose_binds(compose)
+    errors = []
+    parents = set()
+    for store in inventory["stores"]:
+        if store["kind"] != "files" or not is_file_source(store["source"]):
+            continue
+        host = f"../{store['service']}/{store['source']}"
+        container = f"/stores/{store['service']}/{store['source']}"
+        if not any(bound_host == host and bound_container == container for bound_host, bound_container in binds):
+            continue
+        parent = mount_spec(store)
+        parents.add(parent)
+        errors.append(
+            f"{compose_name} compose bind-mounts a single file `{host}:{container}:ro` "
+            f"for files store {store['service']}/{store['name']}. "
+            f"Mount the parent directory: `{parent}:ro`"
+        )
+    return errors, parents
+
+
+def mount_problems(inventory: dict, compose: str, compose_name: str) -> list[str]:
+    problems, skip_parents = single_file_bind_errors(inventory, compose, compose_name)
+    for mount in sorted(required_mounts(inventory)):
+        if mount in skip_parents:
+            continue
+        if not mounted(mount, compose):
+            problems.append(f"{compose_name} compose is missing the volume `{mount}`")
+    return problems
 
 
 def mounted(mount: str, compose: str) -> bool:
@@ -110,17 +177,86 @@ def render(inventory: dict) -> str:
     return json.dumps(inventory, indent=2) + "\n"
 
 
+def self_test() -> int:
+    """The historical pirate-radio state.json bind must fail, and the parent mount must pass."""
+    state_fix = "Mount the parent directory: `../pirate-radio/data:/stores/pirate-radio/data:ro`"
+    mini = {"stores": [
+        {"service": "pirate-radio", "name": "library", "kind": "files", "source": "data/library", "path": "/stores/pirate-radio/data/library"},
+        {"service": "pirate-radio", "name": "state", "kind": "files", "source": "data/state.json", "path": "/stores/pirate-radio/data/state.json"},
+        {"service": "mealie", "name": "recipes", "kind": "files", "source": "data/app/recipes", "path": "/stores/mealie/data/app/recipes"},
+    ]}
+    bad = """
+      - ../pirate-radio/data/library:/stores/pirate-radio/data/library:ro
+      - ../pirate-radio/data/state.json:/stores/pirate-radio/data/state.json:ro
+      - ../mealie/data/app/recipes:/stores/mealie/data/app/recipes:ro
+"""
+    good = """
+      - ../pirate-radio/data:/stores/pirate-radio/data:ro
+      - ../mealie/data/app/recipes:/stores/mealie/data/app/recipes:ro
+"""
+    bad_problems = mount_problems(mini, bad, "homelab-backup")
+    if bad_problems != [
+        "homelab-backup compose bind-mounts a single file "
+        "`../pirate-radio/data/state.json:/stores/pirate-radio/data/state.json:ro` "
+        f"for files store pirate-radio/state. {state_fix}"
+    ]:
+        print("ERROR: historical state.json bind was not rejected with the parent-directory fix", file=sys.stderr)
+        for problem in bad_problems:
+            print(f"ERROR: {problem}", file=sys.stderr)
+        return 1
+    if mount_problems(mini, good, "homelab-backup"):
+        print("ERROR: parent directory mount was rejected", file=sys.stderr)
+        for problem in mount_problems(mini, good, "homelab-backup"):
+            print(f"ERROR: {problem}", file=sys.stderr)
+        return 1
+    shadow = good + "      - ../pirate-radio/data/state.json:/stores/pirate-radio/data/state.json:ro\n"
+    shadow_problems = mount_problems(mini, shadow, "homelab-backup")
+    if shadow_problems != bad_problems:
+        print("ERROR: a file bind beside the parent directory was accepted", file=sys.stderr)
+        for problem in shadow_problems:
+            print(f"ERROR: {problem}", file=sys.stderr)
+        return 1
+    missing = "      - ../mealie/data/app/recipes:/stores/mealie/data/app/recipes:ro\n"
+    missing_problems = mount_problems(mini, missing, "homelab-backup")
+    if missing_problems != [
+        "homelab-backup compose is missing the volume `../pirate-radio/data/library:/stores/pirate-radio/data/library`",
+        "homelab-backup compose is missing the volume `../pirate-radio/data:/stores/pirate-radio/data`",
+    ]:
+        print("ERROR: a missing file store did not ask for its parent directory", file=sys.stderr)
+        for problem in missing_problems:
+            print(f"ERROR: {problem}", file=sys.stderr)
+        return 1
+    print("Backup inventory self-test OK")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--base-dir", default=str(pathlib.Path(__file__).resolve().parent.parent))
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
     base = pathlib.Path(args.base_dir)
+    if args.self_test:
+        if self_test() != 0:
+            return 1
     try:
         inventories = build(base)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+    if args.self_test:
+        compose = (base / BACKUP_DIR / "docker-compose.yml").read_text()
+        live = [problem for problem in mount_problems(inventories["macmini"], compose, "homelab-backup") if "single file" in problem]
+        if live:
+            for problem in live:
+                print(f"ERROR: {problem}", file=sys.stderr)
+            return 1
+        if not mounted("../pirate-radio/data/state.json:/stores/pirate-radio/data/state.json", compose):
+            print("ERROR: pirate-radio/state is not covered by a directory mount", file=sys.stderr)
+            return 1
+        if not args.check:
+            return 0
     errors = []
     for host, (filename, directory) in TARGETS.items():
         inventory = inventories[host]
@@ -132,9 +268,7 @@ def main(argv: list[str]) -> int:
         if not target.exists() or target.read_text() != render(inventory):
             errors.append(f"{target} is stale; run scripts/generate-backup-inventory")
         compose = (base / directory / "docker-compose.yml").read_text()
-        for mount in sorted(required_mounts(inventory)):
-            if not mounted(mount, compose):
-                errors.append(f"{directory.name} compose is missing the volume `{mount}`")
+        errors.extend(mount_problems(inventory, compose, directory.name))
     if not args.check:
         return 0
     for error in errors:
