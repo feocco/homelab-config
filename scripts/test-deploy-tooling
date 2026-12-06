@@ -160,6 +160,7 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-stop-removed-services offline
   run_check check-tailnet-client-probe offline
   run_check check-blackbox-targets offline
+  run_check check-sre-image-match offline
   run_check check-api-credit-exporter offline
   run_check check-homelab-backup offline
   run_check check-backup-verify offline
