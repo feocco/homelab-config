@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+HTTP_PORT = re.compile(r"^http_port:\s*(\d+)\s*$")
+PORT_ENV = re.compile(r"^port_env:\s*([A-Za-z_][A-Za-z0-9_]*)\s*$")
+
+
+def declared(text: str) -> tuple[str, str]:
+    http_port = ""
+    port_env = ""
+    for line in text.splitlines():
+        if line.startswith(" ") or line.startswith("#"):
+            continue
+        http_match = HTTP_PORT.match(line)
+        if http_match:
+            http_port = http_match.group(1)
+        env_match = PORT_ENV.match(line)
+        if env_match:
+            port_env = env_match.group(1)
+    return http_port, port_env
+
+
+def problems(service: str, http_port: str, port_env: str, compose: str) -> list[str]:
+    if not http_port:
+        return []
+    if not port_env:
+        return [
+            f"{service}: ops.yaml sets http_port {http_port} but no port_env. "
+            "Set port_env to the compose variable that publishes that port, "
+            f"and reference ${{that name:-{http_port}}} in docker-compose.yml."
+        ]
+    if "${" + port_env not in compose:
+        return [
+            f"{service}: ops.yaml port_env is {port_env} but docker-compose.yml "
+            f"never references ${{{port_env}}}. Publish the host port with "
+            f"${{{port_env}:-{http_port}}}."
+        ]
+    found: list[str] = []
+    for default in re.findall(r"\$\{" + re.escape(port_env) + r":-(\d+)\}", compose):
+        if default != http_port:
+            found.append(
+                f"{service}: ${{{port_env}:-{default}}} does not match http_port {http_port}. "
+                f"Use ${{{port_env}:-{http_port}}}."
+            )
+    return found
+
+
+def scan(root: Path) -> list[str]:
+    found: list[str] = []
+    services = root / "services"
+    if not services.is_dir():
+        return [f"{services}: no services directory"]
+    for ops in sorted(services.glob("*/ops.yaml")):
+        http_port, port_env = declared(ops.read_text(encoding="utf-8"))
+        compose_path = ops.parent / "docker-compose.yml"
+        if not http_port or not compose_path.is_file():
+            continue
+        compose = compose_path.read_text(encoding="utf-8")
+        found.extend(problems(ops.parent.name, http_port, port_env, compose))
+    return found
+
+
+def self_test() -> None:
+    assert declared("http_port: 8107\nport_env: HOME_OPS_PORT\n") == ("8107", "HOME_OPS_PORT")
+    assert declared("  http_port: 1\n") == ("", "")
+    mismatch = problems(
+        "home-ops",
+        "8107",
+        "HOME_OPS_PORT",
+        '"${HOST_BIND_ADDR:-127.0.0.1}:${SERVICE_PORT:-8107}:${SERVICE_PORT:-8107}"',
+    )
+    assert mismatch and "HOME_OPS_PORT" in mismatch[0]
+    missing = problems("laundry-monitor", "8102", "", "${SERVICE_PORT:-8102}")
+    assert missing and "port_env" in missing[0]
+    wrong = problems("demo", "8107", "HOME_OPS_PORT", "${HOME_OPS_PORT:-9999}:8107")
+    assert wrong and "9999" in wrong[0]
+    assert problems("demo", "8107", "HOME_OPS_PORT", "${HOME_OPS_PORT:-8107}:8107") == []
+    assert problems("worker", "", "", "") == []
+
+
+def main() -> int:
+    self_test()
+    root = REPO
+    if len(sys.argv) == 3 and sys.argv[1] == "--root":
+        root = Path(sys.argv[2]).resolve()
+    elif len(sys.argv) != 1:
+        print("Usage: scripts/tests/check-port-env [--root DIR]", file=sys.stderr)
+        return 2
+    found = scan(root)
+    if found:
+        print("Port env check failed.", file=sys.stderr)
+        print("\n".join(found), file=sys.stderr)
+        return 1
+    print("Compose publishes each ops.yaml port_env.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
