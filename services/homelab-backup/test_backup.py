@@ -97,6 +97,35 @@ class MacMini(Fixture):
         with tarfile.open(target) as tar:
             self.assertEqual(sorted(tar.getnames()), ["media/a.txt", "media/sub/b.bin"])
 
+    def test_files_backup_archives_the_store_path_only(self):
+        """A parent-directory mount makes sibling dirs visible. They are not files stores."""
+        data = self.root / "pirate-data"
+        library = data / "library"
+        library.mkdir(parents=True)
+        (library / "song.mp3").write_bytes(b"audio")
+        (data / "state.json").write_text("{}\n")
+        (data / "postgres").mkdir()
+        (data / "postgres" / "PG_VERSION").write_text("17\n")
+        (data / "playwright-profile").mkdir()
+        (data / "playwright-profile" / "Cookies").write_text("session")
+        state_out = self.root / "state-out"
+        library_out = self.root / "library-out"
+        state_out.mkdir()
+        library_out.mkdir()
+        _, state_meta = self.backup.backup_files(data / "state.json", "20261206T083000Z", state_out)
+        _, library_meta = self.backup.backup_files(library, "20261206T083100Z", library_out)
+        self.assertEqual(state_meta, {"files": 1, "raw_bytes": 3})
+        self.assertEqual(library_meta["files"], 1)
+        from compression import zstd
+        import tarfile
+
+        def names(artifact: Path) -> list[str]:
+            with zstd.open(artifact, "rb") as packed, tarfile.open(fileobj=packed, mode="r|") as tar:
+                return tar.getnames()
+
+        self.assertEqual(names(state_out / "20261206T083000Z.tar.zst"), ["state.json"])
+        self.assertEqual(names(library_out / "20261206T083100Z.tar.zst"), ["library/song.mp3"])
+
     def test_restore_writes_a_usable_copy_and_refuses_to_overwrite(self):
         self.backup.run_stores(self.backup.load_stores(), "backup")
         target = self.root / "restored.sqlite3"
