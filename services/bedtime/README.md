@@ -11,5 +11,5 @@ Deploy checks:
 
 ```bash
 LC_ALL=C ./scripts/validate-service-rollout --service bedtime --host macmini --check config --mode strict
-./scripts/homelab-deploy --host macmini bedtime --dry-run --base-dir /Users/feocco/code/homelab-config --deploy-base-dir /Users/feocco/code/homelab-config
+./scripts/homelab-deploy --host macmini bedtime --dry-run
 ```

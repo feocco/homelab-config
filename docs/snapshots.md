@@ -48,7 +48,7 @@ sudo cp -a /volume1/@sharesnap/docker/GMT-05-2026.12.04-21.12.47/homelab-config/
 tmutil listlocalsnapshots /                       # com.apple.TimeMachine.<date>.local
 mkdir -p /tmp/snapmnt
 mount_apfs -o rdonly,nobrowse -s com.apple.TimeMachine.<date>.local /System/Volumes/Data /tmp/snapmnt
-cp -p /tmp/snapmnt/Users/maclab/<path> ~/<path>
+cp -p "/tmp/snapmnt${HOME}/<path>" "${HOME}/<path>"
 umount /tmp/snapmnt
 ```
 

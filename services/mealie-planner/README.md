@@ -2,7 +2,7 @@
 
 Internal-only dinner planner service for Mealie.
 
-- App repo: `/Users/feocco/code/mealie-planner`
+- App repo: `feocco/mealie-planner`
 - Image: `ghcr.io/feocco/mealie-planner:latest`
 - Local health: `http://127.0.0.1:8097/health`
 - Public route: none in V1
