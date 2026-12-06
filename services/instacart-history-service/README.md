@@ -2,7 +2,7 @@
 
 Internal Instacart order-history and ingredient recommendation service.
 
-- App repo: `/Users/feocco/code/instacart-history-service`
+- App repo: `feocco/instacart-history-service`
 - Image: `ghcr.io/feocco/instacart-history-service:latest`
 - Local health on Mac mini: `http://127.0.0.1:8100/health`
 - Tailnet route: `http://maclabs-mac-mini.taildf3445.ts.net:8100/`

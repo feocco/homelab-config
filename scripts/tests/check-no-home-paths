@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+
+from __future__ import annotations
+
+import fnmatch
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+HOME_PATH = re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+")
+SKIP_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".woff", ".woff2"}
+
+
+def findings_in_text(text: str) -> list[int]:
+    return [match.start() for match in HOME_PATH.finditer(text)]
+
+
+def line_of(text: str, offset: int) -> int:
+    return text.count("\n", 0, offset) + 1
+
+
+def charter_untouchable(root: Path) -> list[str]:
+    path = root / ".github" / "risk-paths.yml"
+    if not path.is_file():
+        return []
+    globs: list[str] = []
+    section = ""
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        if re.fullmatch(r"(major|audited):", line):
+            section = line[:-1]
+            continue
+        if line and not line.startswith(" "):
+            section = ""
+            continue
+        if section not in {"major", "audited"}:
+            continue
+        match = re.match(r"\s+- path:\s+[\"']?([^\"'#]+)", line)
+        if match:
+            globs.append(match.group(1).strip().strip("\"'"))
+    return globs
+
+
+def untouchable(rel: str, globs: list[str]) -> bool:
+    return any(fnmatch.fnmatch(rel, pattern) for pattern in globs)
+
+
+def tracked_files(root: Path) -> list[Path]:
+    probe = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
+        capture_output=True,
+        text=True,
+    )
+    if probe.returncode == 0 and probe.stdout.strip() == "true":
+        listed = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z"],
+            check=True,
+            capture_output=True,
+        ).stdout.split(b"\0")
+        return [root / item.decode() for item in listed if item]
+    return [path for path in root.rglob("*") if path.is_file() and ".git" not in path.parts]
+
+
+def scan(root: Path) -> list[str]:
+    globs = charter_untouchable(root) if root == REPO else []
+    found: list[str] = []
+    for path in tracked_files(root):
+        if path.suffix.lower() in SKIP_SUFFIXES or not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        if untouchable(rel, globs):
+            continue
+        data = path.read_bytes()
+        if b"\0" in data:
+            continue
+        text = data.decode("utf-8", errors="replace")
+        offsets = findings_in_text(text)
+        if not offsets:
+            continue
+        lines = sorted({line_of(text, offset) for offset in offsets})
+        found.append(
+            f"{rel}:{','.join(str(number) for number in lines)}: absolute home path. "
+            "Delete it. Name a repository with source.repo. Put a machine path in the "
+            "host private overlay ($HOME/homelab-private-config/<host>/<service>.env)."
+        )
+    return found
+
+
+def self_test() -> None:
+    assert findings_in_text("/" + "Users" + "/example/code/app")
+    assert findings_in_text("/" + "home" + "/example/secrets/token.env")
+    assert not findings_in_text("$HOME/code/my-service")
+    assert not findings_in_text("services/caddy")
+    assert not findings_in_text(Path(__file__).read_text(encoding="utf-8"))
+    assert untouchable("scripts/authentik-sa", ["scripts/authentik-sa", "scripts/check-*"])
+    assert not untouchable("services/bedtime/README.md", ["scripts/authentik-sa"])
+
+
+def main() -> int:
+    self_test()
+    root = REPO
+    if len(sys.argv) == 3 and sys.argv[1] == "--root":
+        root = Path(sys.argv[2]).resolve()
+    elif len(sys.argv) != 1:
+        print("Usage: scripts/tests/check-no-home-paths [--root DIR]", file=sys.stderr)
+        return 2
+    found = scan(root)
+    if found:
+        print("Home-path check failed. This repo is public.", file=sys.stderr)
+        print("\n".join(found), file=sys.stderr)
+        return 1
+    print("No absolute home paths in tracked files.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
