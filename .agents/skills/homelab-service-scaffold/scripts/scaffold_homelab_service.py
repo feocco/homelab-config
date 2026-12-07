@@ -160,48 +160,6 @@ if __name__ == "__main__":
 """
 
 
-def render_homelab_yaml(
-    service: str,
-    package: str,
-    port: int,
-    home_assistant: bool,
-    openai: bool,
-    stateful: bool,
-) -> str:
-    externals = []
-    if home_assistant:
-        externals.extend(["Home Assistant", "homelab-functions"])
-    if openai:
-        externals.append("OpenAI API")
-    external_block = "\n".join(f"    - {item}" for item in externals) or "    - none"
-    persistent_block = "    - data/" if stateful else "    []"
-    restore_block = "    - data/**" if stateful else "    []"
-    return f"""
-service: {service}
-image: ghcr.io/feocco/{service}:latest
-package: {package}
-host: macmini
-port: {port}
-health:
-  url: http://127.0.0.1:{port}/health
-checks:
-  - python -m pytest -q
-  - docker build .
-runtime:
-  env_example: .env.example
-  persistent_paths:
-{persistent_block}
-  external_dependencies:
-{external_block}
-risk:
-  default: direct
-  canary:
-    - Dockerfile
-  restore:
-{restore_block}
-"""
-
-
 def render_readme(service: str, package: str, description: str, port: int, stateful: bool) -> str:
     state_note = "\nPersistent runtime state lives under `data/`.\n" if stateful else ""
     return f"""
@@ -225,7 +183,7 @@ The service exposes `GET /health` on port `{port}` by default.
 
 This repo publishes `ghcr.io/feocco/{service}:latest` from
 `.github/workflows/container.yml`. Runtime deployment is owned by
-`homelab-config`; this repo's deploy contract is `homelab.yaml`.
+`homelab-config`.
 """
 
 
@@ -240,8 +198,6 @@ def render_architecture(service: str, description: str) -> str:
 - Source, tests, Dockerfile, and GHCR publishing live in this app repo.
 - Runtime configuration, secrets, Compose files, and host placement live in
   `homelab-config`.
-- `homelab.yaml` documents the app-side deploy contract used by agents and
-  deploy planning tools.
 
 ## Flow
 
@@ -331,47 +287,13 @@ CMD ["python", "-m", "{package}.main"]
 
 
 def render_workflow(service: str) -> str:
-    return f"""
-name: Container
-
-on:
-  push:
-    branches: [main]
-  workflow_dispatch:
-
-permissions:
-  contents: read
-  packages: write
-
-env:
-  IMAGE_NAME: ghcr.io/${{{{ github.repository_owner }}}}/{service}
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{{{ github.actor }}}}
-          password: ${{{{ secrets.GITHUB_TOKEN }}}}
-
-      - name: Build and push
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          push: true
-          tags: |
-            ${{{{ env.IMAGE_NAME }}}}:latest
-            ${{{{ env.IMAGE_NAME }}}}:${{{{ github.sha }}}}
-"""
+    template_path = (
+        Path(__file__).resolve().parents[2] / "homelab-docker-deploy" / "assets" / "container-ghcr.yml"
+    )
+    template = template_path.read_text(encoding="utf-8")
+    if "__SERVICE_NAME__" not in template:
+        raise SystemExit(f"{template_path} is missing __SERVICE_NAME__")
+    return template.replace("__SERVICE_NAME__", service)
 
 
 def render_gitignore(stateful: bool) -> str:
@@ -402,7 +324,6 @@ def scaffold(args: argparse.Namespace) -> Path:
         "docs/architecture.md": render_architecture(service, description),
         "docs/configuration.md": render_configuration(service, args.port, args.with_home_assistant, args.with_openai, args.stateful),
         "docs/security.md": render_security(args.with_home_assistant, args.with_openai, args.stateful),
-        "homelab.yaml": render_homelab_yaml(service, package, args.port, args.with_home_assistant, args.with_openai, args.stateful),
         ".env.example": render_env(service, args.port, args.with_home_assistant, args.with_openai, args.stateful),
         ".gitignore": render_gitignore(args.stateful),
         ".dockerignore": ".git\n.env\n.venv\n.pytest_cache\n__pycache__\n*.egg-info\ndata\n",
@@ -432,7 +353,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--output-dir", "--path", default="", help="Directory to create. Defaults to ./<name>.")
     parser.add_argument("--with-home-assistant", action="store_true", help="Add Home Assistant env/dependency placeholders.")
     parser.add_argument("--with-openai", action="store_true", help="Add OpenAI env/dependency placeholders.")
-    parser.add_argument("--stateful", action="store_true", help="Add data/.gitkeep and stateful deploy contract fields.")
+    parser.add_argument("--stateful", action="store_true", help="Add data/.gitkeep and state docs.")
     parser.add_argument("--force", action="store_true", help="Overwrite scaffold-managed files in an existing directory.")
     return parser.parse_args(argv)
 
