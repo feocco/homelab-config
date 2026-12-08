@@ -28,7 +28,7 @@ services:
       - .env
     volumes:
       - ./data:/app/data
-      - ${CODEX_HOST_DIR:?set CODEX_HOST_DIR in the host private overlay}:/host-codex:ro
+      - ${CODEX_HOST_DIR:-${HOME}/.codex}:/host-codex:ro
     logging:
       driver: local
       options:
