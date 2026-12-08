@@ -8,6 +8,7 @@ import json
 import pathlib
 import re
 import sys
+import urllib.parse
 from typing import Any
 
 
@@ -341,14 +342,33 @@ def append_url_path(base_url: str, path: str) -> str:
     return base_url.rstrip("/") + normalized_path
 
 
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def peer_health_base(url: str) -> str:
+    """Base a checker on another host can open.
+
+    Smoke Signal runs on nasfeo. A loopback live_base_url is the Mac's own
+    address, so from nasfeo it is the NAS. Drop it.
+    """
+    if not url:
+        return ""
+    host = urllib.parse.urlparse(url).hostname
+    if host in _LOOPBACK_HOSTS:
+        return ""
+    return url
+
+
 def health_url_for(row: dict[str, Any]) -> str:
     health_path = str(row.get("health_path") or "")
     if not health_path:
         return ""
-    base_url = str(row.get("homepage_url") or row.get("live_base_url") or "")
+    base_url = peer_health_base(str(row.get("homepage_url") or row.get("live_base_url") or ""))
     if not base_url:
+        # A tailnet hostname:port is reachable only when ops.yaml says so.
+        # Inventing one for tailnet: false points at a loopback bind.
         port = row.get("http_port")
-        if row.get("host") == "macmini" and isinstance(port, int):
+        if row.get("host") == "macmini" and row.get("tailnet") is True and isinstance(port, int):
             base_url = f"http://maclabs-mac-mini.taildf3445.ts.net:{port}"
     if not base_url:
         return ""
