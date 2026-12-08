@@ -6,10 +6,6 @@ host:
   tailnet_name: nasfeo.taildf3445.ts.net
 
 services:
-  hello-nas:
-    path: services/hello-nas
-    enabled: false
-
   plant-monitor:
     path: services/plant-monitor
     enabled: false
@@ -24,10 +20,6 @@ services:
 
   homelab-functions:
     path: services/homelab-functions
-    enabled: false
-
-  hass-janitor:
-    path: services/hass-janitor
     enabled: false
 
   homelab-log-watcher:
@@ -49,10 +41,6 @@ services:
   tailnet-client-probe:
     path: services/tailnet-client-probe
     enabled: true
-
-  bedtime:
-    path: services/bedtime
-    enabled: false
 
   homelab-backup-nas:
     path: services/homelab-backup-nas

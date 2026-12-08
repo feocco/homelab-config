@@ -62,9 +62,13 @@ Add a line to the owning service's `ops.yaml`, then regenerate:
     scripts/generate-backup-inventory
 
 SQLite and files stores also need a volume in the backup container's
-`docker-compose.yml` (`../<service>/<path>:/stores/<service>/<path>`,
-`:ro` for files). NAS services support `files:` only.
-`scripts/tests/check-homelab-backup` fails if either is missing.
+`docker-compose.yml`. Mount the directory that holds the store
+(`../<service>/<dir>:/stores/<service>/<dir>`, `:ro` for files). A file
+store such as `files:data/state.json` mounts that parent directory, not
+the file. A single-file bind pins the inode and goes stale when the file
+is replaced. NAS services support `files:` only.
+`scripts/tests/check-homelab-backup` fails if the mount is missing or is a
+single file.
 
 ## Secrets
 
