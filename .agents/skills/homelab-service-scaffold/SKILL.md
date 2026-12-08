@@ -18,7 +18,7 @@ current Docker/GHCR/homelab-config workflow.
 python3 <path-to-this-skill>/scripts/scaffold_homelab_service.py \
   --name my-service \
   --description "Short service description" \
-  --output-dir /Users/feocco/code/my-service
+  --output-dir "$HOME/code/my-service"
 ```
 
 The generator lives in this skill's own `scripts/` directory; resolve the path
@@ -39,7 +39,7 @@ Useful flags:
 Validate the generated repo before handing it off:
 
 ```bash
-cd /Users/feocco/code/my-service
+cd "$HOME/code/my-service"
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -e '.[dev]'

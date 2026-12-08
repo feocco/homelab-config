@@ -8,9 +8,9 @@ Private Codex session snapshot search service.
 - Image: `ghcr.io/feocco/streaming-sessions:latest`
 
 The service runs API, collector, and materializer containers. The collector
-mounts `/Users/maclab/.codex` read-only and publishes compacted session snapshot
-JSON records to Kafka. The materializer projects snapshots into Postgres for the
-API and CLI.
+mounts the host Codex directory read-only (`$HOME/.codex` of the deploy user,
+or `CODEX_HOST_DIR` when the host private overlay sets it) and publishes compacted session snapshot JSON records to Kafka.
+The materializer projects snapshots into Postgres for the API and CLI.
 
 Secrets:
 

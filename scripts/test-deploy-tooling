@@ -169,6 +169,7 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-no-file-binds offline
   run_check check-sre-suppressions offline
   run_check check-identity-fingerprints offline
+  run_check check-no-home-paths offline
 fi
 
 if [[ "${SCOPE}" != "offline" ]]; then

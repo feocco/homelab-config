@@ -200,7 +200,7 @@ reach Joe, never a success):
 `rotate` generates the value in-process, writes it to the
 `authentik-service-accounts` environment (main only) from stdin, and
 dispatches the workflow, which passes it to `docker exec -e SA_KEY` by name.
-Box consumers then read `/home/box/agent-data/secrets/authentik-sa/<name>.env`
+Box consumers then read `$HOME/agent-data/secrets/authentik-sa/<name>.env`
 (600 inside a 700 root). For a box-only account the environment copy is
 deleted after the host applies it. Each action appends a line without
 values to the box audit log; Authentik Events record token changes and
