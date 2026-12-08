@@ -129,6 +129,7 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-secret-rendering offline
   run_check check-declared-secrets-set offline
   run_check check-service-rollout offline --offline
+  run_check check-port-env offline
   run_check check-validator-runner-python offline
   run_check check-tailscale-services offline
   run_check check-authentik-config offline

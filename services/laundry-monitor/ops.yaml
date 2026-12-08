@@ -6,6 +6,7 @@ image: ghcr.io/feocco/laundry-monitor:latest
 public_image: false
 container: laundry-monitor
 http_port: 8102
+port_env: SERVICE_PORT
 health_path: /health
 status_path: /v1/status
 docs_path: /docs
