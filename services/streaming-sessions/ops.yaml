@@ -5,7 +5,6 @@ source_repo: feocco/streaming-sessions
 image: ghcr.io/feocco/streaming-sessions:latest
 containers:
   - streaming-sessions-api
-  - streaming-sessions-collector
   - streaming-sessions-materializer
 http_port: 8110
 port_env: STREAMING_SESSIONS_HOST_PORT

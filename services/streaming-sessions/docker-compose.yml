@@ -18,24 +18,6 @@ services:
         max-file: "1"
         compress: "false"
 
-  streaming-sessions-collector:
-    image: ghcr.io/feocco/streaming-sessions:latest
-    platform: ${SERVICE_PLATFORM:-linux/amd64}
-    container_name: streaming-sessions-collector
-    restart: unless-stopped
-    command: streaming-sessions-collector
-    env_file:
-      - .env
-    volumes:
-      - ./data:/app/data
-      - ${CODEX_HOST_DIR:?set CODEX_HOST_DIR in the host private overlay}:/host-codex:ro
-    logging:
-      driver: local
-      options:
-        max-size: "10m"
-        max-file: "1"
-        compress: "false"
-
   streaming-sessions-materializer:
     image: ghcr.io/feocco/streaming-sessions:latest
     platform: ${SERVICE_PLATFORM:-linux/amd64}

@@ -7,10 +7,14 @@ Private Codex session snapshot search service.
 - Source repo: `feocco/streaming-sessions`
 - Image: `ghcr.io/feocco/streaming-sessions:latest`
 
-The service runs API, collector, and materializer containers. The collector
-mounts the host Codex directory read-only (`CODEX_HOST_DIR` from the Mac mini
-private overlay) and publishes compacted session snapshot JSON records to Kafka.
-The materializer projects snapshots into Postgres for the API and CLI.
+The service runs API and materializer containers. The materializer projects
+session snapshot records from Kafka into Postgres for the API and CLI.
+
+The Codex collector container was removed on 2026-12-07 because Codex is no
+longer in use. Existing snapshots in Postgres and Kafka are unchanged, and
+`data/collector_state.sqlite` stays in the nightly backup. To restore
+collection, revert the commit that removed `streaming-sessions-collector`
+and mount the host Codex directory from the Mac mini private overlay.
 
 Secrets:
 
