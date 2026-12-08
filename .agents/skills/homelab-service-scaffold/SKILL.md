@@ -1,6 +1,6 @@
 ---
 name: homelab-service-scaffold
-description: "Use when Codex needs to scaffold a new Joe Feocco homelab Python service repo with docs, pyproject.toml, Docker, GHCR publishing, homelab.yaml deploy contract, env examples, package files, tests, and optional persistent state."
+description: "Use when Codex needs to scaffold a new homelab Python service repo with docs, pyproject.toml, Docker, GHCR publishing, env examples, package files, tests, and optional persistent state."
 ---
 
 # Homelab Service Scaffold
@@ -32,7 +32,7 @@ Useful flags:
 - `--with-home-assistant` to include Home Assistant env placeholders and
   `homelab-functions` dependency.
 - `--with-openai` to include `OPENAI_API_KEY` placeholder and dependency.
-- `--stateful` to add `data/.gitkeep`, state docs, and stateful contract fields.
+- `--stateful` to add `data/.gitkeep` and state docs.
 
 ## After Generation
 

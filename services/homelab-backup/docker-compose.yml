@@ -35,8 +35,9 @@ services:
       - ../authentik/data/media:/stores/authentik/data/media:ro
       - ../mealie/data/app/recipes:/stores/mealie/data/app/recipes:ro
       - ../mealie/data/app/users:/stores/mealie/data/app/users:ro
-      - ../pirate-radio/data/library:/stores/pirate-radio/data/library:ro
-      - ../pirate-radio/data/state.json:/stores/pirate-radio/data/state.json:ro
+      # state.json is replaced on each write (new inode). A directory mount
+      # follows that. data/postgres is not a files store and is not archived.
+      - ../pirate-radio/data:/stores/pirate-radio/data:ro
     logging:
       driver: local
       options:
