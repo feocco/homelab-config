@@ -395,6 +395,7 @@ services:
   streaming-sessions:
     containers:
       - streaming-sessions-api
+      - streaming-sessions-collector
       - streaming-sessions-materializer
     images:
       - ghcr.io/feocco/streaming-sessions:*
