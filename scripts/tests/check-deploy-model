@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
 """Check the TLA+ model of scripts/homelab-deploy and that the real script matches it.
 
-1. TLC proves every invariant in specs/homelab-deploy/HomelabDeploy.cfg.
-2. TLC must still find the ConfigProof counterexample in
-   specs/homelab-deploy/HomelabDeployConfigProof.cfg. This is a strict xfail:
-   when the script is fixed the check fails, and the fix is to move ConfigProof
-   into HomelabDeploy.cfg and delete the other cfg.
-3. The real script is run on stubbed fixtures for the situations the model names.
-   The validator-missing probe asserts today's behavior (provenance without
-   config proof) and fails once the script refuses, for the same reason.
+1. TLC proves every invariant in specs/homelab-deploy/HomelabDeploy.cfg,
+   including ConfigProof.
+2. The real script is run on stubbed fixtures for the situations the model names.
+   A missing validator refuses the deploy and writes no provenance. The script
+   uses that same refusal when python3 is missing.
 
 Needs Java 17+ and tla2tools.jar: set TLA2TOOLS_JAR (and JAVA if java is not on
-PATH). Missing tools fail the check. --allow-missing-tools skips only step 1 and 2.
+PATH). Missing tools fail the check. --allow-missing-tools skips only the TLC step.
 """
 from __future__ import annotations
 
@@ -50,16 +47,7 @@ def check_model(java: str, jar: str) -> None:
     held = run_tlc(java, jar, "HomelabDeploy.cfg")
     if held.returncode != 0 or "No error has been found" not in held.stdout:
         fail("TLC found an error in HomelabDeploy.cfg:\n" + held.stdout[-3000:])
-    print("model: every invariant in HomelabDeploy.cfg holds")
-    known = run_tlc(java, jar, "HomelabDeployConfigProof.cfg")
-    if "Invariant ConfigProof is violated" not in known.stdout:
-        fail(
-            "ConfigProof now holds. The script no longer deploys without config proof. "
-            "Move INVARIANT ConfigProof into HomelabDeploy.cfg and delete HomelabDeployConfigProof.cfg."
-        )
-    if 'configProof = "skipped_absent"' not in known.stdout:
-        fail("ConfigProof is violated by a different path than a missing validator:\n" + known.stdout[-3000:])
-    print("model: ConfigProof counterexample still found (known finding, validator missing)")
+    print("model: every invariant in HomelabDeploy.cfg holds, including ConfigProof")
 
 
 class Fixture:
@@ -198,13 +186,9 @@ def check_script() -> None:
         fx = fixture("validator-absent")
         fx.set_validator("absent")
         result = fx.deploy()
-        if result.returncode != 0 or fx.provenance is None:
-            fail(
-                "a missing validator now stops the deploy. The ConfigProof gap is closed. "
-                "Promote ConfigProof into HomelabDeploy.cfg and make this probe assert the refusal."
-            )
-        expect("deploying without config proof" in result.stderr,
-               "KNOWN GAP: a missing validator deploys and records provenance without config proof", result)
+        stopped_before_compose(fx, result, 3, "a missing validator is refused")
+        expect("Cannot run config validation" in result.stderr,
+               "a missing validator says why it refused", result)
 
         fx = fixture("prepare-ok", service="caddy")
         (fx.runtime / "scripts" / "generate-caddy-config").write_text("#!/usr/bin/env bash\nexit 0\n")
