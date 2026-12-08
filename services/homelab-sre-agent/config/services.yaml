@@ -127,7 +127,7 @@ services:
     containers:
       - caddy
     images:
-      - caddy:*
+      - ghcr.io/feocco/homelab-caddy:*
     source:
       repo: feocco/homelab-config
       path_hint: /Users/feocco/code/homelab-config/services/caddy
@@ -358,7 +358,7 @@ services:
       - authentik-worker
       - authentik-postgres
     images:
-      - ghcr.io/goauthentik/server:2026.5.4
+      - ghcr.io/goauthentik/server:*
       - postgres:16-alpine
     source:
       repo: feocco/homelab-config
@@ -379,6 +379,7 @@ services:
       - streaming-sessions-kafka
     images:
       - apache/kafka:*
+      - bitnami/jmx-exporter*
     source:
       repo: feocco/homelab-config
       path_hint: /Users/feocco/code/homelab-config/services/streaming-sessions-kafka
