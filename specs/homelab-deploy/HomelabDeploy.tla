@@ -13,15 +13,10 @@
 \* The promise each invariant names is the one in the script's guard text and
 \* in docs/deployment-source-of-truth.md.
 \*
-\* KNOWN FINDING, not an invariant of the passing spec: ConfigProof says a
-\* real deploy writes provenance only after strict config validation passed or
-\* --skip-config-validate was given. run_config_validation instead warns
-\* "deploying without config proof" and returns 0 when scripts/validate-service-rollout
-\* is missing or not executable, or python3 is missing. HomelabDeployConfigProof.cfg
-\* checks ConfigProof alone, and scripts/tests/check-deploy-model requires TLC to
-\* find that counterexample (a strict xfail). Joe approved the fix on
-\* 2026-12-04 (feocco/homelab-config#144). When #144 merges, the check fails on
-\* purpose: move ConfigProof into HomelabDeploy.cfg and delete the other cfg.
+\* ConfigProof is an invariant. A real deploy writes provenance only after
+\* strict config validation passed, or after --skip-config-validate. A missing
+\* or non-executable validator, or a missing python3, refuses the deploy the
+\* same way a failing strict check does.
 
 \* ---------------------------------------------------------------------------
 \* Inputs. clean is a real deploy of a Joe-owned image on nasfeo from a clean
@@ -129,7 +124,7 @@ TypeOK ==
   /\ refusal \in {"", "dirty", "foreign", "canary", "secrets", "config",
                   "prepare", "pull_auth", "socket", "compose", "reload"}
   /\ configProof \in {"unreached", "skipped_dry_run", "skipped_flag",
-                      "skipped_absent", "failed", "passed"}
+                      "failed", "passed"}
   /\ pull \in {"unreached", "skipped_caddy", "skipped_third_party", "ok",
                "transient", "auth"}
   /\ compose \in {"unreached", "ok", "fail"}
@@ -207,9 +202,10 @@ SecretsGate ==
   /\ UNCHANGED <<situation, configProof, pull, compose, provenance,
                  recordedDirty, recordedCanary>>
 
-\* run_config_validation. Dry-run logs skip. --skip-config-validate logs skip.
-\* A missing or non-executable validator logs skip and returns 0. A failing
-\* strict check exits 3. A passing check continues.
+\* run_config_validation. Dry-run returns before the check.
+\* --skip-config-validate returns before the check. A missing or non-executable
+\* validator, or a missing python3, exits 3, the same as a failing strict
+\* check. A passing check continues. Both missing cases are validator = "absent".
 ConfigGate ==
   /\ pc = "config"
   /\ \/ /\ situation.dryRun
@@ -223,13 +219,7 @@ ConfigGate ==
         /\ UNCHANGED refusal
      \/ /\ ~situation.dryRun
         /\ ~situation.skipConfigValidate
-        /\ situation.validator = "absent"
-        /\ pc' = "prepare"
-        /\ configProof' = "skipped_absent"
-        /\ UNCHANGED refusal
-     \/ /\ ~situation.dryRun
-        /\ ~situation.skipConfigValidate
-        /\ situation.validator = "fail"
+        /\ situation.validator \in {"fail", "absent"}
         /\ pc' = "done"
         /\ configProof' = "failed"
         /\ refusal' = "config"
