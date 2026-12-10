@@ -1,6 +1,6 @@
 # Plant Monitor
 
-This service deploys the public `ghcr.io/feocco/plant-monitor:latest` image on the NAS.
+This service deploys the public `ghcr.io/feocco/plant-monitor:latest` image on the Mac mini.
 
 Runtime-only files stay outside the public app repo:
 
