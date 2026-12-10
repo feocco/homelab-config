@@ -135,4 +135,16 @@ set_container_image c3 cccc
 out="$(prune)"
 if grep -q cccc "$fx/removed.txt"; then bad "removed image used by another container"; echo "$out"; else ok "image used by another container kept"; fi
 
+# Case 6: redeploy of the same pirate-radio image, alongside an older postgres
+# image. The previous pirate-radio image must still be kept.
+build_fixture
+snapshot >/dev/null
+: > "$fx/removed.txt"
+out="$(prune)"
+if [[ "$(removed)" == "dddd " ]] && grep -q "keep previous: cccc" <<<"$out"; then
+  ok "same-image redeploy keeps the previous pirate-radio image next to older postgres"
+else
+  bad "same-image redeploy removed '$(removed)'"; echo "$out"
+fi
+
 exit "$fail"

@@ -288,13 +288,29 @@ def prune(args) -> int:
         candidates.append(img)
 
     # Previous = the image this service ran before this deploy when that
-    # changed; otherwise the newest older image of the same repository.
+    # changed. For each repository that has no such rollback image (a redeploy
+    # of the same image, or no snapshot), keep the newest candidate of that
+    # repository that is older than the image the service runs now from it.
+    # Compare within one repository: a service that also runs an older
+    # database image must not lose its previous app image.
     previous: set[str] = {r for r in rollback_ids if r in by_id and r not in current_ids}
-    if not previous:
-        older = [i for i in candidates if all(i.created < by_id[c].created for c in current_ids if c in by_id)]
+    covered_repos: set[str] = set()
+    for pid in previous:
+        covered_repos |= by_id[pid].repos
+    for repo in svc_repos:
+        if repo in covered_repos:
+            continue
+        current_of_repo = [by_id[c] for c in current_ids if c in by_id and repo in by_id[c].repos]
+        if not current_of_repo:
+            continue
+        older = [
+            i for i in candidates
+            if repo in i.repos and all(i.created < c.created for c in current_of_repo)
+        ]
         older.sort(key=lambda i: i.created, reverse=True)
         if older:
             previous.add(older[0].id)
+            covered_repos |= older[0].repos
     for pid in previous:
         keep[pid] = "previous"
 
@@ -310,6 +326,14 @@ def prune(args) -> int:
             continue
         if not img.repos:
             skipped.append((img, "no repository"))
+            continue
+        newer_than_current = False
+        for repo in img.repos & svc_repos:
+            current_of_repo = [by_id[c] for c in current_ids if c in by_id and repo in by_id[c].repos]
+            if current_of_repo and all(img.created > c.created for c in current_of_repo):
+                newer_than_current = True
+        if newer_than_current:
+            skipped.append((img, "newer than the running image"))
             continue
         if args.dry_run:
             removed.append(img)
