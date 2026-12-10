@@ -159,6 +159,7 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-verify offline
   run_check check-deploy-service-choices offline
   run_check check-stop-removed-services offline
+  run_check check-prune-deploy-images offline
   run_check check-tailnet-client-probe offline
   run_check check-blackbox-targets offline
   run_check check-sre-image-match offline
