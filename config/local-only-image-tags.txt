@@ -1,0 +1,5 @@
+# Image tags that exist only on a host and cannot be pulled from a registry.
+# scripts/prune-deploy-images never removes an image that carries one of these.
+pirate-radio:local
+pirate-radio:reader-upgrade
+pirate-radio:rollback-bf5b97d

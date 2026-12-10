@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Fake docker for check-prune-deploy-images. Serves fixture JSON from
+# $FAKE_DOCKER_STATE and appends every `image rm` target to removed.txt.
+S="$FAKE_DOCKER_STATE"
+if [[ "$1" == "compose" && "$2" == "version" ]]; then exit 0; fi
+if [[ "$1" == "compose" ]]; then cat "$S/service_containers.txt"; exit 0; fi
+if [[ "$1" == "ps" ]]; then cat "$S/all_containers.txt"; exit 0; fi
+if [[ "$1" == "inspect" ]]; then
+  python3 - "$S" "${@:2}" <<'PY'
+import json, sys
+s = sys.argv[1]
+want = set(sys.argv[2:])
+print(json.dumps([c for c in json.load(open(f"{s}/containers.json")) if c["Id"] in want]))
+PY
+  exit 0
+fi
+if [[ "$1 $2" == "image ls" ]]; then
+  python3 -c 'import json,sys; print("\n".join(i["Id"] for i in json.load(open(sys.argv[1]))))' "$S/images.json"
+  exit 0
+fi
+if [[ "$1 $2" == "image inspect" ]]; then
+  python3 - "$S" "${@:3}" <<'PY'
+import json, sys
+s = sys.argv[1]
+want = set(sys.argv[2:])
+print(json.dumps([i for i in json.load(open(f"{s}/images.json")) if i["Id"] in want]))
+PY
+  exit 0
+fi
+if [[ "$1 $2" == "image rm" ]]; then echo "$3" >> "$S/removed.txt"; exit 0; fi
+echo "fake docker: unhandled $*" >&2
+exit 1

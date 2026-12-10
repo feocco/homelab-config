@@ -798,6 +798,11 @@ deploy_service() {
 
   (
     cd "${service_dir}"
+    # Remember the image each container runs before the pull, so the
+    # post-deploy image prune can keep it as the rollback image.
+    "${DEPLOY_BASE_DIR}/scripts/prune-deploy-images" snapshot --host "${HOST}" --service "${service}" \
+      --service-dir "${service_dir}" --state-dir "${DEPLOY_BASE_DIR}/.homelab-deploy-state" \
+      --base-dir "${BASE_DIR}" || true
     if [[ "${service}" == "caddy" ]]; then
       echo "Skipping image pull for caddy; deploy workflow builds the local Caddy image before deploy."
     else
@@ -862,6 +867,11 @@ deploy_service() {
       "${DEPLOY_BASE_DIR}/scripts/configure-authentik-settings" --apply
     fi
   )
+  # Only after a healthy deploy: drop this service's older images, keeping the
+  # current and one previous image. Never fails the deploy.
+  "${DEPLOY_BASE_DIR}/scripts/prune-deploy-images" prune --host "${HOST}" --service "${service}" \
+    --service-dir "${service_dir}" --state-dir "${DEPLOY_BASE_DIR}/.homelab-deploy-state" \
+    --base-dir "${BASE_DIR}" || true
   write_deploy_state "${service}"
 }
 

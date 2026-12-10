@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""Remove a deployed service's older images after a healthy deploy.
+
+Called by homelab-deploy after `compose up`. Two phases:
+
+  snapshot  Before the pull: remember, per container of this service, the image
+            the container runs now. That image becomes the rollback candidate.
+  prune     After `compose up`: wait until every container of the service is
+            running (and healthy, where it has a healthcheck). Then, for each
+            image repository the service uses, keep the image each container
+            runs now plus one previous image, and remove older images of that
+            repository.
+
+Never removed:
+  * an image any container uses (running or stopped),
+  * an image with a local-only tag (a tag outside a registry, e.g.
+    pirate-radio:local, or listed in config/local-only-image-tags.txt),
+  * an image with no repository at all (dangling; not attributable to a service),
+  * for a shared upstream repository (postgres, python, ...), an image that no
+    earlier snapshot recorded for this service.
+
+A prune failure is reported and never fails the deploy.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+PROTECTED_LOCAL_TAGS = {
+    "pirate-radio:local",
+    "pirate-radio:reader-upgrade",
+    "pirate-radio:rollback-bf5b97d",
+}
+LOCAL_ONLY_TAGS_FILE = "config/local-only-image-tags.txt"
+
+
+def log(msg: str) -> None:
+    print(f"[prune-deploy-images] {msg}", flush=True)
+
+
+def docker(*args: str, cwd: str | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(["docker", *args], cwd=cwd, capture_output=True, text=True)
+
+
+def compose(service_dir: str, *args: str) -> subprocess.CompletedProcess:
+    if subprocess.run(["docker", "compose", "version"], capture_output=True).returncode == 0:
+        return docker("compose", *args, cwd=service_dir)
+    return subprocess.run(["docker-compose", *args], cwd=service_dir, capture_output=True, text=True)
+
+
+def repo_of(ref: str) -> str:
+    ref = ref.split("@", 1)[0]
+    slash = ref.rfind("/")
+    colon = ref.rfind(":")
+    return ref[:colon] if colon > slash else ref
+
+
+def is_registry_repo(repo: str) -> bool:
+    first = repo.split("/", 1)[0]
+    return "/" in repo and ("." in first or ":" in first or first == "localhost")
+
+
+def parse_time(value: str) -> datetime:
+    value = value.strip()
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    # Trim nanoseconds to microseconds.
+    if "." in value:
+        head, rest = value.split(".", 1)
+        frac = ""
+        tz = ""
+        for i, ch in enumerate(rest):
+            if ch.isdigit():
+                frac += ch
+            else:
+                tz = rest[i:]
+                break
+        value = f"{head}.{frac[:6]}{tz}"
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+class Image:
+    def __init__(self, raw: dict):
+        self.id: str = raw["Id"]
+        self.tags: list[str] = [t for t in (raw.get("RepoTags") or []) if t != "<none>:<none>"]
+        self.digests: list[str] = list(raw.get("RepoDigests") or [])
+        self.created: datetime = parse_time(raw["Created"])
+        self.size: int = int(raw.get("Size") or 0)
+        repos = {repo_of(t) for t in self.tags} | {repo_of(d) for d in self.digests}
+        self.repos: set[str] = repos
+
+    @property
+    def short(self) -> str:
+        return self.id.replace("sha256:", "")[:12]
+
+    def label(self) -> str:
+        names = self.tags or self.digests or ["<dangling>"]
+        return f"{self.short} ({', '.join(names)})"
+
+
+def load_local_only_tags(base_dir: Path) -> set[str]:
+    tags = set(PROTECTED_LOCAL_TAGS)
+    path = base_dir / LOCAL_ONLY_TAGS_FILE
+    if path.is_file():
+        for line in path.read_text().splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line:
+                tags.add(line)
+    return tags
+
+
+def is_local_only(img: Image, protected: set[str]) -> bool:
+    if protected & set(img.tags):
+        return True
+    # A tag whose repository has no registry host (pirate-radio:local) and no
+    # registry digest was built on the host and cannot be pulled again.
+    if img.tags and not img.digests and any(not is_registry_repo(repo_of(t)) for t in img.tags):
+        return True
+    return False
+
+
+def service_containers(service_dir: str) -> list[str]:
+    res = compose(service_dir, "ps", "-a", "-q")
+    if res.returncode != 0:
+        raise RuntimeError(f"compose ps failed: {res.stderr.strip()}")
+    return [c for c in res.stdout.split() if c]
+
+
+def inspect_containers(ids: list[str]) -> list[dict]:
+    if not ids:
+        return []
+    res = docker("inspect", *ids)
+    if res.returncode != 0:
+        raise RuntimeError(f"docker inspect failed: {res.stderr.strip()}")
+    return json.loads(res.stdout)
+
+
+def all_containers() -> list[dict]:
+    res = docker("ps", "-a", "-q", "--no-trunc")
+    ids = [c for c in res.stdout.split() if c]
+    return inspect_containers(ids)
+
+
+def all_images() -> list[Image]:
+    res = docker("image", "ls", "-a", "-q", "--no-trunc")
+    ids = sorted(set(i for i in res.stdout.split() if i))
+    if not ids:
+        return []
+    res = docker("image", "inspect", *ids)
+    if res.returncode != 0:
+        raise RuntimeError(f"docker image inspect failed: {res.stderr.strip()}")
+    return [Image(r) for r in json.loads(res.stdout)]
+
+
+def container_name(c: dict) -> str:
+    return c["Name"].lstrip("/")
+
+
+def state_path(args) -> Path:
+    return Path(args.state_dir) / args.host / "image-history" / f"{args.service}.json"
+
+
+def load_state(path: Path) -> dict:
+    if path.is_file():
+        try:
+            return json.loads(path.read_text())
+        except json.JSONDecodeError:
+            log(f"ignoring unreadable history {path}")
+    return {"containers": {}}
+
+
+def save_state(path: Path, state: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    tmp.replace(path)
+
+
+def snapshot(args) -> int:
+    ids = service_containers(args.service_dir)
+    path = state_path(args)
+    state = load_state(path)
+    for c in inspect_containers(ids):
+        entry = state["containers"].setdefault(container_name(c), {"history": []})
+        entry["before_deploy"] = c["Image"]
+    if not args.dry_run:
+        save_state(path, state)
+    log(f"snapshot {args.service}: recorded {len(ids)} container image(s) before pull")
+    return 0
+
+
+def is_completed_oneshot(c: dict) -> bool:
+    """A restart: "no" init step (e.g. log-watcher state-owner) that exited 0."""
+    st = c.get("State", {})
+    policy = ((c.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name")
+    return st.get("Status") == "exited" and st.get("ExitCode") == 0 and policy in ("no", "")
+
+
+def container_health(c: dict) -> tuple[bool, str]:
+    st = c.get("State", {})
+    status = st.get("Status")
+    health = (st.get("Health") or {}).get("Status")
+    if is_completed_oneshot(c):
+        return True, "completed one-shot"
+    if status != "running":
+        return False, f"{status}"
+    if health and health != "healthy":
+        return False, f"running/{health}"
+    return True, "running" + (f"/{health}" if health else "")
+
+
+def wait_healthy(service_dir: str, timeout: int) -> tuple[bool, list[dict], str]:
+    deadline = time.time() + timeout
+    while True:
+        ids = service_containers(service_dir)
+        conts = inspect_containers(ids)
+        if not conts:
+            reason = "no containers for this service"
+            ok = False
+        else:
+            bad = [f"{container_name(c)}={container_health(c)[1]}" for c in conts if not container_health(c)[0]]
+            ok = not bad
+            reason = ", ".join(bad)
+        if ok or time.time() >= deadline:
+            return ok, conts, reason
+        time.sleep(5)
+
+
+def prune(args) -> int:
+    base_dir = Path(args.base_dir)
+    protected = load_local_only_tags(base_dir)
+    ok, svc_conts, reason = wait_healthy(args.service_dir, 0 if args.dry_run else args.health_timeout)
+    if not ok:
+        log(f"skip {args.service}: deploy is not healthy ({reason}); no images removed")
+        return 0
+
+    images = all_images()
+    by_id = {i.id: i for i in images}
+    containers = all_containers()
+    in_use: dict[str, list[str]] = {}
+    for c in containers:
+        in_use.setdefault(c["Image"], []).append(container_name(c))
+
+    path = state_path(args)
+    state = load_state(path)
+    svc_names = {container_name(c) for c in svc_conts}
+
+    # Repositories this service runs now, and the images it runs now.
+    current_ids = {c["Image"] for c in svc_conts}
+    svc_repos: set[str] = set()
+    for cid in current_ids:
+        if cid in by_id:
+            svc_repos |= by_id[cid].repos
+
+    # A repository is this service's own when a path segment is the service
+    # name (ghcr.io/feocco/pirate-radio for pirate-radio). Any other repository
+    # (postgres, python, cloudflared, ...) can be shared with other services,
+    # so only images an earlier deploy recorded for this service count there.
+    shared_repos = {r for r in svc_repos if args.service not in r.split("/")}
+
+    history_ids: set[str] = set()
+    rollback_ids: set[str] = set()
+    for name in svc_names:
+        entry = state["containers"].get(name, {})
+        history_ids |= set(entry.get("history", []))
+        before = entry.get("before_deploy")
+        if before:
+            rollback_ids.add(before)
+
+    keep: dict[str, str] = {}
+    for cid in current_ids:
+        keep[cid] = "current"
+    candidates: list[Image] = []
+    for img in images:
+        if img.id in current_ids or not (img.repos & svc_repos):
+            continue
+        if (img.repos & svc_repos) <= shared_repos and img.id not in history_ids and img.id not in rollback_ids:
+            continue
+        candidates.append(img)
+
+    # Previous = the image this service ran before this deploy when that
+    # changed; otherwise the newest older image of the same repository.
+    previous: set[str] = {r for r in rollback_ids if r in by_id and r not in current_ids}
+    if not previous:
+        older = [i for i in candidates if all(i.created < by_id[c].created for c in current_ids if c in by_id)]
+        older.sort(key=lambda i: i.created, reverse=True)
+        if older:
+            previous.add(older[0].id)
+    for pid in previous:
+        keep[pid] = "previous"
+
+    removed, skipped = [], []
+    for img in sorted(candidates, key=lambda i: i.created, reverse=True):
+        if img.id in keep:
+            continue
+        if img.id in in_use:
+            skipped.append((img, "used by container " + ",".join(in_use[img.id])))
+            continue
+        if is_local_only(img, protected):
+            skipped.append((img, "local-only tag"))
+            continue
+        if not img.repos:
+            skipped.append((img, "no repository"))
+            continue
+        if args.dry_run:
+            removed.append(img)
+            log(f"DRY-RUN: would remove {img.label()}")
+            continue
+        res = docker("image", "rm", img.id)
+        if res.returncode == 0:
+            removed.append(img)
+            log(f"removed {img.label()}")
+        else:
+            skipped.append((img, "docker refused: " + res.stderr.strip().splitlines()[-1][:160] if res.stderr.strip() else "docker refused"))
+
+    for pid, why in keep.items():
+        if pid in by_id:
+            log(f"keep {why}: {by_id[pid].label()}")
+    for img, why in skipped:
+        log(f"skip {img.label()}: {why}")
+    verb = "would remove" if args.dry_run else "removed"
+    log(f"{args.service}: {verb} {len(removed)} older image(s), kept {len(keep)}, skipped {len(skipped)}")
+
+    # Update history: current images first, then previous, then older seen ids.
+    if not args.dry_run:
+        for c in svc_conts:
+            name = container_name(c)
+            entry = state["containers"].setdefault(name, {"history": []})
+            ordered = [c["Image"]] + [p for p in previous if p not in (c["Image"],)]
+            for h in entry.get("history", []):
+                if h not in ordered and h in by_id and h not in {i.id for i in removed}:
+                    ordered.append(h)
+            entry["history"] = ordered[:10]
+            entry.pop("before_deploy", None)
+        save_state(path, state)
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("phase", choices=["snapshot", "prune"])
+    ap.add_argument("--host", required=True)
+    ap.add_argument("--service", required=True)
+    ap.add_argument("--service-dir", required=True)
+    ap.add_argument("--state-dir", required=True, help="deploy state root (.homelab-deploy-state)")
+    ap.add_argument("--base-dir", default=os.environ.get("HOMELAB_CONFIG_DIR", str(Path(__file__).resolve().parent.parent)))
+    ap.add_argument("--health-timeout", type=int, default=120)
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+    try:
+        return snapshot(args) if args.phase == "snapshot" else prune(args)
+    except Exception as exc:  # never fail the deploy because of cleanup
+        log(f"{args.phase} {args.service}: cleanup skipped after error: {exc}")
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

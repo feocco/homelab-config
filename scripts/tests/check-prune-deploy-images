@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Fixture suite for scripts/prune-deploy-images. A fake docker records every
+# `image rm`, so each case asserts exactly which images the prune removes.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+PRUNE="$ROOT/scripts/prune-deploy-images"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+fail=0
+ok() { echo "ok $*"; }
+bad() { echo "FAIL $*"; fail=1; }
+mkdir -p "$tmp/bin" "$tmp/svc"
+cp "$ROOT/scripts/tests/fake-docker-prune" "$tmp/bin/docker"
+echo 'services: {}' > "$tmp/svc/docker-compose.yml"
+fx="$tmp/fx"
+
+build_fixture() {
+  rm -rf "$fx" "$tmp/state"
+  mkdir -p "$fx"
+  python3 - "$fx" <<'PY'
+import json, sys
+fx = sys.argv[1]
+def img(i, repo, tag, created, digest=True):
+    return {"Id": f"sha256:{i}", "RepoTags": [f"{repo}:{tag}"] if tag else [],
+            "RepoDigests": [f"{repo}@sha256:{i}"] if digest else [], "Created": created, "Size": 100}
+def cont(cid, name, image, status="running", health=None):
+    st = {"Status": status}
+    if health:
+        st["Health"] = {"Status": health}
+    return {"Id": cid, "Name": "/" + name, "Image": f"sha256:{image}", "State": st}
+images = [
+    img("aaaa", "ghcr.io/feocco/pirate-radio", "latest", "2026-12-08T01:34:17Z"),
+    img("bbbb", "ghcr.io/feocco/pirate-radio", "", "2026-12-08T01:12:12Z"),
+    img("cccc", "ghcr.io/feocco/pirate-radio", "", "2026-12-06T21:37:02Z"),
+    img("dddd", "ghcr.io/feocco/pirate-radio", "", "2026-12-05T19:47:48Z"),
+    img("eeee", "pirate-radio", "local", "2026-08-09T18:51:35Z", digest=False),
+    img("ffff", "ghcr.io/feocco/pirate-radio", "sha-bf5b97d", "2026-07-16T13:44:54Z"),
+    img("1111", "postgres", "17-alpine", "2026-07-07T17:46:49Z"),
+    img("2222", "postgres", "", "2026-06-24T01:35:58Z"),
+    img("3333", "ghcr.io/feocco/mealie-planner", "latest", "2026-11-29T19:15:42Z"),
+]
+for i in images:
+    if i["Id"] == "sha256:ffff":
+        i["RepoTags"].append("pirate-radio:rollback-bf5b97d")
+conts = [
+    cont("c1", "pirate-radio", "bbbb", health="healthy"),
+    cont("c2", "pirate-radio-postgres", "1111", health="healthy"),
+    cont("c3", "mealie-planner", "3333"),
+]
+json.dump(images, open(f"{fx}/images.json", "w"))
+json.dump(conts, open(f"{fx}/containers.json", "w"))
+open(f"{fx}/service_containers.txt", "w").write("c1\nc2\n")
+open(f"{fx}/all_containers.txt", "w").write("c1\nc2\nc3\n")
+PY
+}
+
+set_container_image() { # container-id image-short [health]
+  python3 - "$fx/containers.json" "$@" <<'PY'
+import json, sys
+p, cid, image = sys.argv[1:4]
+d = json.load(open(p))
+for c in d:
+    if c["Id"] == cid:
+        c["Image"] = f"sha256:{image}"
+        if len(sys.argv) > 4:
+            c["State"]["Health"] = {"Status": sys.argv[4]}
+json.dump(d, open(p, "w"))
+PY
+}
+
+prune() {
+  PATH="$tmp/bin:$PATH" FAKE_DOCKER_STATE="$fx" "$PRUNE" prune --host macmini --service pirate-radio \
+    --service-dir "$tmp/svc" --state-dir "$tmp/state" --base-dir "$ROOT" --health-timeout 0 "$@"
+}
+snapshot() {
+  PATH="$tmp/bin:$PATH" FAKE_DOCKER_STATE="$fx" "$PRUNE" snapshot --host macmini --service pirate-radio \
+    --service-dir "$tmp/svc" --state-dir "$tmp/state" --base-dir "$ROOT"
+}
+removed() { sort "$fx/removed.txt" 2>/dev/null | sed 's/sha256://' | tr '\n' ' '; }
+
+# Case 1: healthy deploy that pulled a new pirate-radio image (bbbb -> aaaa).
+build_fixture
+snapshot >/dev/null
+set_container_image c1 aaaa
+: > "$fx/removed.txt"
+out="$(prune)"
+if [[ "$(removed)" == "cccc dddd " ]]; then
+  ok "healthy deploy removes pirate-radio images older than current + previous"
+else
+  bad "removed '$(removed)', expected 'cccc dddd '"; echo "$out"
+fi
+grep -q "keep current: aaaa" <<<"$out" && ok "current image kept" || { bad "current image not kept"; echo "$out"; }
+grep -q "keep previous: bbbb" <<<"$out" && ok "pre-deploy image kept as previous (rollback)" || { bad "pre-deploy image not previous"; echo "$out"; }
+
+# Case 2: local-only and protected tags are never removed.
+build_fixture
+snapshot >/dev/null
+set_container_image c1 aaaa
+: > "$fx/removed.txt"
+out="$(prune)"
+grep -q eeee "$fx/removed.txt" && bad "removed local-only pirate-radio:local" || ok "local-only pirate-radio:local kept"
+grep -q ffff "$fx/removed.txt" && bad "removed pirate-radio:rollback-bf5b97d" || ok "protected rollback-bf5b97d kept"
+grep -q 2222 "$fx/removed.txt" && bad "removed shared postgres image with no history" || ok "shared postgres image without service history kept"
+
+# Case 3: unhealthy deploy removes nothing.
+build_fixture
+snapshot >/dev/null
+set_container_image c1 aaaa unhealthy
+: > "$fx/removed.txt"
+out="$(prune)"
+if [[ -z "$(removed)" ]] && grep -q "not healthy" <<<"$out"; then
+  ok "unhealthy deploy removes nothing"
+else
+  bad "unhealthy deploy removed '$(removed)'"; echo "$out"
+fi
+
+# Case 4: dry run lists but removes nothing.
+build_fixture
+snapshot >/dev/null
+set_container_image c1 aaaa
+: > "$fx/removed.txt"
+out="$(prune --dry-run)"
+if [[ -z "$(removed)" ]] && grep -q "DRY-RUN: would remove cccc" <<<"$out"; then
+  ok "dry run lists removals without removing"
+else
+  bad "dry run removed '$(removed)'"; echo "$out"
+fi
+
+# Case 5: an older image still used by another container is kept.
+build_fixture
+snapshot >/dev/null
+set_container_image c1 aaaa
+set_container_image c3 cccc
+: > "$fx/removed.txt"
+out="$(prune)"
+if grep -q cccc "$fx/removed.txt"; then bad "removed image used by another container"; echo "$out"; else ok "image used by another container kept"; fi
+
+exit "$fail"
