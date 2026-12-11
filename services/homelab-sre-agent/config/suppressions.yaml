@@ -27,3 +27,9 @@ suppressions:
     reason: "One-off synthetic pipeline-test injection and the service stayed healthy. Family episode:hello-nas:47b05013c5d560a7e9d6c3171bdbab57a11a381024cda9cad6cead6c279bf1ea. https://github.com/feocco/hello-nas/issues/7"
     expires: 2026-12-13
     owner: incident-worker
+  - id: mealie-planner-ha-listener-disconnect
+    service: mealie-planner
+    match: 'mealie_planner\.event_listener:\s*Mealie planner action listener disconnected: Cannot connect to host'
+    reason: "recurring Home Assistant disconnect warnings from a healthy mealie-planner, suppressed until 2026-12-17 so a longer outage becomes visible again. Family episode:mealie-planner:cb6bda28bb337eb3b552f274bffe735572c0c2a8a0e01dd923d31c7d7b2e2f47."
+    expires: 2026-12-17
+    owner: incident-worker
