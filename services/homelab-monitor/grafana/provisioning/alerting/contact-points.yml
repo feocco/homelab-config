@@ -15,3 +15,29 @@ contactPoints:
           message: '{{ template "homelab.phone.message" . }}'
           maxAlerts: 5
         disableResolveMessage: true
+  - orgId: 1
+    name: homelab-investigate
+    receivers:
+      - uid: homelab-investigate-webhook
+        type: webhook
+        settings:
+          url: $__env{SRE_AVAILABILITY_ALERT_URL}
+          httpMethod: POST
+          authorization_scheme: Bearer
+          authorization_credentials: $__env{HOMELAB_FUNCTIONS_TOKEN}
+          maxAlerts: 5
+        disableResolveMessage: false
+  - orgId: 1
+    name: homelab-phone-fallback
+    receivers:
+      - uid: homelab-phone-fallback-webhook
+        type: webhook
+        settings:
+          url: $__env{HOMELAB_FUNCTIONS_NOTIFY_URL}
+          httpMethod: POST
+          authorization_scheme: Bearer
+          authorization_credentials: $__env{HOMELAB_FUNCTIONS_TOKEN}
+          title: '{{ template "homelab.phone.fallback.title" . }}'
+          message: '{{ template "homelab.phone.fallback.message" . }}'
+          maxAlerts: 5
+        disableResolveMessage: false

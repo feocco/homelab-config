@@ -48,6 +48,8 @@ groups:
           description: Check Grafana target health, native node_exporter, and the corresponding exporter container. This waits 15 minutes so a brief scrape timeout, such as a host filesystem collector stall, does not page every time it flaps.
         labels:
           severity: critical
+          investigate: availability
+          rule_uid: homelab_target_down
 
       - uid: homelab_http_probe_down
         title: HTTP service probe down
@@ -91,6 +93,8 @@ groups:
           description: Check the service container, endpoint health path, and Mac mini or NAS networking. A probe that disappears after a service is removed is not an alert.
         labels:
           severity: critical
+          investigate: availability
+          rule_uid: homelab_http_probe_down
 
       - uid: homelab_cpu_pressure
         title: Mac mini CPU pressure
@@ -349,6 +353,8 @@ groups:
           description: Check container memory usage and Mac mini RAM pressure.
         labels:
           severity: critical
+          investigate: availability
+          rule_uid: homelab_container_oom
 
       - uid: homelab_container_restart
         title: Important container restarted
@@ -394,6 +400,8 @@ groups:
           description: Check recent logs and deploy history for the affected service.
         labels:
           severity: critical
+          investigate: availability
+          rule_uid: homelab_container_restart
 
       - uid: homelab_container_memory_high
         title: Container memory high
