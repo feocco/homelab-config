@@ -584,7 +584,11 @@ def prune(args) -> int:
         for c in svc_conts:
             name = container_name(c)
             entry = state["containers"].setdefault(name, {"history": []})
-            ordered = [c["Image"]] + [p for p in previous if p not in (c["Image"],)]
+            own_repos = by_id[c["Image"]].repos if c["Image"] in by_id else set()
+            ordered = [c["Image"]] + [
+                p for p in previous
+                if p != c["Image"] and p in by_id and by_id[p].repos & own_repos
+            ]
             for h in entry.get("history", []):
                 if h not in ordered and h in by_id and h not in {i.id for i in removed}:
                     ordered.append(h)

@@ -620,4 +620,23 @@ LINT
 )"
 if [[ -z "$unused" ]]; then ok "no unused imports in prune-deploy-images"; else bad "unused imports: $unused"; fi
 
+# Case 13: a container's history holds only images of its own repository, so a
+# database container never records the app's previous image (or the reverse).
+build_fixture
+snapshot >/dev/null
+set_container_image c1 aaaa
+: > "$fx/removed.txt"
+prune >/dev/null
+hist="$(python3 - "$tmp/state/macmini/image-history/pirate-radio.json" <<'HIST'
+import json, sys
+d = json.load(open(sys.argv[1]))["containers"]
+print(" ".join(f"{n}={','.join(i.replace('sha256:', '') for i in e['history'])}" for n, e in sorted(d.items())))
+HIST
+)"
+if [[ "$hist" == "pirate-radio=aaaa,bbbb pirate-radio-postgres=1111" ]]; then
+  ok "container history keeps only images of the container's own repository"
+else
+  bad "container history: $hist"
+fi
+
 exit "$fail"
