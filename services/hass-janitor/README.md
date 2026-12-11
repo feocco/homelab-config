@@ -1,7 +1,7 @@
 # hass-janitor
 
 This service deploys the private `ghcr.io/feocco/hass-janitor:latest` image on
-the NAS.
+the Mac mini.
 
 Runtime-only files stay outside the app repo:
 
