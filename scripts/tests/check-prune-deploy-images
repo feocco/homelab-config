@@ -78,13 +78,13 @@ snapshot() {
     --service-dir "$tmp/svc" --state-dir "$tmp/state" --base-dir "$ROOT"
 }
 removed() { sort "$fx/removed.txt" 2>/dev/null | sed 's/sha256://' | tr '\n' ' '; }
-prune_service() { # service [prune args...]
+prune_service() {
   local service="$1"
   shift
   PATH="$tmp/bin:$PATH" FAKE_DOCKER_STATE="$fx" "$PRUNE" prune --host macmini --service "$service" \
     --service-dir "$tmp/svc" --state-dir "$tmp/state" --base-dir "$ROOT" --health-timeout 0 "$@"
 }
-snapshot_service() { # service
+snapshot_service() {
   PATH="$tmp/bin:$PATH" FAKE_DOCKER_STATE="$fx" "$PRUNE" snapshot --host macmini --service "$1" \
     --service-dir "$tmp/svc" --state-dir "$tmp/state" --base-dir "$ROOT"
 }
@@ -250,8 +250,6 @@ else
   bad "same-image redeploy removed '$(removed)'"; echo "$out"
 fi
 
-# Case 7: homelab-caddy is owned by service caddy, so an older digest with no
-# history file is removed. The pre-deploy image stays as the one previous.
 build_caddy_owned
 snapshot_service caddy >/dev/null
 set_container_image c1 cnew
@@ -266,10 +264,6 @@ grep -q "keep previous: cadd" <<<"$out" && ok "pre-deploy caddy image kept as pr
 grep -q "keep current: cnew" <<<"$out" && ok "new caddy image kept as current" || { bad "new caddy image not current"; echo "$out"; }
 if grep -q pg "$fx/removed.txt"; then bad "removed postgres:17-alpine"; echo "$out"; else ok "postgres:17-alpine not removed"; fi
 
-# Case 8: a local two-stage rebuild leaves the previous final and the builder
-# stage untagged. Keep one previous final. Remove the older final and both
-# builder leftovers. Leave an unrelated dangling image, a stopped container's
-# builder, a newer final, and postgres.
 build_caddy_dangling
 snapshot_service caddy >/dev/null
 : > "$fx/removed.txt"
@@ -313,7 +307,6 @@ else
 fi
 if grep -q pg "$fx/removed.txt"; then bad "removed postgres:17-alpine"; echo "$out"; else ok "postgres:17-alpine not removed"; fi
 
-# Case 9: the same dangling rebuild, with the deploy unhealthy, removes nothing.
 build_caddy_dangling
 snapshot_service caddy >/dev/null
 set_container_image c1 cadd unhealthy
@@ -325,7 +318,6 @@ else
   bad "unhealthy caddy deploy removed '$(removed)'"; echo "$out"
 fi
 
-# Case 10: dry run lists the untagged removals and does not remove them.
 build_caddy_dangling
 snapshot_service caddy >/dev/null
 : > "$fx/removed.txt"

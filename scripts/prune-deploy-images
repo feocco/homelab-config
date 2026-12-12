@@ -253,19 +253,19 @@ def wait_healthy(service_dir: str, timeout: int) -> tuple[bool, list[dict], str]
         time.sleep(5)
 
 
-def service_owns_repo(service: str, repo: str) -> bool:
+def service_tokens_span_repo_name(service: str, repo: str) -> bool:
     segment = repo.rsplit("/", 1)[-1]
     if segment == service:
         return True
     want = service.split("-")
     have = segment.split("-")
     width = len(want)
-    if width == 0 or width > len(have):
+    if width > len(have):
         return False
     return any(have[i:i + width] == want for i in range(len(have) - width + 1))
 
 
-def same_lineage(a: Image, b: Image) -> bool:
+def same_nonempty_config(a: Image, b: Image) -> bool:
     return (
         bool(a.labels)
         and bool(b.labels)
@@ -275,13 +275,13 @@ def same_lineage(a: Image, b: Image) -> bool:
     )
 
 
-def lineage_repos(img: Image, by_id: dict[str, Image], current_ids: set[str]) -> set[str]:
+def repos_or_matching_current(img: Image, by_id: dict[str, Image], current_ids: set[str]) -> set[str]:
     if img.repos:
         return img.repos
     repos: set[str] = set()
     for cid in current_ids:
         current = by_id.get(cid)
-        if current is not None and same_lineage(img, current):
+        if current is not None and same_nonempty_config(img, current):
             repos |= current.repos
     return repos
 
@@ -341,7 +341,7 @@ def _from_base(line: str) -> str:
     return base[0] if base else ""
 
 
-def builder_markers(service_dir: str) -> list[str]:
+def nonfinal_runs_min_40(service_dir: str) -> list[str]:
     path = Path(service_dir) / "Dockerfile"
     if not path.is_file():
         return []
@@ -400,11 +400,7 @@ def prune(args) -> int:
         if cid in by_id:
             svc_repos |= by_id[cid].repos
 
-    # Owned when the image name's last path segment is the service name, or
-    # contains the service's hyphen-separated tokens as a consecutive span
-    # (homelab-caddy for caddy). Other repositories can be shared, so only an
-    # image an earlier deploy recorded for this service counts there.
-    owned_repos = {r for r in svc_repos if service_owns_repo(args.service, r)}
+    owned_repos = {r for r in svc_repos if service_tokens_span_repo_name(args.service, r)}
     shared_repos = {r for r in svc_repos if r not in owned_repos}
 
     history_ids: set[str] = set()
@@ -416,10 +412,10 @@ def prune(args) -> int:
         if before:
             rollback_ids.add(before)
 
-    markers = builder_markers(args.service_dir)
+    markers = nonfinal_runs_min_40(args.service_dir)
     seen_history: dict[str, list[str]] = {}
 
-    def builder_leftover(img: Image) -> bool:
+    def untagged_history_has_nonfinal_run(img: Image) -> bool:
         if img.repos or not markers:
             return False
         if img.id not in seen_history:
@@ -441,26 +437,20 @@ def prune(args) -> int:
             candidates.append(img)
         elif dangling and recorded:
             candidates.append(img)
-        elif dangling and (lineage_repos(img, by_id, current_ids) & owned_repos):
+        elif dangling and (repos_or_matching_current(img, by_id, current_ids) & owned_repos):
             candidates.append(img)
-        elif builder_leftover(img):
+        elif untagged_history_has_nonfinal_run(img):
             candidates.append(img)
 
-    # Previous is the pre-deploy image when it changed. Coverage is
-    # lineage_repos, so an untagged final covers the repository it came from.
-    # Compare within one repository: a service that also runs an older
-    # database image must not lose its previous app image. If a repository
-    # is still uncovered, keep the newest older candidate and skip builder
-    # leftovers.
     previous: set[str] = set()
     for rid in rollback_ids:
         img = by_id.get(rid)
-        if img is None or rid in current_ids or builder_leftover(img):
+        if img is None or rid in current_ids or untagged_history_has_nonfinal_run(img):
             continue
         previous.add(rid)
     covered_repos: set[str] = set()
     for pid in previous:
-        covered_repos |= lineage_repos(by_id[pid], by_id, current_ids)
+        covered_repos |= repos_or_matching_current(by_id[pid], by_id, current_ids)
     for repo in svc_repos:
         if repo in covered_repos:
             continue
@@ -469,15 +459,15 @@ def prune(args) -> int:
             continue
         older = [
             i for i in candidates
-            if not builder_leftover(i)
-            and repo in lineage_repos(i, by_id, current_ids)
+            if not untagged_history_has_nonfinal_run(i)
+            and repo in repos_or_matching_current(i, by_id, current_ids)
             and all(i.created < c.created for c in current_of_repo)
         ]
         older.sort(key=lambda i: i.created, reverse=True)
         if older:
             chosen = older[0]
             previous.add(chosen.id)
-            covered_repos |= lineage_repos(chosen, by_id, current_ids)
+            covered_repos |= repos_or_matching_current(chosen, by_id, current_ids)
     for pid in previous:
         keep[pid] = "previous"
 
@@ -492,7 +482,7 @@ def prune(args) -> int:
             skipped.append((img, "local-only tag"))
             continue
         newer_than_current = False
-        for repo in lineage_repos(img, by_id, current_ids) & svc_repos:
+        for repo in repos_or_matching_current(img, by_id, current_ids) & svc_repos:
             current_of_repo = [by_id[c] for c in current_ids if c in by_id and repo in by_id[c].repos]
             if current_of_repo and all(img.created > c.created for c in current_of_repo):
                 newer_than_current = True
