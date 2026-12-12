@@ -330,7 +330,7 @@ build_caddy_dangling
 snapshot_service caddy >/dev/null
 : > "$fx/removed.txt"
 out="$(prune_service caddy --dry-run)"
-if [[ -z "$(removed)" ]] && grep -F "DRY-RUN: would remove oldf" <<<"$out" && grep -F "DRY-RUN: would remove bld1" <<<"$out"; then
+if [[ -z "$(removed)" ]] && grep -q -F "DRY-RUN: would remove oldf" <<<"$out" && grep -q -F "DRY-RUN: would remove bld1" <<<"$out"; then
   ok "caddy dry run lists removals without removing"
 else
   bad "caddy dry run removed '$(removed)'"; echo "$out"
