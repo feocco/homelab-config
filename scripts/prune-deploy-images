@@ -11,6 +11,10 @@ Called by homelab-deploy after `compose up`. Two phases:
             owned repository is kept. Untagged rebuild leftovers of this
             service are removed.
 
+Kept: the image each container runs now, the image it ran before this deploy
+("previous"), and the image it ran at the last healthy prune ("last healthy"),
+so a failed deploy followed by a fix does not drop the last known-good image.
+
 Never removed:
   * an image any container uses (running or stopped),
   * an image with a local-only tag (a tag outside a registry, e.g.
@@ -164,12 +168,16 @@ def inspect_containers(ids: list[str]) -> list[dict]:
 
 def all_containers() -> list[dict]:
     res = docker("ps", "-a", "-q", "--no-trunc")
+    if res.returncode != 0:
+        raise RuntimeError(f"docker ps failed: {res.stderr.strip()}")
     ids = [c for c in res.stdout.split() if c]
     return inspect_containers(ids)
 
 
 def all_images() -> list[Image]:
     res = docker("image", "ls", "-a", "-q", "--no-trunc")
+    if res.returncode != 0:
+        raise RuntimeError(f"docker image ls failed: {res.stderr.strip()}")
     ids = sorted(set(i for i in res.stdout.split() if i))
     if not ids:
         return []
@@ -420,6 +428,11 @@ def prune(args) -> int:
     images = all_images()
     by_id = {i.id: i for i in images}
     containers = all_containers()
+    listed = {c["Id"] for c in containers}
+    missing = [container_name(c) for c in svc_conts if c["Id"] not in listed]
+    if missing:
+        # An in-use map that lacks this service's own containers cannot be trusted.
+        raise RuntimeError(f"docker ps -a did not list {', '.join(missing)}")
     in_use: dict[str, list[str]] = {}
     for c in containers:
         in_use.setdefault(c["Image"], []).append(container_name(c))
@@ -440,9 +453,12 @@ def prune(args) -> int:
 
     history_ids: set[str] = set()
     rollback_ids: set[str] = set()
+    last_healthy_ids: set[str] = set()
     for name in svc_names:
         entry = state["containers"].get(name, {})
         history_ids |= set(entry.get("history", []))
+        if entry.get("last_healthy"):
+            last_healthy_ids.add(entry["last_healthy"])
         before = entry.get("before_deploy")
         if before:
             rollback_ids.add(before)
@@ -512,6 +528,12 @@ def prune(args) -> int:
             covered_repos |= repos_or_matching_current(chosen, by_id, current_ids, blocking)
     for pid in previous:
         keep[pid] = "previous"
+    # The image from the last healthy prune stays too. After a failed deploy the
+    # pre-deploy image is the broken one, so "previous" alone would drop the
+    # last known-good image.
+    for lid in last_healthy_ids:
+        if lid in by_id and lid not in current_ids and lid not in keep:
+            keep[lid] = "last healthy"
 
     removed, skipped = [], []
     for img in sorted(candidates, key=lambda i: i.created, reverse=True):
@@ -562,11 +584,16 @@ def prune(args) -> int:
         for c in svc_conts:
             name = container_name(c)
             entry = state["containers"].setdefault(name, {"history": []})
-            ordered = [c["Image"]] + [p for p in previous if p not in (c["Image"],)]
+            own_repos = by_id[c["Image"]].repos if c["Image"] in by_id else set()
+            ordered = [c["Image"]] + [
+                p for p in previous
+                if p != c["Image"] and p in by_id and by_id[p].repos & own_repos
+            ]
             for h in entry.get("history", []):
                 if h not in ordered and h in by_id and h not in {i.id for i in removed}:
                     ordered.append(h)
             entry["history"] = ordered[:10]
+            entry["last_healthy"] = c["Image"]
             entry.pop("before_deploy", None)
         save_state(path, state)
     return 0

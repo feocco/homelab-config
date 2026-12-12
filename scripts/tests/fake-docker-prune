@@ -1,11 +1,24 @@
 #!/usr/bin/env bash
 # Fake docker for check-prune-deploy-images. Serves fixture JSON from
-# $FAKE_DOCKER_STATE and appends every `image rm` target to removed.txt.
+# $FAKE_DOCKER_STATE and appends every successful `image rm` target to
+# removed.txt.
+#
+# Failure switches (comma list in FAKE_DOCKER_FAIL): ps, image-ls, image-inspect,
+# inspect. FAKE_DOCKER_EMPTY_PS=1 makes `ps` succeed with no output.
+# FAKE_DOCKER_REFUSE=<id,...> makes `image rm` of those ids fail. Like docker,
+# an `image rm <id>` of an image that carries more than one tag is refused.
 S="$FAKE_DOCKER_STATE"
+fails=",${FAKE_DOCKER_FAIL:-},"
+fail_if() { if [[ "$fails" == *",$1,"* ]]; then echo "fake docker: $1 failed" >&2; exit 1; fi; }
 if [[ "$1" == "compose" && "$2" == "version" ]]; then exit 0; fi
 if [[ "$1" == "compose" ]]; then cat "$S/service_containers.txt"; exit 0; fi
-if [[ "$1" == "ps" ]]; then cat "$S/all_containers.txt"; exit 0; fi
+if [[ "$1" == "ps" ]]; then
+  fail_if ps
+  if [[ -n "${FAKE_DOCKER_EMPTY_PS:-}" ]]; then exit 0; fi
+  cat "$S/all_containers.txt"; exit 0
+fi
 if [[ "$1" == "inspect" ]]; then
+  fail_if inspect
   python3 - "$S" "${@:2}" <<'PY'
 import json, sys
 s = sys.argv[1]
@@ -15,10 +28,12 @@ PY
   exit 0
 fi
 if [[ "$1 $2" == "image ls" ]]; then
+  fail_if image-ls
   python3 -c 'import json,sys; print("\n".join(i["Id"] for i in json.load(open(sys.argv[1]))))' "$S/images.json"
   exit 0
 fi
 if [[ "$1 $2" == "image inspect" ]]; then
+  fail_if image-inspect
   python3 - "$S" "${@:3}" <<'PY'
 import json, sys
 s = sys.argv[1]
@@ -28,7 +43,12 @@ PY
   exit 0
 fi
 if [[ "$1 $2" == "image rm" ]]; then
-  python3 - "$S" "$3" <<'PY'
+  id="$3"
+  if [[ ",${FAKE_DOCKER_REFUSE:-}," == *",${id#sha256:},"* || ",${FAKE_DOCKER_REFUSE:-}," == *",$id,"* ]]; then
+    echo "Error response from daemon: could not remove $id: simulated refusal that is not a parent-layer conflict" >&2
+    exit 1
+  fi
+  python3 - "$S" "$id" <<'PY'
 import json, sys
 state, image_id = sys.argv[1], sys.argv[2]
 for img in json.load(open(f"{state}/images.json")):
@@ -37,6 +57,10 @@ for img in json.load(open(f"{state}/images.json")):
     err = img.get("RmError")
     if err:
         sys.stderr.write(str(err) + "\n")
+        sys.exit(1)
+    tags = [t for t in (img.get("RepoTags") or []) if t != "<none>:<none>"]
+    if len(tags) > 1:
+        sys.stderr.write(f"Error response from daemon: conflict: unable to delete {image_id} (must be forced) - image is referenced in multiple repositories\n")
         sys.exit(1)
     break
 with open(f"{state}/removed.txt", "a") as fh:

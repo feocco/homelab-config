@@ -506,4 +506,137 @@ fi
 grep -q "keep current: cnew" <<<"$out" && ok "parent layer case keeps the running image" || { bad "parent layer case dropped the running image"; echo "$out"; }
 grep -q "keep previous: cadd" <<<"$out" && ok "parent layer case keeps the previous image" || { bad "parent layer case dropped the previous image"; echo "$out"; }
 
+# Case 7: failing or empty docker output removes nothing and never fails the deploy.
+build_fixture
+snapshot >/dev/null
+set_container_image c1 aaaa
+: > "$fx/removed.txt"
+rc=0; out="$(FAKE_DOCKER_FAIL=ps prune)" || rc=$?
+if [[ "$rc" == 0 && -z "$(removed)" ]] && grep -q "docker ps failed" <<<"$out"; then
+  ok "failing docker ps removes nothing and exits 0"
+else
+  bad "docker ps failure: rc=$rc removed '$(removed)'"; echo "$out"
+fi
+rc=0; out="$(FAKE_DOCKER_EMPTY_PS=1 prune)" || rc=$?
+if [[ "$rc" == 0 && -z "$(removed)" ]] && grep -q "did not list" <<<"$out"; then
+  ok "empty docker ps output removes nothing"
+else
+  bad "empty docker ps: rc=$rc removed '$(removed)'"; echo "$out"
+fi
+rc=0; out="$(FAKE_DOCKER_FAIL=image-ls prune)" || rc=$?
+if [[ "$rc" == 0 && -z "$(removed)" ]] && grep -q "docker image ls failed" <<<"$out"; then
+  ok "failing docker image ls removes nothing"
+else
+  bad "docker image ls failure: rc=$rc removed '$(removed)'"; echo "$out"
+fi
+rc=0; out="$(FAKE_DOCKER_FAIL=image-inspect prune)" || rc=$?
+if [[ "$rc" == 0 && -z "$(removed)" ]]; then
+  ok "failing docker image inspect removes nothing"
+else
+  bad "docker image inspect failure: rc=$rc removed '$(removed)'"; echo "$out"
+fi
+
+# Case 8: a removal docker refuses is reported and skipped; the rest still go.
+build_fixture
+snapshot >/dev/null
+set_container_image c1 aaaa
+: > "$fx/removed.txt"
+out="$(FAKE_DOCKER_REFUSE=cccc prune)"
+if [[ "$(removed)" == "dddd " ]] && grep -q "skip cccc.*docker refused" <<<"$out"; then
+  ok "refused removal is reported and the next image is still removed"
+else
+  bad "refused removal: removed '$(removed)'"; echo "$out"
+fi
+
+# Case 9: an older image with two tags is refused by docker and stays.
+build_fixture
+python3 - "$fx/images.json" <<'MULTI'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d.append({"Id": "sha256:gggg", "RepoTags": ["ghcr.io/feocco/pirate-radio:old-a", "ghcr.io/feocco/pirate-radio:old-b"],
+          "RepoDigests": ["ghcr.io/feocco/pirate-radio@sha256:gggg"], "Created": "2026-11-01T00:00:00Z", "Size": 100})
+json.dump(d, open(p, "w"))
+MULTI
+snapshot >/dev/null
+set_container_image c1 aaaa
+: > "$fx/removed.txt"
+out="$(prune)"
+if [[ "$(removed)" == "cccc dddd " ]] && grep -q "skip gggg.*docker refused.*multiple repositories" <<<"$out"; then
+  ok "multi-tag image is refused by docker, reported, and kept"
+else
+  bad "multi-tag image: removed '$(removed)'"; echo "$out"
+fi
+
+# Case 10: a failed deploy followed by a fix keeps the last healthy image.
+build_fixture
+set_container_image c1 dddd
+: > "$fx/removed.txt"
+snapshot >/dev/null
+prune >/dev/null
+snapshot >/dev/null
+set_container_image c1 cccc unhealthy
+out="$(prune)"
+grep -q "not healthy" <<<"$out" || { bad "unhealthy deploy was pruned"; echo "$out"; }
+snapshot >/dev/null
+set_container_image c1 bbbb healthy
+out="$(prune)"
+if [[ -z "$(removed)" ]] && grep -q "keep previous: cccc" <<<"$out" && grep -q "keep last healthy: dddd" <<<"$out"; then
+  ok "failed deploy then fix keeps the last healthy image as well as the previous one"
+else
+  bad "failed-then-fixed removed '$(removed)'"; echo "$out"
+fi
+
+# Case 11: every prune call in homelab-deploy detaches stdin, so the call cannot
+# swallow the service list of the while-read loops.
+calls="$(grep -cE 'prune-deploy-images" (snapshot|prune) ' "$ROOT/scripts/homelab-deploy" || true)"
+detached="$(grep -A3 -E 'prune-deploy-images" (snapshot|prune) ' "$ROOT/scripts/homelab-deploy" | grep -c '</dev/null' || true)"
+if [[ "$calls" == 2 && "$detached" == 2 ]]; then
+  ok "both prune calls in homelab-deploy read stdin from /dev/null"
+else
+  bad "prune calls: $calls, with </dev/null: $detached"
+fi
+
+# Case 12: lint. Warnings are errors, and no imported name is left unused.
+if python3 -W error -c "import sys; f = open(sys.argv[1]); compile(f.read(), sys.argv[1], 'exec'); f.close()" "$PRUNE"; then
+  ok "prune-deploy-images compiles without warnings"
+else
+  bad "prune-deploy-images has compile warnings"
+fi
+unused="$(python3 - "$PRUNE" <<'LINT'
+import ast, sys
+tree = ast.parse(open(sys.argv[1]).read())
+imported = {}
+for node in ast.walk(tree):
+    if isinstance(node, ast.Import):
+        for a in node.names:
+            imported[(a.asname or a.name).split(".")[0]] = node.lineno
+    elif isinstance(node, ast.ImportFrom) and node.module != "__future__":
+        for a in node.names:
+            imported[a.asname or a.name] = node.lineno
+used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+print(" ".join(f"{k}@{v}" for k, v in sorted(imported.items()) if k not in used))
+LINT
+)"
+if [[ -z "$unused" ]]; then ok "no unused imports in prune-deploy-images"; else bad "unused imports: $unused"; fi
+
+# Case 13: a container's history holds only images of its own repository, so a
+# database container never records the app's previous image (or the reverse).
+build_fixture
+snapshot >/dev/null
+set_container_image c1 aaaa
+: > "$fx/removed.txt"
+prune >/dev/null
+hist="$(python3 - "$tmp/state/macmini/image-history/pirate-radio.json" <<'HIST'
+import json, sys
+d = json.load(open(sys.argv[1]))["containers"]
+print(" ".join(f"{n}={','.join(i.replace('sha256:', '') for i in e['history'])}" for n, e in sorted(d.items())))
+HIST
+)"
+if [[ "$hist" == "pirate-radio=aaaa,bbbb pirate-radio-postgres=1111" ]]; then
+  ok "container history keeps only images of the container's own repository"
+else
+  bad "container history: $hist"
+fi
+
 exit "$fail"
