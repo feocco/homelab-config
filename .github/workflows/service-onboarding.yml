@@ -42,15 +42,17 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: service-onboarding
-  cancel-in-progress: false
-
 jobs:
   host-apply:
     name: Host apply
     if: github.repository == 'feocco/homelab-config' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, macmini]
+    # Shares the Mac mini deploy job's concurrency group (deploy.yml,
+    # deploy-macmini) so onboarding never runs while a deploy is running, and
+    # the reverse. Never cancels a running deploy or onboarding job.
+    concurrency:
+      group: homelab-deploy-macmini
+      cancel-in-progress: false
     timeout-minutes: 10
     steps:
       - name: Checkout
