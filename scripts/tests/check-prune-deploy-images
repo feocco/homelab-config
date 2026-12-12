@@ -16,6 +16,7 @@ fx="$tmp/fx"
 
 build_fixture() {
   rm -rf "$fx" "$tmp/state"
+  rm -f "$tmp/svc/Dockerfile"
   mkdir -p "$fx"
   python3 - "$fx" <<'PY'
 import json, sys
@@ -77,6 +78,108 @@ snapshot() {
     --service-dir "$tmp/svc" --state-dir "$tmp/state" --base-dir "$ROOT"
 }
 removed() { sort "$fx/removed.txt" 2>/dev/null | sed 's/sha256://' | tr '\n' ' '; }
+prune_service() { # service [prune args...]
+  local service="$1"
+  shift
+  PATH="$tmp/bin:$PATH" FAKE_DOCKER_STATE="$fx" "$PRUNE" prune --host macmini --service "$service" \
+    --service-dir "$tmp/svc" --state-dir "$tmp/state" --base-dir "$ROOT" --health-timeout 0 "$@"
+}
+snapshot_service() { # service
+  PATH="$tmp/bin:$PATH" FAKE_DOCKER_STATE="$fx" "$PRUNE" snapshot --host macmini --service "$1" \
+    --service-dir "$tmp/svc" --state-dir "$tmp/state" --base-dir "$ROOT"
+}
+
+build_caddy_owned() {
+  rm -rf "$fx" "$tmp/state"
+  rm -f "$tmp/svc/Dockerfile"
+  mkdir -p "$fx"
+  python3 - "$fx" <<'PY'
+import json, sys
+fx = sys.argv[1]
+repo = "ghcr.io/feocco/homelab-caddy"
+tag = f"{repo}:2.11.9-cloudflare"
+def img(i, created, digest_only=False):
+    return {"Id": f"sha256:{i}", "RepoTags": [] if digest_only else [tag],
+            "RepoDigests": [f"{repo}@sha256:{i}"], "Created": created, "Size": 100}
+def cont(cid, name, image, status="running", health=None):
+    st = {"Status": status}
+    if health:
+        st["Health"] = {"Status": health}
+    return {"Id": cid, "Name": "/" + name, "Image": f"sha256:{image}", "State": st}
+images = [
+    img("cadd", "2026-12-08T01:00:00Z"),
+    img("cnew", "2026-12-10T01:00:00Z"),
+    img("cold", "2026-12-01T01:00:00Z", digest_only=True),
+    {"Id": "sha256:pg", "RepoTags": ["postgres:17-alpine"],
+     "RepoDigests": ["postgres@sha256:pg"], "Created": "2026-07-07T17:46:49Z", "Size": 100},
+]
+json.dump(images, open(f"{fx}/images.json", "w"))
+json.dump([cont("c1", "caddy", "cadd", health="healthy")], open(f"{fx}/containers.json", "w"))
+open(f"{fx}/service_containers.txt", "w").write("c1\n")
+open(f"{fx}/all_containers.txt", "w").write("c1\n")
+PY
+}
+
+build_caddy_dangling() {
+  rm -rf "$fx" "$tmp/state"
+  mkdir -p "$fx"
+  cat > "$tmp/svc/Dockerfile" <<'EOF'
+ARG CADDY_VERSION=2.11.9
+
+FROM caddy:${CADDY_VERSION}-builder-alpine AS builder
+RUN xcaddy build \
+    --with github.com/caddy-dns/cloudflare
+
+FROM caddy:${CADDY_VERSION}-alpine
+LABEL org.opencontainers.image.source=https://github.com/feocco/homelab-config
+COPY --from=builder /usr/bin/caddy /usr/bin/caddy
+EOF
+  python3 - "$fx" <<'PY'
+import json, sys
+fx = sys.argv[1]
+repo = "ghcr.io/feocco/homelab-caddy"
+tag = f"{repo}:2.11.9-cloudflare"
+config = {
+    "Labels": {"org.opencontainers.image.source": "https://github.com/feocco/homelab-config"},
+    "Entrypoint": ["caddy"],
+    "Cmd": ["caddy", "docker-proxy"],
+}
+builder = "RUN /bin/sh -c xcaddy build --with github.com/caddy-dns/cloudflare # buildkit"
+def img(i, created, tags, digests=None, config=None, history=None):
+    raw = {"Id": f"sha256:{i}", "RepoTags": tags, "RepoDigests": digests or [],
+           "Created": created, "Size": 100}
+    if config is not None:
+        raw["Config"] = config
+    if history is not None:
+        raw["History"] = [{"CreatedBy": line} for line in history]
+    return raw
+def cont(cid, name, image, status="running", health=None):
+    st = {"Status": status}
+    if health:
+        st["Health"] = {"Status": health}
+    return {"Id": cid, "Name": "/" + name, "Image": f"sha256:{image}", "State": st}
+none = ["<none>:<none>"]
+images = [
+    img("cadd", "2026-12-05T00:00:00Z", [tag], [f"{repo}@sha256:cadd"], config),
+    img("prev", "2026-12-02T00:00:00Z", none, config=config),
+    img("oldf", "2026-12-01T00:00:00Z", none, config=config),
+    img("bld0", "2026-12-03T00:00:00Z", none, history=[builder]),
+    img("bld1", "2026-12-04T00:00:00Z", none, history=[builder]),
+    img("uniq", "2026-12-05T12:00:00Z", none, history=["RUN /bin/sh -c apt-get update"]),
+    img("busd", "2026-12-03T06:00:00Z", none, history=[builder]),
+    img("newr", "2026-12-06T00:00:00Z", none, config=config),
+    img("pg", "2026-07-07T17:46:49Z", ["postgres:17-alpine"], ["postgres@sha256:pg"]),
+]
+conts = [
+    cont("c1", "caddy", "cadd", health="healthy"),
+    cont("c9", "caddy-old", "busd", status="exited"),
+]
+json.dump(images, open(f"{fx}/images.json", "w"))
+json.dump(conts, open(f"{fx}/containers.json", "w"))
+open(f"{fx}/service_containers.txt", "w").write("c1\n")
+open(f"{fx}/all_containers.txt", "w").write("c1\nc9\n")
+PY
+}
 
 # Case 1: healthy deploy that pulled a new pirate-radio image (bbbb -> aaaa).
 build_fixture
@@ -145,6 +248,92 @@ if [[ "$(removed)" == "dddd " ]] && grep -q "keep previous: cccc" <<<"$out"; the
   ok "same-image redeploy keeps the previous pirate-radio image next to older postgres"
 else
   bad "same-image redeploy removed '$(removed)'"; echo "$out"
+fi
+
+# Case 7: homelab-caddy is owned by service caddy, so an older digest with no
+# history file is removed. The pre-deploy image stays as the one previous.
+build_caddy_owned
+snapshot_service caddy >/dev/null
+set_container_image c1 cnew
+: > "$fx/removed.txt"
+out="$(prune_service caddy)"
+if [[ "$(removed)" == "cold " ]]; then
+  ok "owned repo without history removes the older image"
+else
+  bad "owned repo removed '$(removed)', expected 'cold '"; echo "$out"
+fi
+grep -q "keep previous: cadd" <<<"$out" && ok "pre-deploy caddy image kept as previous" || { bad "pre-deploy caddy image not previous"; echo "$out"; }
+grep -q "keep current: cnew" <<<"$out" && ok "new caddy image kept as current" || { bad "new caddy image not current"; echo "$out"; }
+if grep -q pg "$fx/removed.txt"; then bad "removed postgres:17-alpine"; echo "$out"; else ok "postgres:17-alpine not removed"; fi
+
+# Case 8: a local two-stage rebuild leaves the previous final and the builder
+# stage untagged. Keep one previous final. Remove the older final and both
+# builder leftovers. Leave an unrelated dangling image, a stopped container's
+# builder, a newer final, and postgres.
+build_caddy_dangling
+snapshot_service caddy >/dev/null
+: > "$fx/removed.txt"
+out="$(prune_service caddy)"
+if [[ "$(removed)" == "bld0 bld1 oldf " ]]; then
+  ok "dangling rebuild removes old final and builder leftovers"
+else
+  bad "dangling rebuild removed '$(removed)', expected 'bld0 bld1 oldf '"; echo "$out"
+fi
+grep -q "keep current: cadd" <<<"$out" && ok "running caddy image kept" || { bad "running caddy image not kept"; echo "$out"; }
+grep -q "keep previous: prev" <<<"$out" && ok "newest older untagged final kept as previous" || { bad "untagged final not previous"; echo "$out"; }
+if grep -F "keep previous: bld0" <<<"$out" || grep -F "keep previous: bld1" <<<"$out"; then
+  bad "builder leftover logged as previous"; echo "$out"
+else
+  ok "builder leftovers are not the previous image"
+fi
+if grep -q uniq "$fx/removed.txt"; then
+  bad "removed unattributed dangling image"; echo "$out"
+else
+  ok "unattributed dangling image kept"
+fi
+if grep -q busd "$fx/removed.txt"; then
+  bad "removed builder image used by a stopped container"; echo "$out"
+else
+  ok "builder image used by a stopped container kept"
+fi
+if grep -F "used by container" <<<"$out" | grep -q -F busd; then
+  ok "used-by-container skip logged"
+else
+  bad "no used-by-container skip"; echo "$out"
+fi
+if grep -q newr "$fx/removed.txt"; then
+  bad "removed dangling image newer than the running image"; echo "$out"
+else
+  ok "newer dangling final kept"
+fi
+if grep -F "newer than the running image" <<<"$out" | grep -q -F newr; then
+  ok "newer-than-running skip logged"
+else
+  bad "no newer-than-running skip"; echo "$out"
+fi
+if grep -q pg "$fx/removed.txt"; then bad "removed postgres:17-alpine"; echo "$out"; else ok "postgres:17-alpine not removed"; fi
+
+# Case 9: the same dangling rebuild, with the deploy unhealthy, removes nothing.
+build_caddy_dangling
+snapshot_service caddy >/dev/null
+set_container_image c1 cadd unhealthy
+: > "$fx/removed.txt"
+out="$(prune_service caddy)"
+if [[ -z "$(removed)" ]] && grep -q "not healthy" <<<"$out"; then
+  ok "unhealthy caddy deploy removes nothing"
+else
+  bad "unhealthy caddy deploy removed '$(removed)'"; echo "$out"
+fi
+
+# Case 10: dry run lists the untagged removals and does not remove them.
+build_caddy_dangling
+snapshot_service caddy >/dev/null
+: > "$fx/removed.txt"
+out="$(prune_service caddy --dry-run)"
+if [[ -z "$(removed)" ]] && grep -F "DRY-RUN: would remove oldf" <<<"$out" && grep -F "DRY-RUN: would remove bld1" <<<"$out"; then
+  ok "caddy dry run lists removals without removing"
+else
+  bad "caddy dry run removed '$(removed)'"; echo "$out"
 fi
 
 exit "$fail"

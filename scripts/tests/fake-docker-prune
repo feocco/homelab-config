@@ -28,5 +28,19 @@ PY
   exit 0
 fi
 if [[ "$1 $2" == "image rm" ]]; then echo "$3" >> "$S/removed.txt"; exit 0; fi
+if [[ "$1" == "history" ]]; then
+  python3 - "$S" "${!#}" <<'PY'
+import json, sys
+state, image_id = sys.argv[1], sys.argv[2]
+for img in json.load(open(f"{state}/images.json")):
+    if img.get("Id") != image_id:
+        continue
+    for entry in img.get("History") or []:
+        created_by = entry.get("CreatedBy", "") if isinstance(entry, dict) else ""
+        print(created_by)
+    break
+PY
+  exit 0
+fi
 echo "fake docker: unhandled $*" >&2
 exit 1
