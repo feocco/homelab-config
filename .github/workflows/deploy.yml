@@ -378,6 +378,18 @@ jobs:
           DOCKER_CONFIG_DIR="${RUNNER_TEMP:-/tmp}/docker-config"
           mkdir -p "${DOCKER_CONFIG_DIR}"
           printf '{}\n' > "${DOCKER_CONFIG_DIR}/config.json"
+          # Docker looks for CLI plugins under DOCKER_CONFIG, so this empty config
+          # hid ~/.docker/cli-plugins/docker-buildx and the Caddy docker build fell
+          # back to the legacy builder. The legacy builder keeps the xcaddy builder
+          # stage as a 2 GB untagged image whenever that stage is rebuilt.
+          # Link the host's buildx plugin back in so the build uses BuildKit,
+          # which keeps stage cache in the build cache instead of as an image.
+          if [ -x "${HOME}/.docker/cli-plugins/docker-buildx" ]; then
+            mkdir -p "${DOCKER_CONFIG_DIR}/cli-plugins"
+            ln -sf "${HOME}/.docker/cli-plugins/docker-buildx" "${DOCKER_CONFIG_DIR}/cli-plugins/docker-buildx"
+          else
+            echo "::warning::docker-buildx plugin not found in ~/.docker/cli-plugins; the Caddy build will use the legacy builder and leave its builder stage as an untagged image."
+          fi
           echo "DOCKER_CONFIG=${DOCKER_CONFIG_DIR}" >> "${GITHUB_ENV}"
 
       - name: Log in to Docker Hub
