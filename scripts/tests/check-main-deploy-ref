@@ -102,10 +102,29 @@ inputs = workflow_on(deploy).get("workflow_dispatch", {}).get("inputs", {})
 if "canary" in inputs or "inputs.canary" in deploy_text or "--canary" in deploy_text:
     raise SystemExit("deploy.yml must not keep a canary bypass")
 
+def without_concurrency_groups(text: str) -> str:
+    # Other host jobs (service-onboarding.yml) share the deploy concurrency
+    # groups so they never overlap a deploy; naming the group is not deploying.
+    lines, in_concurrency = [], False
+    for line in text.splitlines():
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip())
+        if stripped == "concurrency:":
+            in_concurrency, block_indent = True, indent
+            lines.append(line)
+            continue
+        if in_concurrency and stripped and indent <= block_indent:
+            in_concurrency = False
+        if in_concurrency and stripped.startswith("group:"):
+            continue
+        lines.append(line)
+    return "\n".join(lines)
+
+
 callers = sorted(
     path.name
     for path in WORKFLOWS.glob("*.yml")
-    if "homelab-deploy" in path.read_text() or "require-main-ref" in path.read_text()
+    if "homelab-deploy" in without_concurrency_groups(path.read_text()) or "require-main-ref" in path.read_text()
 )
 if callers != ["deploy.yml"]:
     raise SystemExit(f"host deploy entrypoints must be only deploy.yml, found {callers}")
