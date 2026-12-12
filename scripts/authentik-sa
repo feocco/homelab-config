@@ -7,6 +7,9 @@ Repo side (no credentials):
 Bot box side (needs gh; never prints a credential):
   rotate <name>           new app password -> env secret -> host-apply -> box file
   revoke <name>           delete every app password, the env secret and box file
+  delete <name>           after the account is gone from the manifest and blueprint
+                          50 has been applied, delete the Authentik user, its own
+                          group, tokens and sessions, plus the env secret and box file
   list | prune            dispatch the host action and show its output; list exits 1
                           when the host job fails for any reason
   watchdog                dead-man check: fail when the weekly check has not passed
@@ -16,7 +19,7 @@ Bot box side (needs gh; never prints a credential):
   smoke <name>            call the account's smoke_url (HTTPS only) with Basic auth
   fetch <name> <url>      the caller helper: HTTPS-only GET as the account, body to stdout
 Mac mini runner side (called by .github/workflows/authentik-service-accounts.yml):
-  host-apply --action list|rotate|revoke|prune [--account NAME] [--stamp STAMP]
+  host-apply --action list|rotate|revoke|prune|delete [--account NAME] [--stamp STAMP]
   host-notify --title T --url RUN_URL [--log FILE] [--container NAME]
                           failure push through a container that already holds
                           HOMELAB_FUNCTIONS_TOKEN (homelab-functions on the Mac mini,
@@ -368,7 +371,11 @@ def render_blueprint(accounts: list[dict]) -> str:
 def render_workflow_block(accounts: list[dict], text: str) -> str:
     """Account choices plus the one SA_KEY line that reads only the chosen secret."""
     names = [a["name"] for a in accounts if not a["retired"]]
-    block = BEGIN + "\n" + "".join(f"          - {n}\n" for n in names) + "          " + END
+    # GitHub Actions type: choice rejects any value not listed, and needs at least
+    # one option. "none" is always offered, for list, prune and delete, which do
+    # not act on the choice. It is not a valid sa-* name.
+    options = "".join(f"          - {n}\n" for n in [*names, "none"])
+    block = BEGIN + "\n" + options + "          " + END
     pattern = re.compile(re.escape(BEGIN) + r".*?" + re.escape(END), re.S)
     if not pattern.search(text) or not re.search(r"^          SA_KEY: .*$", text, re.M):
         raise Fail(f"{WORKFLOW_FILE} is missing the generated account markers or the SA_KEY line")
@@ -496,7 +503,7 @@ def cmd_check(args) -> int:
 HOST_CODE = r'''
 import datetime, json, os
 from django.utils import timezone
-from authentik.core.models import AuthenticatedSession, Token, TokenIntents, User
+from authentik.core.models import AuthenticatedSession, Group, Token, TokenIntents, User
 
 action = os.environ["SA_ACTION"]
 name = os.environ.get("SA_NAME", "")
@@ -556,8 +563,8 @@ if action == "list":
                       for r in roles_of(obj))
         if bad:
             violations.append(f"{user.username}: in {', '.join(bad)}")
-        emit(user=user.username, active=user.is_active, groups=sorted(g.name for g in groups), tokens=tokens,
-             violations=bad)
+        emit(user=user.username, active=user.is_active, last_login=user.last_login,
+             groups=sorted(g.name for g in groups), tokens=tokens, violations=bad)
         managed_tokens = [t for t in Token.objects.filter(user=user) if t.description == managed]
         current = None
         current_issued = None
@@ -651,6 +658,44 @@ elif action == "prune":
     for token in Token.objects.filter(description=managed, expiring=True, expires__lt=now):
         emit(action="prune", token=token.identifier, result="deleted")
         token.delete()
+elif action == "delete":
+    if not name.startswith("sa-"):
+        raise SystemExit("delete only accepts sa-* service account names")
+    user = User.objects.filter(username=name).first()
+    if user is None:
+        emit(action="delete", account=name, result="absent")
+    else:
+        if user.type != "service_account":
+            raise SystemExit(f"{name} is not a service account; refusing")
+        groups = list(user.groups.all())
+        bad = sorted(g.name for g in groups if g.name != user.username or getattr(g, "is_superuser", False))
+        bad += sorted(f"role {r} on {where}" for where, obj in [("user", user)] + [(f"group {g.name}", g) for g in groups]
+                      for r in roles_of(obj))
+        if bad:
+            raise SystemExit(f"refusing to delete {name}: in {', '.join(bad)}")
+        recent = []
+        try:
+            from authentik.events.models import Event
+            for event in Event.objects.filter(user__username=name).order_by("-created")[:20]:
+                recent.append({"action": event.action, "created": event.created})
+        except Exception as exc:
+            recent = [{"error": type(exc).__name__}]
+        emit(action="delete", account=name, last_login=user.last_login, recent_events=recent, result="deleting")
+        for token in Token.objects.filter(user=user):
+            emit(action="delete", account=name, token=token.identifier, result="deleted")
+            token.delete()
+        sessions = AuthenticatedSession.objects.filter(user=user)
+        emit(action="delete", account=name, sessions=sessions.count(), result="sessions-deleted")
+        sessions.delete()
+        group = Group.objects.filter(name=name).first()
+        if group is not None:
+            others = group.users.exclude(pk=user.pk)
+            if others.count():
+                raise SystemExit(f"refusing to delete group {name}: it has other members")
+            group.delete()
+            emit(action="delete", account=name, group=name, result="group-deleted")
+        user.delete()
+        emit(action="delete", account=name, result="deleted")
 else:
     raise SystemExit(f"unknown action {action}")
 '''
@@ -669,6 +714,20 @@ def cmd_host_apply(args) -> int:
         if acct["retired"] and args.action == "rotate":
             raise Fail(f"{args.account} is retired")
         env["SA_NAME"] = acct["name"]
+    if args.action == "delete":
+        if not NAME_RE.match(args.account or ""):
+            raise Fail("delete needs a sa-* account name")
+        try:
+            account(args.account)
+        except Fail as exc:
+            if "unknown service account" not in str(exc):
+                raise
+        else:
+            raise Fail(
+                f"{args.account} is still in the manifest; remove it, render, and apply blueprint 50 "
+                "before delete, or the next apply would recreate it"
+            )
+        env["SA_NAME"] = args.account
     if args.action == "rotate":
         if not STAMP_RE.match(args.stamp or ""):
             raise Fail("rotate needs --stamp YYYYMMDDTHHMMSSZ")
@@ -753,14 +812,18 @@ def run_title(action: str, name: str, stamp: str) -> str:
     return f"authentik-sa {action} {name} {stamp}"
 
 
-def dispatch_run(action: str, name: str = "", stamp: str = "") -> tuple[str, bool]:
+def dispatch_run(action: str, name: str = "", stamp: str = "", target: str = "") -> tuple[str, bool]:
     """Dispatch host-apply on main, follow its own run, return (url, run succeeded)."""
-    # The account input is required by the workflow; list and prune ignore it.
-    name = name or next(a["name"] for a in load_accounts() if not a["retired"])
+    # The account input is required by the workflow; list, prune and delete ignore it.
+    # delete names its account in the free-text delete_account input instead, because the
+    # account choice only lists accounts still in the manifest.
+    name = name or "none"
     stamp = stamp or dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     title = run_title(action, name, stamp)
     cmd = ["gh", "workflow", "run", WORKFLOW_FILE, "-R", GH_REPO, "--ref", "main", "-f", f"action={action}",
            "-f", f"account={name}", "-f", f"stamp={stamp}"]
+    if target:
+        cmd += ["-f", f"delete_account={target}"]
     run(cmd)
     run_id = ""
     for _ in range(30):
@@ -778,8 +841,8 @@ def dispatch_run(action: str, name: str = "", stamp: str = "") -> tuple[str, boo
     return url, proc.returncode == 0
 
 
-def dispatch(action: str, name: str = "", stamp: str = "") -> str:
-    url, ok = dispatch_run(action, name, stamp)
+def dispatch(action: str, name: str = "", stamp: str = "", target: str = "") -> str:
+    url, ok = dispatch_run(action, name, stamp, target)
     if not ok:
         raise Fail(f"host-apply run failed: {url}")
     return url
@@ -917,17 +980,41 @@ def cmd_rotate(args) -> int:
     return 0
 
 
+def _drop_stored_secrets(name: str, action: str) -> None:
+    deleted = subprocess.run(["gh", "secret", "delete", secret_name(name), "--env", GH_ENV, "-R", GH_REPO],
+                             capture_output=True, text=True)
+    if deleted.returncode != 0 and "Not Found" not in (deleted.stderr or ""):
+        print(f"authentik-sa {action}: WARNING could not delete environment secret {secret_name(name)}; "
+              "delete it by hand", file=sys.stderr)
+    box_file(name).unlink(missing_ok=True)
+
+
 def cmd_revoke(args) -> int:
     account(args.name)
     url = dispatch("revoke", args.name)
-    deleted = subprocess.run(["gh", "secret", "delete", secret_name(args.name), "--env", GH_ENV, "-R", GH_REPO],
-                             capture_output=True, text=True)
-    if deleted.returncode != 0 and "Not Found" not in (deleted.stderr or ""):
-        print(f"authentik-sa revoke: WARNING could not delete environment secret {secret_name(args.name)}; "
-              "delete it by hand", file=sys.stderr)
-    box_file(args.name).unlink(missing_ok=True)
+    _drop_stored_secrets(args.name, "revoke")
     audit(action="revoke", account=args.name, run=url)
     print(f"authentik-sa revoke: {args.name} ({url})")
+    return 0
+
+
+def cmd_delete(args) -> int:
+    if not NAME_RE.match(args.name):
+        raise Fail("delete needs a sa-* account name")
+    try:
+        account(args.name)
+    except Fail as exc:
+        if "unknown service account" not in str(exc):
+            raise
+    else:
+        raise Fail(
+            f"{args.name} is still in the manifest; remove it from service-accounts.yaml, "
+            "render, merge and deploy, then delete"
+        )
+    url = dispatch("delete", target=args.name)
+    _drop_stored_secrets(args.name, "delete")
+    audit(action="delete", account=args.name, run=url)
+    print(f"authentik-sa delete: {args.name} ({url})")
     return 0
 
 
@@ -1155,6 +1242,7 @@ def main(argv: list[str]) -> int:
     p = sub.add_parser("rotate"); p.add_argument("name"); p.add_argument("--notify", action="store_true")
     p.set_defaults(fn=cmd_rotate)
     p = sub.add_parser("revoke"); p.add_argument("name"); p.set_defaults(fn=cmd_revoke)
+    p = sub.add_parser("delete"); p.add_argument("name"); p.set_defaults(fn=cmd_delete)
     p = sub.add_parser("list"); p.add_argument("--notify", action="store_true"); p.set_defaults(fn=cmd_simple("list"))
     p = sub.add_parser("watchdog"); p.add_argument("--notify", action="store_true"); p.set_defaults(fn=cmd_watchdog)
     sub.add_parser("prune").set_defaults(fn=cmd_simple("prune"))
@@ -1162,7 +1250,7 @@ def main(argv: list[str]) -> int:
     p = sub.add_parser("fetch"); p.add_argument("name"); p.add_argument("url"); p.add_argument("--output")
     p.set_defaults(fn=cmd_fetch)
     p = sub.add_parser("host-apply")
-    p.add_argument("--action", required=True, choices=["list", "rotate", "revoke", "prune"])
+    p.add_argument("--action", required=True, choices=["list", "rotate", "revoke", "prune", "delete"])
     p.add_argument("--account", default="")
     p.add_argument("--stamp", default="")
     p.set_defaults(fn=cmd_host_apply)

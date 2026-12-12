@@ -163,13 +163,14 @@ There is one account per consumer, named `sa-<consumer>`.
 Lifecycle, from the bot box:
 
 ```bash
-scripts/authentik-sa rotate sa-grok-bot   # issue or rotate, write the box secret, smoke test
-scripts/authentik-sa smoke sa-grok-bot    # HTTPS only; refuses http://
-scripts/authentik-sa fetch sa-grok-bot <https url of a forward-auth app>   # caller helper
-scripts/authentik-sa list                 # accounts, groups, token ids and expiry (no values); fails if a current password is within 16 days of expiry or already expired, or the host job failed
+scripts/authentik-sa rotate sa-example    # issue or rotate, write the box secret, smoke test
+scripts/authentik-sa smoke sa-example     # HTTPS only; refuses http://
+scripts/authentik-sa fetch sa-example <https url of a forward-auth app>   # caller helper
+scripts/authentik-sa list                 # accounts, groups, last_login, token ids and expiry (no values); fails if a current password is within 16 days of expiry or already expired, or the host job failed
 scripts/authentik-sa watchdog             # dead-man: fails if the weekly check has not passed in 8 days, its newest run failed, or a run is stuck
-scripts/authentik-sa revoke sa-grok-bot   # delete every app password and session
+scripts/authentik-sa revoke sa-example    # delete every app password and session
 scripts/authentik-sa prune                # delete expired managed app passwords
+scripts/authentik-sa delete sa-example    # after dropping the manifest entry and applying blueprint 50: delete the user, its group, tokens and sessions
 ```
 
 Weekly check and alerts (quiet: only failures, near-expiry and missed runs
@@ -218,6 +219,18 @@ before the app sees it.
 
 Retire an account by setting `retired: true` and rendering: the account is
 deactivated and its bindings are removed. Revoke first.
+
+To remove an account completely, delete its entry from `service-accounts.yaml`,
+run `scripts/authentik-sa render`, merge and deploy so blueprint 50 no longer
+manages the user (a removed blueprint entry does not delete the Authentik
+object), take an Authentik Postgres backup, then run
+`scripts/authentik-sa delete <name>`. `delete` refuses if the name is still in
+the manifest, if the user is not a service account, or if it has groups or
+roles other than its own group. It emits `last_login` and recent event action
+names (no values) before deleting. The workflow account choice always offers
+`none`, which list, prune and delete use; delete passes the name in the free-text
+`delete_account` input, because the choice only lists accounts still in the
+manifest and GitHub rejects any other value.
 
 ## Backup, recovery, and upgrades
 

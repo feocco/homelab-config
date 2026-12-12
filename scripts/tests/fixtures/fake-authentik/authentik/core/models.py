@@ -66,8 +66,19 @@ class _Query(list):
     def count(self):
         return len(self)
 
+    def exists(self):
+        return bool(self)
+
     def exclude(self, **kw):
         return _Query(o for o in self if not _match(o, kw))
+
+    def order_by(self, field):
+        reverse = field.startswith("-")
+        key = field[1:] if reverse else field
+        def sort_key(obj):
+            value = getattr(obj, key)
+            return value if value is not None else datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+        return _Query(sorted(self, key=sort_key, reverse=reverse))
 
     def delete(self):
         for o in list(self):
@@ -83,6 +94,9 @@ def _match(obj, kw):
         else:
             if key == "user":
                 have, want = obj.user_id, want.pk
+            elif key == "user__username":
+                user = getattr(obj, "user", None)
+                have = user.get("username") if isinstance(user, dict) else None
             else:
                 have = getattr(obj, key)
             if have != want:
@@ -96,13 +110,47 @@ class User:
         self.username = row["username"]
         self.type = row["type"]
         self.is_active = row["is_active"]
+        self.last_login = _dt(row.get("last_login"))
         self.groups = _Groups(row.get("groups", []), row.get("superuser_groups", []), row.get("group_roles", {}))
         self.roles = _Roles(row.get("roles", []))
+
+    def delete(self):
+        _STATE["users"] = [r for r in _STATE["users"] if r["pk"] != self.pk]
 
     class objects:
         @staticmethod
         def filter(**kw):
             return _Query(o for o in (User(r) for r in _STATE["users"]) if _match(o, kw))
+
+
+class Group:
+    def __init__(self, row):
+        self.pk = row.get("pk", row["name"])
+        self.name = row["name"]
+        self.is_superuser = row.get("is_superuser", False)
+
+    @property
+    def users(self):
+        return _Query(User(r) for r in _STATE["users"] if self.name in r.get("groups", []))
+
+    def delete(self):
+        _STATE["groups"] = [r for r in _STATE.get("groups", []) if r.get("name") != self.name]
+        for row in _STATE["users"]:
+            groups = row.get("groups") or []
+            if self.name in groups:
+                row["groups"] = [n for n in groups if n != self.name]
+
+    class objects:
+        @staticmethod
+        def filter(**kw):
+            rows = list(_STATE.get("groups") or [])
+            named = {r["name"] for r in rows}
+            if "name" in kw and kw["name"] not in named:
+                for user in _STATE["users"]:
+                    if kw["name"] in (user.get("groups") or []):
+                        rows.append({"name": kw["name"], "pk": kw["name"]})
+                        break
+            return _Query(o for o in (Group(r) for r in rows) if _match(o, kw))
 
 
 class Token:
