@@ -1,0 +1,663 @@
+"""Service onboarding for Authentik OIDC applications (scripts/authentik-sa app ...).
+
+One manifest (services/authentik/oidc-apps.yaml) describes each OIDC client and,
+optionally, the dedicated bot account the service needs. This module renders the
+Authentik blueprint from it, checks the service contract, and runs the idempotent
+operator-side onboarding (box credentials, Actions secrets, bot account).
+
+Public repo rules: nothing here holds a value. Credentials only ever travel
+through a 600 file in a 700 directory, stdin to gh, or an HTTPS request body.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import pathlib
+import re
+import secrets
+import subprocess
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Callable
+
+SLUG_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+GROUP_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+BLUEPRINT_NAME = "70-oidc-apps.yaml"
+IDP_URL = "https://auth.home.feocco.com"
+OWNERS_BLUEPRINT = "Homelab owner-only forward auth"
+OPTIONAL_APP_KEYS = {"bot", "group", "name"}
+REQUIRED_APP_KEYS = ("slug", "service", "launch_url", "redirect_uri", "client_id_env", "client_secret_env")
+BOT_KEYS = ("kind", "base_url", "name", "email", "store")
+
+
+class Fail(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- manifest
+
+def _scalar(raw: str):
+    raw = raw.strip()
+    if raw in ("true", "false"):
+        return raw == "true"
+    if re.fullmatch(r"\d+", raw):
+        return int(raw)
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "'\"":
+        return raw[1:-1]
+    return raw
+
+
+def parse_apps(text: str) -> dict:
+    """Strict parser for the fixed oidc-apps.yaml shape (stdlib only)."""
+    data: dict = {"defaults": {}, "apps": []}
+    section = app = nested = None
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        body = line.strip()
+        key, _, value = body.partition(":")
+        if indent == 0:
+            if key == "version":
+                data["version"] = _scalar(value)
+            elif key in ("defaults", "apps") and not value.strip():
+                section, app, nested = key, None, None
+            else:
+                raise Fail(f"oidc-apps.yaml line {lineno}: unexpected top-level key {key!r}")
+        elif section == "defaults" and indent == 2:
+            data["defaults"][key.strip()] = _scalar(value)
+        elif section == "apps" and indent == 2 and body.startswith("- "):
+            key, _, value = body[2:].partition(":")
+            app, nested = {key.strip(): _scalar(value)}, None
+            data["apps"].append(app)
+        elif section == "apps" and indent == 4 and app is not None and not body.startswith("- "):
+            if value.strip():
+                app[key.strip()], nested = _scalar(value), None
+            else:
+                nested = key.strip()
+                app[nested] = {}
+        elif section == "apps" and indent == 6 and nested:
+            app[nested][key.strip()] = _scalar(value)
+        else:
+            raise Fail(f"oidc-apps.yaml line {lineno}: cannot parse {body!r}")
+    if data.get("version") != 1:
+        raise Fail("oidc-apps.yaml version must be 1")
+    return data
+
+
+def load_apps(path: pathlib.Path) -> list[dict]:
+    data = parse_apps(path.read_text())
+    apps = []
+    for raw in data["apps"]:
+        merged = {**data["defaults"], **raw}
+        apps.append(merged)
+    return apps
+
+
+def find_app(apps: list[dict], slug: str) -> dict:
+    for app in apps:
+        if app.get("slug") == slug:
+            return app
+    raise Fail(f"unknown app {slug!r}; add it to services/authentik/oidc-apps.yaml first")
+
+
+def authentik_env(app: dict, kind: str) -> str:
+    """Name of the credential variable inside Authentik's env, e.g. HOMEBOX_OIDC_CLIENT_ID."""
+    return f"{app['slug'].upper().replace('-', '_')}_OIDC_{kind}"
+
+
+def secret_prefix(service: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "_", service.upper())
+
+
+def actions_secret_names(app: dict) -> dict[str, str]:
+    """GitHub Actions secret name -> credential kind (CLIENT_ID or CLIENT_SECRET)."""
+    return {
+        f"AUTHENTIK__{authentik_env(app, 'CLIENT_ID')}": "CLIENT_ID",
+        f"AUTHENTIK__{authentik_env(app, 'CLIENT_SECRET')}": "CLIENT_SECRET",
+        f"{secret_prefix(app['service'])}__{app['client_id_env']}": "CLIENT_ID",
+        f"{secret_prefix(app['service'])}__{app['client_secret_env']}": "CLIENT_SECRET",
+    }
+
+
+def issuer_url(app: dict, idp: str = IDP_URL) -> str:
+    return f"{idp}/application/o/{app['slug']}/"
+
+
+# ---------------------------------------------------------------- blueprint
+
+def render_blueprint(apps: list[dict]) -> str:
+    out = [
+        "# GENERATED by scripts/authentik-sa app render from services/authentik/oidc-apps.yaml.",
+        "# Do not edit by hand; CI fails on drift.",
+        "#",
+        "# One OIDC provider, application and group policy binding per manifest entry,",
+        "# each with its own logout flow. Client ids and secrets come from Authentik's",
+        "# env (Actions secrets rendered at deploy), never from this file.",
+        "version: 1",
+        "metadata:",
+        "  name: Homelab OIDC applications",
+        "context:",
+    ]
+    for app in apps:
+        out.append(f"  {app['slug'].replace('-', '_')}_client_id: !Env {authentik_env(app, 'CLIENT_ID')}")
+        out.append(f"  {app['slug'].replace('-', '_')}_client_secret: !Env {authentik_env(app, 'CLIENT_SECRET')}")
+    out += [
+        "entries:",
+        "  - model: authentik_blueprints.metaapplyblueprint",
+        "    attrs:",
+        "      identifiers:",
+        f"        name: {OWNERS_BLUEPRINT}",
+        "      required: true",
+        "  - id: groups-scope",
+        "    model: authentik_providers_oauth2.scopemapping",
+        "    identifiers:",
+        "      name: Feocco Home OIDC groups",
+        "    attrs:",
+        "      scope_name: groups",
+        "      description: Authentik group names",
+        "      expression: |",
+        '        return {"groups": [group.name for group in request.user.groups.all()]}',
+    ]
+    for app in apps:
+        slug = app["slug"]
+        ctx = slug.replace("-", "_")
+        name = app.get("name") or slug
+        out += [
+            f"  - id: {slug}-invalidation-flow",
+            "    model: authentik_flows.flow",
+            "    identifiers:",
+            f"      slug: {slug}-invalidation",
+            "    attrs:",
+            f"      name: {name} logout",
+            f"      title: You've logged out of {name}.",
+            "      designation: invalidation",
+            "      authentication: none",
+            "      denied_action: message_continue",
+            "      layout: stacked",
+            "  - model: authentik_flows.flowstagebinding",
+            "    identifiers:",
+            f"      target: !KeyOf {slug}-invalidation-flow",
+            "      stage: !Find [authentik_stages_user_logout.userlogoutstage, [name, default-invalidation-logout]]",
+            "      order: 0",
+            f"  - id: {slug}-provider",
+            "    model: authentik_providers_oauth2.oauth2provider",
+            "    identifiers:",
+            f"      name: {name}",
+            "    attrs:",
+            "      authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]",
+            f"      invalidation_flow: !KeyOf {slug}-invalidation-flow",
+            "      client_type: confidential",
+            f"      client_id: !Context {ctx}_client_id",
+            f"      client_secret: !Context {ctx}_client_secret",
+            "      grant_types: [authorization_code]",
+            "      include_claims_in_id_token: true",
+            "      sub_mode: user_uuid",
+            "      issuer_mode: per_provider",
+            "      redirect_uris:",
+            "        - matching_mode: strict",
+            f"          url: {app['redirect_uri']}",
+            "          redirect_uri_type: authorization",
+            "      property_mappings:",
+            "        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-openid]]",
+            "        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-profile]]",
+            "        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-email]]",
+            "        - !KeyOf groups-scope",
+            "      signing_key: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]",
+            f"  - id: {slug}-application",
+            "    model: authentik_core.application",
+            "    identifiers:",
+            f"      slug: {slug}",
+            "    attrs:",
+            f"      name: {name}",
+            f"      provider: !KeyOf {slug}-provider",
+            f"      meta_launch_url: {app['launch_url']}",
+            "      policy_engine_mode: any",
+            "  - model: authentik_policies.policybinding",
+            "    identifiers:",
+            f"      target: !KeyOf {slug}-application",
+            f"      group: !Find [authentik_core.group, [name, {app['group']}]]",
+            "      order: 0",
+        ]
+    return "\n".join(out) + "\n"
+
+
+# ---------------------------------------------------------------- repo checks
+
+def declared_secrets(text: str) -> dict[str, list[str]]:
+    """service -> env keys from service-secrets.yaml (required env only)."""
+    result: dict[str, list[str]] = {}
+    service = block = None
+    for line in text.splitlines():
+        if m := re.match(r"^  ([a-z0-9][a-z0-9-]*):\s*$", line):
+            service, block = m.group(1), None
+            result.setdefault(service, [])
+        elif m := re.match(r"^    ([a-z_]+):\s*$", line):
+            block = m.group(1)
+        elif service and block == "env" and (m := re.match(r"^      - ([A-Z0-9_]+)\s*$", line)):
+            result[service].append(m.group(1))
+    return result
+
+
+def ops_list(text: str, key: str) -> list[str]:
+    items, active = [], False
+    for line in text.splitlines():
+        if re.match(rf"^{key}:\s*$", line):
+            active = True
+        elif active and (m := re.match(r"^  - (\S+)\s*$", line)):
+            items.append(m.group(1))
+        elif active and line.strip() and not line.startswith(("#", "  ")):
+            active = False
+    return items
+
+
+def ops_value(text: str, key: str) -> str:
+    m = re.search(rf"^{key}:\s*(\S+)\s*$", text, re.M)
+    return m.group(1) if m else ""
+
+
+def check_apps(apps: list[dict], repo: pathlib.Path) -> list[str]:
+    errors: list[str] = []
+    blueprint_dir = repo / "services/authentik/blueprints"
+    texts = "\n".join(p.read_text() for p in sorted(blueprint_dir.glob("*.yaml")) if p.name != BLUEPRINT_NAME)
+    secrets_manifest = declared_secrets((repo / "service-secrets.yaml").read_text())
+    seen: set[str] = set()
+    for app in apps:
+        slug = str(app.get("slug", ""))
+        where = slug or "<missing slug>"
+        for key in REQUIRED_APP_KEYS:
+            if not app.get(key):
+                errors.append(f"{where}: {key} is required")
+        if not SLUG_RE.match(slug):
+            errors.append(f"{where}: slug must be lowercase letters, digits and dashes")
+        if slug in seen:
+            errors.append(f"{where}: duplicate slug")
+        seen.add(slug)
+        unknown = set(app) - set(REQUIRED_APP_KEYS) - OPTIONAL_APP_KEYS
+        if unknown:
+            errors.append(f"{where}: unknown keys {sorted(unknown)}")
+        for key in ("launch_url", "redirect_uri"):
+            url = str(app.get(key, ""))
+            if not url.startswith("https://") or "*" in url or not urllib.parse.urlparse(url).netloc:
+                errors.append(f"{where}: {key} must be an exact https URL without wildcards")
+        for key in ("client_id_env", "client_secret_env"):
+            if not ENV_RE.match(str(app.get(key, ""))):
+                errors.append(f"{where}: {key} must be an UPPER_SNAKE env name")
+        group = str(app.get("group", ""))
+        if not GROUP_RE.match(group):
+            errors.append(f"{where}: group is required (an app without a group binding admits every user)")
+        elif not re.search(rf"model: authentik_core.group\n\s+identifiers:\n\s+name: {re.escape(group)}\b", texts):
+            errors.append(f"{where}: group {group!r} is not defined in a blueprint")
+        service = str(app.get("service", ""))
+        ops = repo / "services" / service / "ops.yaml"
+        if not ops.exists():
+            errors.append(f"{where}: services/{service}/ops.yaml does not exist")
+        else:
+            ops_text = ops.read_text()
+            if ops_value(ops_text, "route_auth") != "authentik_oidc":
+                errors.append(f"{where}: services/{service}/ops.yaml route_auth must be authentik_oidc")
+            have = set(ops_list(ops_text, "secrets"))
+            for key in ("client_id_env", "client_secret_env"):
+                if app.get(key) and app[key] not in have:
+                    errors.append(f"{where}: services/{service}/ops.yaml secrets must list {app[key]}")
+        for key in ("client_id_env", "client_secret_env"):
+            if app.get(key) and app[key] not in secrets_manifest.get(service, []):
+                errors.append(f"{where}: service-secrets.yaml {service} must declare {app[key]}")
+        for kind in ("CLIENT_ID", "CLIENT_SECRET"):
+            if authentik_env(app, kind) not in secrets_manifest.get("authentik", []):
+                errors.append(f"{where}: service-secrets.yaml authentik must declare {authentik_env(app, kind)}")
+        bot = app.get("bot")
+        if bot is not None:
+            if not isinstance(bot, dict):
+                errors.append(f"{where}: bot must be a mapping")
+                continue
+            for key in BOT_KEYS:
+                if not bot.get(key):
+                    errors.append(f"{where}: bot.{key} is required")
+            if bot.get("kind") not in ADAPTERS:
+                errors.append(f"{where}: bot.kind {bot.get('kind')!r} has no adapter ({sorted(ADAPTERS)})")
+            if not str(bot.get("base_url", "")).startswith("https://"):
+                errors.append(f"{where}: bot.base_url must be https://")
+            if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", str(bot.get("store", ""))):
+                errors.append(f"{where}: bot.store must be a plain directory name")
+            if int(bot.get("api_key_days", 365)) < 30:
+                errors.append(f"{where}: bot.api_key_days must be at least 30")
+    return errors
+
+
+# ---------------------------------------------------------------- box files
+
+def ensure_private_dir(path: pathlib.Path) -> None:
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path, 0o700)
+
+
+def read_env_file(path: pathlib.Path, root: pathlib.Path) -> dict[str, str] | None:
+    if not path.exists():
+        return None
+    for directory in (root, path.parent):
+        if directory.stat().st_mode & 0o077:
+            raise Fail(f"{directory} is not 700; refusing")
+    if path.stat().st_mode & 0o077:
+        raise Fail(f"{path} is readable by others; refusing")
+    return dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+
+
+def write_env_file(path: pathlib.Path, root: pathlib.Path, values: dict[str, str]) -> None:
+    ensure_private_dir(root)
+    ensure_private_dir(path.parent)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    with os.fdopen(fd, "w") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        handle.write("".join(f"{k}={v}\n" for k, v in values.items()))
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- http
+
+def _check_url(url: str) -> None:
+    parsed = urllib.parse.urlparse(url)
+    loopback = parsed.hostname in ("127.0.0.1", "localhost", "::1")
+    if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
+        raise Fail(f"refusing non-HTTPS URL {parsed.scheme}://{parsed.netloc}")
+
+
+def http_json(method: str, url: str, *, token: str = "", body: dict | None = None,
+              timeout: int = 20) -> tuple[int, dict | list | None]:
+    _check_url(url)
+    headers = {"Accept": "application/json"}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = token if token.startswith("Bearer ") else f"Bearer {token}"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status, raw = resp.status, resp.read()
+    except urllib.error.HTTPError as exc:
+        status, raw = exc.code, exc.read()
+    except urllib.error.URLError as exc:
+        raise Fail(f"{method} {urllib.parse.urlparse(url).netloc}{urllib.parse.urlparse(url).path}: {exc.reason}") from exc
+    try:
+        return status, json.loads(raw) if raw else None
+    except ValueError:
+        return status, None
+
+
+# ---------------------------------------------------------------- onboarding
+
+@dataclass
+class Ctx:
+    repo: pathlib.Path
+    secrets_root: pathlib.Path
+    audit_log: pathlib.Path
+    gh_repo: str
+    dry_run: bool
+    rotate: bool = False
+    idp_url: str = IDP_URL
+    service_url: str = ""
+    gh_bin: str = "gh"
+    env: dict = field(default_factory=lambda: dict(os.environ))
+    steps: list[tuple[str, str, str]] = field(default_factory=list)
+
+    def step(self, name: str, state: str, detail: str = "") -> None:
+        self.steps.append((name, state, detail))
+
+    def audit(self, **entry) -> None:
+        self.audit_log.parent.mkdir(parents=True, exist_ok=True)
+        entry = {"time": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                 "actor": self.env.get("AUTHENTIK_SA_ACTOR", "engineer-bot"), **entry}
+        with self.audit_log.open("a") as handle:
+            handle.write(json.dumps(entry, sort_keys=True) + "\n")
+
+
+def oidc_file(ctx: Ctx, app: dict) -> pathlib.Path:
+    return ctx.secrets_root / "service-onboarding" / app["slug"] / "oidc.env"
+
+
+def bot_file(ctx: Ctx, app: dict) -> pathlib.Path:
+    return ctx.secrets_root / "service-onboarding" / app["bot"]["store"] / "bot.env"
+
+
+def gh_secret_names(ctx: Ctx) -> set[str]:
+    proc = subprocess.run([ctx.gh_bin, "secret", "list", "--repo", ctx.gh_repo, "--json", "name", "-q", ".[].name"],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise Fail("gh secret list failed; check the box's GitHub login")
+    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+
+def gh_secret_set(ctx: Ctx, name: str, value: str) -> None:
+    proc = subprocess.run([ctx.gh_bin, "secret", "set", name, "--repo", ctx.gh_repo],
+                          input=value, text=True, capture_output=True)
+    if proc.returncode != 0:
+        raise Fail(f"gh secret set {name} failed")
+
+
+def step_blueprint(ctx: Ctx, apps: list[dict]) -> None:
+    path = ctx.repo / "services/authentik/blueprints" / BLUEPRINT_NAME
+    if path.exists() and path.read_text() == render_blueprint(apps):
+        ctx.step("blueprint", "ok", f"{BLUEPRINT_NAME} matches oidc-apps.yaml")
+    else:
+        ctx.step("blueprint", "blocked", "stale; run scripts/authentik-sa app render and commit")
+
+
+def step_credentials(ctx: Ctx, app: dict) -> None:
+    """Client id/secret: box file is the source of truth, Actions secrets mirror it."""
+    path = oidc_file(ctx, app)
+    names = actions_secret_names(app)
+    present = gh_secret_names(ctx)
+    have = read_env_file(path, ctx.secrets_root)
+    if have is not None and not {"OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET"} <= set(have):
+        raise Fail(f"{path} is missing OIDC_CLIENT_ID or OIDC_CLIENT_SECRET")
+    missing = sorted(set(names) - present)
+    if have is None and not ctx.rotate and not missing:
+        ctx.step("client-credentials", "blocked",
+                 "Actions secrets exist but the box copy is missing; rerun with --rotate-client-secret")
+        return
+    if have is not None and not ctx.rotate and not missing:
+        ctx.step("client-credentials", "ok", f"box copy and {len(names)} Actions secrets present")
+        return
+    action = "generate and store" if have is None or ctx.rotate else "publish"
+    if ctx.dry_run:
+        ctx.step("client-credentials", "would-create", f"{action}; Actions secrets to set: {', '.join(missing) or 'all (rotate)'}")
+        return
+    if have is None or ctx.rotate:
+        have = {"OIDC_CLIENT_ID": f"{app['slug']}-{secrets.token_hex(8)}",
+                "OIDC_CLIENT_SECRET": secrets.token_urlsafe(48)}
+        write_env_file(path, ctx.secrets_root, have)
+        todo = sorted(names)
+    else:
+        todo = missing
+    for name in todo:
+        gh_secret_set(ctx, name, have["OIDC_" + names[name]])
+    ctx.audit(action="app-onboard-credentials", app=app["slug"], secrets=todo, rotated=ctx.rotate)
+    ctx.step("client-credentials", "created", f"box copy {path}; set {len(todo)} Actions secrets")
+
+
+def step_idp(ctx: Ctx, app: dict) -> None:
+    url = issuer_url(app, ctx.idp_url) + ".well-known/openid-configuration"
+    status, body = http_json("GET", url)
+    if status == 200 and isinstance(body, dict) and body.get("issuer") == issuer_url(app, ctx.idp_url):
+        ctx.step("authentik-provider", "ok", f"discovery issuer {body['issuer']}")
+    elif status == 200:
+        ctx.step("authentik-provider", "blocked", "discovery issuer differs from the expected issuer URL")
+    else:
+        ctx.step("authentik-provider", "pending",
+                 f"discovery returned {status}; appears after the Authentik deploy applies {BLUEPRINT_NAME}")
+
+
+def step_service_oidc(ctx: Ctx, app: dict) -> None:
+    base = ctx.service_url or app["launch_url"]
+    status, body = http_json("GET", base.rstrip("/") + "/api/v1/status")
+    oidc = body.get("oidc", {}) if isinstance(body, dict) else {}
+    if status == 200 and oidc.get("enabled"):
+        ctx.step("service-oidc", "ok", "status reports OIDC enabled")
+    else:
+        ctx.step("service-oidc", "pending", f"status {status}, OIDC not enabled yet; deploy {app['service']}")
+
+
+# --- bot adapters
+
+class HomeboxBot:
+    """Dedicated local Homebox user inside the owner's group.
+
+    Registration stays disabled: the account is created with a single-use,
+    10-minute group invitation, which Homebox accepts while registration is off.
+    Needs one owner credential (HOMEBOX_OWNER_API_KEY, or HOMEBOX_OWNER_EMAIL and
+    HOMEBOX_OWNER_PASSWORD) in the environment, only when the bot must be created.
+    """
+
+    ENV_KEYS = ("HOMEBOX_URL", "HOMEBOX_BOT_EMAIL", "HOMEBOX_BOT_PASSWORD",
+                "HOMEBOX_BOT_API_KEY", "HOMEBOX_BOT_API_KEY_ID", "HOMEBOX_BOT_API_KEY_EXPIRES")
+    RENEW_DAYS = 30
+
+    def __init__(self, ctx: Ctx, app: dict):
+        self.ctx, self.app, self.cfg = ctx, app, app["bot"]
+        self.base = (ctx.service_url or self.cfg["base_url"]).rstrip("/") + "/api/v1"
+        self.path = bot_file(ctx, app)
+
+    def login(self, email: str, password: str) -> str:
+        status, body = http_json("POST", self.base + "/users/login", body={"username": email, "password": password})
+        return body["token"] if status == 200 and isinstance(body, dict) and body.get("token") else ""
+
+    def me(self, token: str) -> dict | None:
+        status, body = http_json("GET", self.base + "/users/self", token=token)
+        if status == 200 and isinstance(body, dict):
+            return body.get("item", body)
+        return None
+
+    def owner_token(self) -> str:
+        env = self.ctx.env
+        if env.get("HOMEBOX_OWNER_API_KEY"):
+            return env["HOMEBOX_OWNER_API_KEY"]
+        if env.get("HOMEBOX_OWNER_EMAIL") and env.get("HOMEBOX_OWNER_PASSWORD"):
+            return self.login(env["HOMEBOX_OWNER_EMAIL"], env["HOMEBOX_OWNER_PASSWORD"])
+        return ""
+
+    def has_owner_credential(self) -> bool:
+        env = self.ctx.env
+        return bool(env.get("HOMEBOX_OWNER_API_KEY") or (env.get("HOMEBOX_OWNER_EMAIL") and env.get("HOMEBOX_OWNER_PASSWORD")))
+
+    def key_state(self, saved: dict) -> str:
+        """ok | renew | missing"""
+        key = saved.get("HOMEBOX_BOT_API_KEY", "")
+        if not key or self.me(key) is None:
+            return "missing"
+        try:
+            expires = dt.datetime.fromisoformat(saved.get("HOMEBOX_BOT_API_KEY_EXPIRES", "").replace("Z", "+00:00"))
+        except ValueError:
+            return "renew"
+        return "renew" if expires - dt.datetime.now(dt.timezone.utc) < dt.timedelta(days=self.RENEW_DAYS) else "ok"
+
+    def mint_key(self, session: str, saved: dict) -> None:
+        days = int(self.cfg.get("api_key_days", 365))
+        expires = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=days)).replace(microsecond=0)
+        status, body = http_json("POST", self.base + "/users/self/api-keys", token=session,
+                                 body={"name": "service-onboarding", "expiresAt": expires.isoformat().replace("+00:00", "Z")})
+        if status != 201 or not isinstance(body, dict) or not body.get("token"):
+            raise Fail(f"API key creation returned {status}")
+        old_id = saved.get("HOMEBOX_BOT_API_KEY_ID", "")
+        saved.update(HOMEBOX_BOT_API_KEY=body["token"], HOMEBOX_BOT_API_KEY_ID=str(body.get("id", "")),
+                     HOMEBOX_BOT_API_KEY_EXPIRES=expires.isoformat().replace("+00:00", "Z"))
+        write_env_file(self.path, self.ctx.secrets_root, saved)
+        if old_id:
+            http_json("DELETE", f"{self.base}/users/self/api-keys/{old_id}", token=session)
+
+    def run(self) -> None:
+        ctx, cfg = self.ctx, self.cfg
+        saved = read_env_file(self.path, ctx.secrets_root) or {}
+        session = self.login(cfg["email"], saved["HOMEBOX_BOT_PASSWORD"]) if saved.get("HOMEBOX_BOT_PASSWORD") else ""
+        if session:
+            state = self.key_state(saved)
+            if state == "ok":
+                return ctx.step("bot-account", "ok", f"{cfg['email']} signs in; API key valid")
+            if ctx.dry_run:
+                return ctx.step("bot-account", "would-update", f"mint API key ({state})")
+            self.mint_key(session, saved)
+            ctx.audit(action="app-onboard-bot-key", app=self.app["slug"], reason=state)
+            return ctx.step("bot-account", "updated", f"new API key in {self.path}")
+        # The bot does not exist yet (or its stored password no longer works).
+        if not self.has_owner_credential():
+            state = "would-create" if ctx.dry_run else "blocked"
+            return ctx.step("bot-account", state,
+                                 "needs an owner credential in the environment: HOMEBOX_OWNER_API_KEY, "
+                                 "or HOMEBOX_OWNER_EMAIL and HOMEBOX_OWNER_PASSWORD (absent now)")
+        if ctx.dry_run:
+            return ctx.step("bot-account", "would-create",
+                                 f"invite (1 use, 10 min) -> register {cfg['email']} in the owner's group -> API key")
+        owner = self.owner_token()
+        owner_me = self.me(owner) if owner else None
+        if not owner_me:
+            raise Fail("owner credential was rejected by Homebox")
+        status, inv = http_json("POST", self.base + "/groups/invitations", token=owner, body={
+            "uses": 1, "expiresAt": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=10)).isoformat().replace("+00:00", "Z")})
+        if status != 201 or not isinstance(inv, dict) or not inv.get("token"):
+            raise Fail(f"invitation creation returned {status}; the owner credential must belong to a group owner")
+        password = saved.get("HOMEBOX_BOT_PASSWORD") or secrets.token_urlsafe(32)
+        saved = {"HOMEBOX_URL": cfg["base_url"].rstrip("/"), "HOMEBOX_BOT_EMAIL": cfg["email"],
+                 "HOMEBOX_BOT_PASSWORD": password}
+        write_env_file(self.path, ctx.secrets_root, saved)
+        status, _ = http_json("POST", self.base + "/users/register", body={
+            "token": inv["token"], "name": cfg["name"], "email": cfg["email"], "password": password})
+        if status not in (200, 201, 204):
+            raise Fail(f"bot registration returned {status}; if {cfg['email']} already exists, delete that user "
+                       f"in Homebox (owner) or restore {self.path}")
+        session = self.login(cfg["email"], password)
+        bot_me = self.me(session) if session else None
+        if not bot_me or bot_me.get("defaultGroupId") != owner_me.get("defaultGroupId"):
+            raise Fail("bot account did not land in the owner's group; stop and inspect in Homebox")
+        self.mint_key(session, saved)
+        ctx.audit(action="app-onboard-bot-create", app=self.app["slug"], bot=cfg["email"])
+        ctx.step("bot-account", "created", f"{cfg['email']} in the owner's group; credential in {self.path}")
+
+    def preflight_identity(self) -> None:
+        """Warn when the owner's Homebox email differs from the Authentik owner email."""
+        ctx = self.ctx
+        want = ctx.env.get("HOMELAB_OWNER_EMAIL", "").strip().lower()
+        if not want or not self.has_owner_credential():
+            return
+        owner = self.owner_token()
+        me = self.me(owner) if owner else None
+        if not me:
+            return
+        same = str(me.get("email", "")).strip().lower() == want
+        ctx.step("owner-identity", "ok" if same else "blocked",
+                 "Homebox owner email matches the Authentik owner; OIDC will link to the existing account"
+                 if same else "Homebox owner email differs from HOMELAB_OWNER_EMAIL; OIDC login would create an "
+                              "empty second group instead of linking")
+
+
+ADAPTERS: dict[str, Callable] = {"homebox": HomeboxBot}
+
+
+def onboard(ctx: Ctx, app: dict, apps: list[dict]) -> int:
+    step_blueprint(ctx, apps)
+    step_credentials(ctx, app)
+    step_idp(ctx, app)
+    step_service_oidc(ctx, app)
+    if app.get("bot"):
+        adapter = ADAPTERS[app["bot"]["kind"]](ctx, app)
+        if hasattr(adapter, "preflight_identity"):
+            adapter.preflight_identity()
+        adapter.run()
+    width = max(len(name) for name, _, _ in ctx.steps)
+    mode = "dry run, nothing changed" if ctx.dry_run else "applied"
+    print(f"app onboard {app['slug']} ({mode})")
+    for name, state, detail in ctx.steps:
+        print(f"  {name:<{width}}  {state:<12}  {detail}")
+    print("handoff")
+    print(f"  oidc client   {oidc_file(ctx, app)}  (OIDC_CLIENT_ID, OIDC_CLIENT_SECRET; Actions secrets mirror it)")
+    if app.get("bot"):
+        keys = ", ".join(HomeboxBot.ENV_KEYS[:4]) if app["bot"]["kind"] == "homebox" else "see adapter"
+        print(f"  bot account   {bot_file(ctx, app)}  ({keys})")
+        print(f"  use           set -a; . {bot_file(ctx, app)}; set +a   # then send $HOMEBOX_BOT_API_KEY as a Bearer token")
+    print("  values are never printed")
+    return 1 if any(state == "blocked" for _, state, _ in ctx.steps) else 0

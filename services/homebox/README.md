@@ -27,6 +27,42 @@ to close open self-registration. Local password login stays enabled with
 page hides the register link and `POST /api/v1/users/register` returns 403
 unless the request carries a group invite token.
 
+## Sign-in
+
+Authentik is the sign-in for people. Homebox is an OIDC client of the `Homebox`
+application in `services/authentik/blueprints/70-oidc-apps.yaml` (generated
+from `services/authentik/oidc-apps.yaml`). The login page shows
+"Sign in with Authentik"; Homebox appends `/api/v1/users/login/oidc/callback`
+to the request host, which is the one redirect URI Authentik accepts.
+
+- Only members of the `homelab-owners` Authentik group can sign in
+  (`HBOX_OIDC_ALLOWED_GROUPS`). Homebox creates a new empty group for any
+  OIDC identity it cannot match, and `HBOX_OPTIONS_ALLOW_REGISTRATION=false`
+  does not stop that, so this allow-list is what keeps strangers out.
+- An OIDC identity is matched by issuer and subject. The first time, Homebox
+  falls back to the email address, case-insensitively, and links the existing
+  local account to that identity. The Homebox owner's email must therefore
+  equal the owner's Authentik email, or the first OIDC login creates a second,
+  empty group.
+- Local password login stays on (`HBOX_OPTIONS_ALLOW_LOCAL_LOGIN=true`) for
+  the API and scripts. Registration stays off.
+- `HBOX_OIDC_CLIENT_ID` and `HBOX_OIDC_CLIENT_SECRET` are Actions secrets.
+  They are generated and published by `scripts/authentik-sa app onboard homebox`.
+- Homebox reads the provider's discovery document once at startup. Deploy
+  Authentik first so the provider exists, then Homebox; if Homebox started
+  earlier, redeploy it. Until then the OIDC button errors and local login
+  still works.
+
+### Bot account for scripts
+
+`app onboard homebox` creates a local user, `Inventory Bot`, as a regular
+member of the owner's group (not a new group) and stores its credential on the
+bot box at `<secrets root>/service-onboarding/homebox/bot.env`
+(`HOMEBOX_URL`, `HOMEBOX_BOT_EMAIL`, `HOMEBOX_BOT_PASSWORD`,
+`HOMEBOX_BOT_API_KEY`). Scripts send the API key as a Bearer token, or log in
+with the password at `POST /api/v1/users/login`. The key lasts a year and is
+replaced automatically by a rerun inside its last 30 days.
+
 ## Storage
 
 Homebox stores its SQLite database, uploaded files, and generated config under

@@ -134,6 +134,7 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-tailscale-services offline
   run_check check-authentik-config offline
   run_check check-authentik-service-accounts offline
+  run_check check-authentik-apps offline
   run_check check-docs-site offline --offline
   run_check check-service-docs-migration offline --offline
   run_check check-homepage-catalog offline

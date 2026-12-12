@@ -13,7 +13,7 @@ tailnet: true
 monitoring: true
 sre: false
 route_hostname: inventory.home.feocco.com
-route_auth: tailnet_open
+route_auth: authentik_oidc
 route_target_port: 8105
 route_https: true
 route_dns: unifi
@@ -23,6 +23,8 @@ dashboard_description: Home inventory and asset tracking
 dashboard_icon: homebox.png
 secrets:
   - HBOX_AUTH_API_KEY_PEPPER
+  - HBOX_OIDC_CLIENT_ID
+  - HBOX_OIDC_CLIENT_SECRET
 # Stores backed up nightly by homelab-backup. Format: sqlite:<path in service dir>
 # or postgres:<container>:<database>:<user>. See docs/storage-guide.md.
 storage:

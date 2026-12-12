@@ -18,6 +18,12 @@ Bot box side (needs gh; never prints a credential):
    homelab-functions with $HOMELAB_FUNCTIONS_TOKEN; never on success)
   smoke <name>            call the account's smoke_url (HTTPS only) with Basic auth
   fetch <name> <url>      the caller helper: HTTPS-only GET as the account, body to stdout
+Service onboarding (Authentik OIDC applications plus a bot account in the service):
+  app render [--check]    write blueprints/70-oidc-apps.yaml from services/authentik/oidc-apps.yaml
+  app check               render --check plus the service contract (ops.yaml, service-secrets.yaml, groups)
+  app onboard <slug> [--dry-run] [--rotate-client-secret]
+                          idempotent: box credentials, Actions secrets, provider/service readiness,
+                          bot account; prints the handoff path, never a value
 Mac mini runner side (called by .github/workflows/authentik-service-accounts.yml):
   host-apply --action list|rotate|revoke|prune|delete [--account NAME] [--stamp STAMP]
   host-notify --title T --url RUN_URL [--log FILE] [--container NAME]
@@ -72,6 +78,16 @@ LIST_EXPIRY_ALERT_DAYS = 16
 PRIVILEGE_FAILURE = "service accounts with extra groups"
 GH_REPO = os.environ.get("AUTHENTIK_SA_GH_REPO", "feocco/homelab-config")
 GH_ENV = "authentik-service-accounts"
+APPS_MANIFEST = REPO_DIR / "services/authentik/oidc-apps.yaml"
+IDP_URL = "https://auth.home.feocco.com"
+
+
+def apps_lib():
+    """Load the onboarding module lazily so service-account jobs never depend on it."""
+    sys.path.insert(0, str(REPO_DIR / "scripts/lib"))
+    import authentik_apps
+    return authentik_apps
+
 SECRETS_ROOT = pathlib.Path(os.environ.get("AUTHENTIK_SA_SECRETS_ROOT", "/home/box/agent-data/secrets"))
 AUDIT_LOG = pathlib.Path(
     os.environ.get("AUTHENTIK_SA_AUDIT_LOG", "/home/box/agent-data/homelab-research/audit/authentik-sa.jsonl")
@@ -496,6 +512,49 @@ def cmd_check(args) -> int:
         raise Fail("\n".join(errors))
     print(f"authentik-sa check: ok ({len(load_accounts())} accounts)")
     return 0
+
+
+
+# ---------------------------------------------------------------- service onboarding
+
+def cmd_app_render(args) -> int:
+    authentik_apps = apps_lib()
+    want = authentik_apps.render_blueprint(authentik_apps.load_apps(APPS_MANIFEST))
+    path = BLUEPRINT_DIR / authentik_apps.BLUEPRINT_NAME
+    have = path.read_text() if path.exists() else ""
+    if have != want:
+        if args.check:
+            raise Fail(f"generated file is stale, run scripts/authentik-sa app render: {path.relative_to(REPO_DIR)}")
+        path.write_text(want)
+    print("authentik-sa app render: " + ("up to date" if args.check or have == want else "written"))
+    return 0
+
+
+def cmd_app_check(args) -> int:
+    authentik_apps = apps_lib()
+    cmd_app_render(argparse.Namespace(check=True))
+    apps = authentik_apps.load_apps(APPS_MANIFEST)
+    errors = authentik_apps.check_apps(apps, REPO_DIR)
+    if errors:
+        raise Fail("\n".join(errors))
+    print(f"authentik-sa app check: ok ({len(apps)} apps)")
+    return 0
+
+
+def cmd_app_onboard(args) -> int:
+    authentik_apps = apps_lib()
+    apps = authentik_apps.load_apps(APPS_MANIFEST)
+    app = authentik_apps.find_app(apps, args.slug)
+    errors = authentik_apps.check_apps(apps, REPO_DIR)
+    if errors:
+        raise Fail("fix the manifest first:\n" + "\n".join(errors))
+    ctx = authentik_apps.Ctx(
+        repo=REPO_DIR, secrets_root=SECRETS_ROOT, audit_log=AUDIT_LOG, gh_repo=GH_REPO, dry_run=args.dry_run,
+        rotate=args.rotate_client_secret, idp_url=args.idp_url, service_url=args.service_url)
+    try:
+        return authentik_apps.onboard(ctx, app, apps)
+    except authentik_apps.Fail as exc:
+        raise Fail(str(exc)) from exc
 
 
 # ---------------------------------------------------------------- host side
@@ -1241,6 +1300,16 @@ def main(argv: list[str]) -> int:
     sub.add_parser("check").set_defaults(fn=cmd_check)
     p = sub.add_parser("rotate"); p.add_argument("name"); p.add_argument("--notify", action="store_true")
     p.set_defaults(fn=cmd_rotate)
+    app = sub.add_parser("app", help="service onboarding: OIDC applications and bot accounts").add_subparsers(
+        dest="app_cmd", required=True)
+    p = app.add_parser("render"); p.add_argument("--check", action="store_true"); p.set_defaults(fn=cmd_app_render)
+    app.add_parser("check").set_defaults(fn=cmd_app_check)
+    p = app.add_parser("onboard"); p.add_argument("slug")
+    p.add_argument("--dry-run", action="store_true", help="read-only: report what would change")
+    p.add_argument("--rotate-client-secret", action="store_true", help="regenerate the OIDC client id and secret")
+    p.add_argument("--idp-url", default=IDP_URL, help=argparse.SUPPRESS)
+    p.add_argument("--service-url", default="", help=argparse.SUPPRESS)
+    p.set_defaults(fn=cmd_app_onboard)
     p = sub.add_parser("revoke"); p.add_argument("name"); p.set_defaults(fn=cmd_revoke)
     p = sub.add_parser("delete"); p.add_argument("name"); p.set_defaults(fn=cmd_delete)
     p = sub.add_parser("list"); p.add_argument("--notify", action="store_true"); p.set_defaults(fn=cmd_simple("list"))

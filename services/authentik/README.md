@@ -101,18 +101,70 @@ application session solely to satisfy redirect validation.
 ## Adding an OIDC application
 
 1. Define `<app>-users` and, only when needed, `<app>-admins` groups.
-2. Add a numbered application blueprint containing the OIDC provider,
-   application, exact callback URI, `openid profile email groups` scopes,
-   policy binding, and logout flow.
-3. Add client id and secret names to Authentik's service contract and upload
-   the values through the normal secret workflow.
-4. Implement native authorization code with PKCE in the application. Use
+2. For an app Authentik can configure through the manifest, follow
+   "Onboarding a service" below. Pirate Radio and Grafana predate it and keep
+   their hand-written blueprints (30 and 60).
+3. Implement native authorization code with PKCE in the application. Use
    `(issuer, subject)` as identity and keep row authorization application-owned.
-5. Use the `homelab-authentik-app-integration` skill to coordinate the app,
+4. Use the `homelab-authentik-app-integration` skill to coordinate the app,
    provider, route, validation, and rollout changes.
 
 Do not add a proxy outpost or forward-auth path for an application that can use
 native OIDC.
+
+## Onboarding a service
+
+`scripts/authentik-sa app` is the one repeatable path for putting a service
+behind Authentik OIDC and giving it a bot account. The manifest is
+`oidc-apps.yaml`; it holds names, URLs and variable names, no values.
+
+```bash
+scripts/authentik-sa app render            # write blueprints/70-oidc-apps.yaml
+scripts/authentik-sa app check             # drift + service contract (CI runs this)
+scripts/authentik-sa app onboard homebox --dry-run
+scripts/authentik-sa app onboard homebox   # idempotent; safe to rerun
+```
+
+What each piece owns:
+
+- The **blueprint** (generated) creates or updates the provider, application,
+  logout flow and the group policy binding. Authentik has no admin API token by
+  design, so the blueprint is the reconcile path, the same as blueprints 30
+  and 60. The app is bound to one group; `check` fails an app without one.
+- `app onboard` runs on the bot box, reports each step as
+  `ok | would-create | created | would-update | updated | pending | blocked`,
+  and changes nothing on a rerun:
+  1. `blueprint`: the committed blueprint matches the manifest.
+  2. `client-credentials`: generates a client id and secret once into
+     `<secrets root>/service-onboarding/<slug>/oidc.env` (700 dir, 600 file),
+     then mirrors them to the four Actions secrets (Authentik's and the
+     service's). The box copy is the source of truth; if it is lost while the
+     Actions secrets exist the step blocks, and `--rotate-client-secret`
+     regenerates both.
+  3. `authentik-provider`: reads the OIDC discovery document and compares the
+     issuer. `pending` until the Authentik deploy applies the blueprint.
+  4. `service-oidc`: reads the service's own status. `pending` until the
+     service deploys with OIDC on.
+  5. `bot-account`: runs the service's adapter (`ADAPTERS` in
+     `scripts/lib/authentik_apps.py`). For Homebox it logs in with the stored
+     credential and checks it; if the bot is missing it needs one owner
+     credential in the environment (`HOMEBOX_OWNER_API_KEY`, or
+     `HOMEBOX_OWNER_EMAIL` and `HOMEBOX_OWNER_PASSWORD`), creates a
+     single-use 10-minute group invitation, registers the bot with it (which
+     works while open registration is off), verifies it is in the owner's group
+     and not a new one, and mints a long-lived API key. Keys within 30 days of
+     expiry are replaced and the old key is deleted.
+- `--dry-run` is read-only: `gh secret list`, discovery, status and a login
+  with the stored credential, never a write.
+- Output is the handoff: file paths and key names, never a value. Every change
+  is recorded in the audit log without values.
+
+To onboard another service: add an entry to `oidc-apps.yaml`, declare the
+client id and secret in the service's `ops.yaml` and `service-secrets.yaml`
+(and Authentik's), set `route_auth: authentik_oidc`, run `app render` and
+`scripts/generate-service-secret-workflow-env`, add an adapter if the service
+needs a bot account, then `app onboard <slug> --dry-run` followed by the real
+run. Improve the tool in place rather than working around it.
 
 ## Service accounts
 
