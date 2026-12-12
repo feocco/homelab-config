@@ -20,11 +20,12 @@ endpoints require a bearer token or an authenticated application session.
 
 ## Accounts
 
-Homebox requires registration for the first account. The tracked config keeps
-registration and local password login enabled. After creating the owner
-account, set `HBOX_OPTIONS_ALLOW_REGISTRATION=false` in
-`$HOME/homelab-private-config/macmini/homebox.env` if open registration is no
-longer wanted.
+Homebox requires registration for the first account. The owner account now
+exists, so the tracked config sets `HBOX_OPTIONS_ALLOW_REGISTRATION=false`
+to close open self-registration. Local password login stays enabled with
+`HBOX_OPTIONS_ALLOW_LOCAL_LOGIN=true`. With registration closed, the login
+page hides the register link and `POST /api/v1/users/register` returns 403
+unless the request carries a group invite token.
 
 ## Storage
 
