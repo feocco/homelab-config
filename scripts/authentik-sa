@@ -371,9 +371,10 @@ def render_blueprint(accounts: list[dict]) -> str:
 def render_workflow_block(accounts: list[dict], text: str) -> str:
     """Account choices plus the one SA_KEY line that reads only the chosen secret."""
     names = [a["name"] for a in accounts if not a["retired"]]
-    # GitHub Actions type: choice requires at least one option. When there are
-    # no dispatchable accounts, emit a placeholder that is not a valid sa-* name.
-    options = "".join(f"          - {n}\n" for n in names) or "          - none\n"
+    # GitHub Actions type: choice rejects any value not listed, and needs at least
+    # one option. "none" is always offered, for list, prune and delete, which do
+    # not act on the choice. It is not a valid sa-* name.
+    options = "".join(f"          - {n}\n" for n in [*names, "none"])
     block = BEGIN + "\n" + options + "          " + END
     pattern = re.compile(re.escape(BEGIN) + r".*?" + re.escape(END), re.S)
     if not pattern.search(text) or not re.search(r"^          SA_KEY: .*$", text, re.M):
@@ -811,14 +812,18 @@ def run_title(action: str, name: str, stamp: str) -> str:
     return f"authentik-sa {action} {name} {stamp}"
 
 
-def dispatch_run(action: str, name: str = "", stamp: str = "") -> tuple[str, bool]:
+def dispatch_run(action: str, name: str = "", stamp: str = "", target: str = "") -> tuple[str, bool]:
     """Dispatch host-apply on main, follow its own run, return (url, run succeeded)."""
-    # The account input is required by the workflow; list and prune ignore it.
-    name = name or next(a["name"] for a in load_accounts() if not a["retired"])
+    # The account input is required by the workflow; list, prune and delete ignore it.
+    # delete names its account in the free-text delete_account input instead, because the
+    # account choice only lists accounts still in the manifest.
+    name = name or "none"
     stamp = stamp or dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     title = run_title(action, name, stamp)
     cmd = ["gh", "workflow", "run", WORKFLOW_FILE, "-R", GH_REPO, "--ref", "main", "-f", f"action={action}",
            "-f", f"account={name}", "-f", f"stamp={stamp}"]
+    if target:
+        cmd += ["-f", f"delete_account={target}"]
     run(cmd)
     run_id = ""
     for _ in range(30):
@@ -836,8 +841,8 @@ def dispatch_run(action: str, name: str = "", stamp: str = "") -> tuple[str, boo
     return url, proc.returncode == 0
 
 
-def dispatch(action: str, name: str = "", stamp: str = "") -> str:
-    url, ok = dispatch_run(action, name, stamp)
+def dispatch(action: str, name: str = "", stamp: str = "", target: str = "") -> str:
+    url, ok = dispatch_run(action, name, stamp, target)
     if not ok:
         raise Fail(f"host-apply run failed: {url}")
     return url
@@ -1006,7 +1011,7 @@ def cmd_delete(args) -> int:
             f"{args.name} is still in the manifest; remove it from service-accounts.yaml, "
             "render, merge and deploy, then delete"
         )
-    url = dispatch("delete", args.name)
+    url = dispatch("delete", target=args.name)
     _drop_stored_secrets(args.name, "delete")
     audit(action="delete", account=args.name, run=url)
     print(f"authentik-sa delete: {args.name} ({url})")

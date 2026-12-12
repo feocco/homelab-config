@@ -227,8 +227,10 @@ object), take an Authentik Postgres backup, then run
 `scripts/authentik-sa delete <name>`. `delete` refuses if the name is still in
 the manifest, if the user is not a service account, or if it has groups or
 roles other than its own group. It emits `last_login` and recent event action
-names (no values) before deleting. When there are no dispatchable accounts,
-the workflow account choice is the placeholder `none`.
+names (no values) before deleting. The workflow account choice always offers
+`none`, which list, prune and delete use; delete passes the name in the free-text
+`delete_account` input, because the choice only lists accounts still in the
+manifest and GitHub rejects any other value.
 
 ## Backup, recovery, and upgrades
 
