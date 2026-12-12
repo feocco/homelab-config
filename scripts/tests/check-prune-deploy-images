@@ -639,4 +639,28 @@ else
   bad "container history: $hist"
 fi
 
+# Push without deploy: a push to main runs "Build local Caddy image" on macmini
+# before "Deploy changed services", and --changed skips caddy when nothing about
+# it changed, so no caddy prune runs. Whatever the build leaves behind then stays
+# until the next caddy deploy. The build itself must not leave the builder stage
+# behind, which needs BuildKit through the deploy DOCKER_CONFIG (see
+# check-deploy-guards). Assert the order this depends on: the build runs on every
+# push, ahead of the changed-services deploy, and caddy is only pruned by its own
+# deploy.
+wf="$ROOT/.github/workflows/deploy.yml"
+build_line="$(grep -n -- '- name: Build local Caddy image' "$wf" | cut -d: -f1 | tail -1)"
+changed_line="$(grep -n -- '- name: Deploy changed services' "$wf" | cut -d: -f1 | tail -1)"
+build_if="$(sed -n "$((build_line + 1))p" "$wf")"
+if [[ -n "$build_line" && -n "$changed_line" && "$build_line" -lt "$changed_line" ]] && grep -q "github.event_name == 'push'" <<<"$build_if"; then
+  ok "push path builds Caddy before the changed-services deploy"
+else
+  bad "push path Caddy build/deploy order changed; recheck the builder-leftover assumption"
+fi
+prune_calls="$(grep -cE 'prune-deploy-images" prune ' "$ROOT/scripts/homelab-deploy" || true)"
+if [[ "$prune_calls" == 1 ]] && awk '/^deploy_service\(\)/{inside=1} inside && /prune-deploy-images" prune /{found=1} inside && /^}/{inside=0} END{exit !found}' "$ROOT/scripts/homelab-deploy"; then
+  ok "prune runs only inside deploy_service, so a push that deploys no caddy runs no caddy prune"
+else
+  bad "prune call sites in homelab-deploy changed ($prune_calls prune calls)"
+fi
+
 exit "$fail"
