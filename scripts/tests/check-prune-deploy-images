@@ -181,6 +181,127 @@ open(f"{fx}/all_containers.txt", "w").write("c1\nc9\n")
 PY
 }
 
+build_caddy_real_history() {
+  rm -rf "$fx" "$tmp/state"
+  mkdir -p "$fx"
+  cat > "$tmp/svc/Dockerfile" <<'EOF'
+ARG CADDY_VERSION=2.11.9
+
+FROM caddy:${CADDY_VERSION}-builder-alpine AS builder
+RUN apt-get update && apt-get install -y ca-certificates curl
+RUN xcaddy build \
+    --with github.com/caddy-dns/cloudflare
+
+FROM caddy:${CADDY_VERSION}-alpine
+LABEL org.opencontainers.image.source=https://github.com/feocco/homelab-config
+COPY --from=builder /usr/bin/caddy /usr/bin/caddy
+EOF
+  python3 - "$fx" <<'PY'
+import json, sys
+fx = sys.argv[1]
+repo = "ghcr.io/feocco/homelab-caddy"
+tag = f"{repo}:2.11.9-cloudflare"
+config = {
+    "Labels": {"org.opencontainers.image.source": "https://github.com/feocco/homelab-config"},
+    "Entrypoint": ["caddy"],
+    "Cmd": ["caddy", "docker-proxy"],
+}
+def img(i, created, tags, digests=None, config=None, history=None):
+    raw = {"Id": f"sha256:{i}", "RepoTags": tags, "RepoDigests": digests or [],
+           "Created": created, "Size": 100}
+    if config is not None:
+        raw["Config"] = config
+    if history is not None:
+        raw["History"] = [{"CreatedBy": line} for line in history]
+    return raw
+none = ["<none>:<none>"]
+images = [
+    img("cadd", "2026-12-05T00:00:00Z", [tag], [f"{repo}@sha256:cadd"], config),
+    img("prev", "2026-12-02T00:00:00Z", none, config=config),
+    img("7e38b7e04b1b", "2026-12-04T00:00:00Z", none, history=[
+        "xcaddy build     --with github.com/caddy-dns/cloudflare",
+    ]),
+    img("genr", "2026-12-03T00:00:00Z", none, history=[
+        "apt-get update && apt-get install -y ca-certificates curl",
+    ]),
+]
+json.dump(images, open(f"{fx}/images.json", "w"))
+json.dump([{"Id": "c1", "Name": "/caddy", "Image": "sha256:cadd",
+            "State": {"Status": "running", "Health": {"Status": "healthy"}}}],
+          open(f"{fx}/containers.json", "w"))
+open(f"{fx}/service_containers.txt", "w").write("c1\n")
+open(f"{fx}/all_containers.txt", "w").write("c1\n")
+PY
+}
+
+build_shared_config() {
+  rm -rf "$fx" "$tmp/state"
+  rm -f "$tmp/svc/Dockerfile"
+  mkdir -p "$fx"
+  python3 - "$fx" <<'PY'
+import json, sys
+fx = sys.argv[1]
+config = {
+    "Labels": {"org.opencontainers.image.source": "https://github.com/feocco/homelab-config"},
+    "Entrypoint": ["app"],
+    "Cmd": ["app", "serve"],
+}
+def img(i, repo, created, tag=True, config=None):
+    raw = {"Id": f"sha256:{i}",
+           "RepoTags": [f"{repo}:latest"] if tag else ["<none>:<none>"],
+           "RepoDigests": [f"{repo}@sha256:{i}"] if tag else [],
+           "Created": created, "Size": 100}
+    if config is not None:
+        raw["Config"] = config
+    return raw
+images = [
+    img("acur", "ghcr.io/feocco/alpha-app", "2026-12-10T00:00:00Z", config=config),
+    img("aprev", "ghcr.io/feocco/alpha-app", "2026-12-08T00:00:00Z", config=config),
+    img("aold", "ghcr.io/feocco/alpha-app", "2026-12-01T00:00:00Z", config=config),
+    img("brun", "ghcr.io/feocco/beta-app", "2026-12-09T00:00:00Z", config=config),
+    img("broll", "ghcr.io/feocco/beta-app", "2026-12-07T00:00:00Z", tag=False, config=config),
+]
+def cont(cid, name, image):
+    return {"Id": cid, "Name": "/" + name, "Image": f"sha256:{image}",
+            "State": {"Status": "running", "Health": {"Status": "healthy"}}}
+json.dump(images, open(f"{fx}/images.json", "w"))
+json.dump([cont("c1", "alpha-app", "acur"), cont("c2", "beta-app", "brun")],
+          open(f"{fx}/containers.json", "w"))
+open(f"{fx}/service_containers.txt", "w").write("c1\n")
+open(f"{fx}/all_containers.txt", "w").write("c1\nc2\n")
+PY
+}
+
+build_parent_layer() {
+  rm -rf "$fx" "$tmp/state"
+  rm -f "$tmp/svc/Dockerfile"
+  mkdir -p "$fx"
+  python3 - "$fx" <<'PY'
+import json, sys
+fx = sys.argv[1]
+repo = "ghcr.io/feocco/homelab-caddy"
+tag = f"{repo}:2.11.9-cloudflare"
+def img(i, created, digest_only=False):
+    return {"Id": f"sha256:{i}", "RepoTags": [] if digest_only else [tag],
+            "RepoDigests": [f"{repo}@sha256:{i}"], "Created": created, "Size": 100}
+images = [
+    img("cadd", "2026-12-08T01:00:00Z"),
+    img("cnew", "2026-12-10T01:00:00Z"),
+    img("cold", "2026-12-01T01:00:00Z", digest_only=True),
+]
+images[2]["RmError"] = (
+    "Error response from daemon: conflict: unable to delete "
+    "(cannot be forced) - image has dependent child images"
+)
+json.dump(images, open(f"{fx}/images.json", "w"))
+json.dump([{"Id": "c1", "Name": "/caddy", "Image": "sha256:cadd",
+            "State": {"Status": "running", "Health": {"Status": "healthy"}}}],
+          open(f"{fx}/containers.json", "w"))
+open(f"{fx}/service_containers.txt", "w").write("c1\n")
+open(f"{fx}/all_containers.txt", "w").write("c1\n")
+PY
+}
+
 # Case 1: healthy deploy that pulled a new pirate-radio image (bbbb -> aaaa).
 build_fixture
 snapshot >/dev/null
@@ -327,5 +448,62 @@ if [[ -z "$(removed)" ]] && grep -q -F "DRY-RUN: would remove oldf" <<<"$out" &&
 else
   bad "caddy dry run removed '$(removed)'"; echo "$out"
 fi
+
+build_caddy_real_history
+snapshot_service caddy >/dev/null
+: > "$fx/removed.txt"
+out="$(prune_service caddy)"
+if [[ "$(removed)" == "7e38b7e04b1b " ]]; then
+  ok "builder history with continuation spaces is removed"
+else
+  bad "real history removed '$(removed)', expected '7e38b7e04b1b '"; echo "$out"
+fi
+grep -q "keep current: cadd" <<<"$out" && ok "real history keeps the running image" || { bad "real history dropped the running image"; echo "$out"; }
+grep -q "keep previous: prev" <<<"$out" && ok "real history keeps one previous image" || { bad "real history dropped the previous image"; echo "$out"; }
+if grep -q genr "$fx/removed.txt"; then
+  bad "generic apt-get run removed another build"; echo "$out"
+else
+  ok "generic apt-get run does not remove another build"
+fi
+
+build_shared_config
+snapshot_service alpha-app >/dev/null
+: > "$fx/removed.txt"
+out="$(prune_service alpha-app)"
+if [[ "$(removed)" == "aold " ]]; then
+  ok "shared config deploy removes only this service's older image"
+else
+  bad "shared config removed '$(removed)', expected 'aold '"; echo "$out"
+fi
+if grep -q broll "$fx/removed.txt"; then
+  bad "removed the other service's untagged rollback image"; echo "$out"
+else
+  ok "other service untagged rollback image kept"
+fi
+grep -q "keep current: acur" <<<"$out" && ok "shared config keeps the running image" || { bad "shared config dropped the running image"; echo "$out"; }
+grep -q "keep previous: aprev" <<<"$out" && ok "shared config keeps this service's previous image" || { bad "shared config dropped this service's previous image"; echo "$out"; }
+
+build_parent_layer
+snapshot_service caddy >/dev/null
+set_container_image c1 cnew
+: > "$fx/removed.txt"
+out="$(prune_service caddy)"
+if grep -q cold "$fx/removed.txt"; then
+  bad "removed an image docker refused as a parent layer"; echo "$out"
+else
+  ok "parent layer image was not removed"
+fi
+if grep -F "kept: parent of kept image" <<<"$out" | grep -q -F cold; then
+  ok "parent layer refusal is kept"
+else
+  bad "parent layer refusal was not kept"; echo "$out"
+fi
+if grep -F "docker refused" <<<"$out"; then
+  bad "parent layer refusal logged as skipped"; echo "$out"
+else
+  ok "parent layer refusal is not a skip"
+fi
+grep -q "keep current: cnew" <<<"$out" && ok "parent layer case keeps the running image" || { bad "parent layer case dropped the running image"; echo "$out"; }
+grep -q "keep previous: cadd" <<<"$out" && ok "parent layer case keeps the previous image" || { bad "parent layer case dropped the previous image"; echo "$out"; }
 
 exit "$fail"

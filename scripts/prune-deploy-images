@@ -265,7 +265,7 @@ def service_tokens_span_repo_name(service: str, repo: str) -> bool:
     return any(have[i:i + width] == want for i in range(len(have) - width + 1))
 
 
-def same_nonempty_config(a: Image, b: Image) -> bool:
+def _config_fields_match(a: Image, b: Image) -> bool:
     return (
         bool(a.labels)
         and bool(b.labels)
@@ -275,15 +275,41 @@ def same_nonempty_config(a: Image, b: Image) -> bool:
     )
 
 
-def repos_or_matching_current(img: Image, by_id: dict[str, Image], current_ids: set[str]) -> set[str]:
+def same_nonempty_config(a: Image, b: Image, blocking: list[Image] | None = None) -> bool:
+    if not _config_fields_match(a, b):
+        return False
+    for other in blocking or []:
+        if other.id != b.id and _config_fields_match(a, other):
+            return False
+    return True
+
+
+def repos_or_matching_current(
+    img: Image,
+    by_id: dict[str, Image],
+    current_ids: set[str],
+    blocking: list[Image] | None = None,
+) -> set[str]:
     if img.repos:
         return img.repos
     repos: set[str] = set()
     for cid in current_ids:
         current = by_id.get(cid)
-        if current is not None and same_nonempty_config(img, current):
+        if current is not None and same_nonempty_config(img, current, blocking):
             repos |= current.repos
     return repos
+
+
+def collapse_whitespace(text: str) -> str:
+    return " ".join(text.split())
+
+
+def is_generic_package_run(body: str) -> bool:
+    folded = body.lower()
+    if any(token in folded for token in ("xcaddy", "github.com", "caddy-dns")):
+        return False
+    first = folded.split(" ", 1)[0]
+    return first in {"apt-get", "apt", "apk", "yum", "dnf", "microdnf", "pacman"}
 
 
 def _dockerfile_lines(text: str) -> list[str]:
@@ -356,22 +382,31 @@ def nonfinal_runs_min_40(service_dir: str) -> list[str]:
             stages.append((_from_base(line), []))
             continue
         if stages and line.startswith("RUN "):
-            body = line[4:].strip()
+            body = collapse_whitespace(line[4:])
             if body:
                 stages[-1][1].append(body)
     markers: list[str] = []
     for _base, runs in stages[:-1]:
         for body in runs:
-            if len(body) >= 40:
+            if len(body) >= 40 and not is_generic_package_run(body):
                 markers.append(body)
     return markers
+
+
+def is_parent_layer_refusal(stderr: str) -> bool:
+    return "dependent child" in stderr.lower()
 
 
 def history_commands(image_id: str) -> list[str]:
     res = docker("history", "--no-trunc", "--format", "{{.CreatedBy}}", image_id)
     if res.returncode != 0 or not res.stdout.strip():
         return []
-    return [line for line in res.stdout.splitlines() if line]
+    lines = []
+    for line in res.stdout.splitlines():
+        collapsed = collapse_whitespace(line)
+        if collapsed:
+            lines.append(collapsed)
+    return lines
 
 
 def prune(args) -> int:
@@ -412,6 +447,13 @@ def prune(args) -> int:
         if before:
             rollback_ids.add(before)
 
+    blocking: list[Image] = []
+    for c in containers:
+        if c["Image"] in current_ids:
+            continue
+        other = by_id.get(c["Image"])
+        if other is not None:
+            blocking.append(other)
     markers = nonfinal_runs_min_40(args.service_dir)
     seen_history: dict[str, list[str]] = {}
 
@@ -437,7 +479,7 @@ def prune(args) -> int:
             candidates.append(img)
         elif dangling and recorded:
             candidates.append(img)
-        elif dangling and (repos_or_matching_current(img, by_id, current_ids) & owned_repos):
+        elif dangling and (repos_or_matching_current(img, by_id, current_ids, blocking) & owned_repos):
             candidates.append(img)
         elif untagged_history_has_nonfinal_run(img):
             candidates.append(img)
@@ -450,7 +492,7 @@ def prune(args) -> int:
         previous.add(rid)
     covered_repos: set[str] = set()
     for pid in previous:
-        covered_repos |= repos_or_matching_current(by_id[pid], by_id, current_ids)
+        covered_repos |= repos_or_matching_current(by_id[pid], by_id, current_ids, blocking)
     for repo in svc_repos:
         if repo in covered_repos:
             continue
@@ -460,14 +502,14 @@ def prune(args) -> int:
         older = [
             i for i in candidates
             if not untagged_history_has_nonfinal_run(i)
-            and repo in repos_or_matching_current(i, by_id, current_ids)
+            and repo in repos_or_matching_current(i, by_id, current_ids, blocking)
             and all(i.created < c.created for c in current_of_repo)
         ]
         older.sort(key=lambda i: i.created, reverse=True)
         if older:
             chosen = older[0]
             previous.add(chosen.id)
-            covered_repos |= repos_or_matching_current(chosen, by_id, current_ids)
+            covered_repos |= repos_or_matching_current(chosen, by_id, current_ids, blocking)
     for pid in previous:
         keep[pid] = "previous"
 
@@ -482,7 +524,7 @@ def prune(args) -> int:
             skipped.append((img, "local-only tag"))
             continue
         newer_than_current = False
-        for repo in repos_or_matching_current(img, by_id, current_ids) & svc_repos:
+        for repo in repos_or_matching_current(img, by_id, current_ids, blocking) & svc_repos:
             current_of_repo = [by_id[c] for c in current_ids if c in by_id and repo in by_id[c].repos]
             if current_of_repo and all(img.created > c.created for c in current_of_repo):
                 newer_than_current = True
@@ -497,11 +539,18 @@ def prune(args) -> int:
         if res.returncode == 0:
             removed.append(img)
             log(f"removed {img.label()}")
+        elif is_parent_layer_refusal(res.stderr):
+            keep[img.id] = "parent of kept image"
         else:
-            skipped.append((img, "docker refused: " + res.stderr.strip().splitlines()[-1][:160] if res.stderr.strip() else "docker refused"))
+            detail = res.stderr.strip().splitlines()[-1][:160] if res.stderr.strip() else "docker refused"
+            skipped.append((img, "docker refused: " + detail))
 
     for pid, why in keep.items():
-        if pid in by_id:
+        if pid not in by_id:
+            continue
+        if why == "parent of kept image":
+            log(f"kept: parent of kept image {by_id[pid].label()}")
+        else:
             log(f"keep {why}: {by_id[pid].label()}")
     for img, why in skipped:
         log(f"skip {img.label()}: {why}")
