@@ -243,7 +243,6 @@ sre.write_text(sre.read_text().rstrip() + """
       - ghcr.io/feocco/validator-demo:*
     source:
       repo: feocco/validator-demo
-      path_hint: /Users/feocco/code/validator-demo
     issue_repo: feocco/validator-demo
     deploy:
       path: services/validator-demo

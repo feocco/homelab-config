@@ -1,6 +1,6 @@
 ---
 name: homelab-service-scaffold
-description: "Use when Codex needs to scaffold a new Joe Feocco homelab Python service repo with docs, pyproject.toml, Docker, GHCR publishing, homelab.yaml deploy contract, env examples, package files, tests, and optional persistent state."
+description: "Use when Codex needs to scaffold a new homelab Python service repo with docs, pyproject.toml, Docker, GHCR publishing, env examples, package files, tests, and optional persistent state."
 ---
 
 # Homelab Service Scaffold
@@ -18,7 +18,7 @@ current Docker/GHCR/homelab-config workflow.
 python3 <path-to-this-skill>/scripts/scaffold_homelab_service.py \
   --name my-service \
   --description "Short service description" \
-  --output-dir /Users/feocco/code/my-service
+  --output-dir "$HOME/code/my-service"
 ```
 
 The generator lives in this skill's own `scripts/` directory; resolve the path
@@ -32,14 +32,14 @@ Useful flags:
 - `--with-home-assistant` to include Home Assistant env placeholders and
   `homelab-functions` dependency.
 - `--with-openai` to include `OPENAI_API_KEY` placeholder and dependency.
-- `--stateful` to add `data/.gitkeep`, state docs, and stateful contract fields.
+- `--stateful` to add `data/.gitkeep` and state docs.
 
 ## After Generation
 
 Validate the generated repo before handing it off:
 
 ```bash
-cd /Users/feocco/code/my-service
+cd "$HOME/code/my-service"
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -e '.[dev]'

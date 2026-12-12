@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Service-down alerts are investigated before the phone, with a 10 minute raw fallback."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+MONITOR = REPO / "services" / "homelab-monitor"
+RULES = MONITOR / "grafana" / "provisioning" / "alerting" / "rules.yml"
+POLICIES = MONITOR / "grafana" / "provisioning" / "alerting" / "policies.yml"
+CONTACTS = MONITOR / "grafana" / "provisioning" / "alerting" / "contact-points.yml"
+TEMPLATES = MONITOR / "grafana" / "provisioning" / "alerting" / "templates.yml"
+COMPOSE = MONITOR / "docker-compose.yml"
+MONITOR_ENV = MONITOR / ".env.config"
+SRE_ENV = REPO / "services" / "homelab-sre-agent" / ".env.config"
+
+AVAILABILITY = (
+    "homelab_http_probe_down",
+    "homelab_target_down",
+    "homelab_container_oom",
+    "homelab_container_restart",
+)
+LEFT_ALONE = ("homelab_cpu_pressure",)
+
+
+def rule_body(text: str, uid: str) -> str:
+    marker = f"uid: {uid}"
+    if marker not in text:
+        return ""
+    return text.split(marker, 1)[1].split("\n      - uid:", 1)[0]
+
+
+def main() -> int:
+    errors: list[str] = []
+    rules = RULES.read_text(encoding="utf-8")
+    for uid in AVAILABILITY:
+        body = rule_body(rules, uid)
+        if "investigate: availability" not in body:
+            errors.append(f"{uid} is missing the investigate label")
+        if f"rule_uid: {uid}" not in body:
+            errors.append(f"{uid} is missing its rule_uid label")
+    for uid in LEFT_ALONE:
+        if "investigate: availability" in rule_body(rules, uid):
+            errors.append(f"{uid} must keep paging immediately")
+
+    policies = POLICIES.read_text(encoding="utf-8")
+    root, _, routes = policies.partition("routes:")
+    if "receiver: homelab-phone" not in root:
+        errors.append("default receiver must stay homelab-phone")
+    investigate, _, fallback = routes.partition("receiver: homelab-phone-fallback")
+    if "receiver: homelab-investigate" not in investigate:
+        errors.append("availability alerts need the investigate route")
+    if "group_wait: 0s" not in investigate and "group_wait: 1s" not in investigate:
+        errors.append("investigate route must not wait")
+    if "continue: true" not in investigate:
+        errors.append("investigate route must continue to the fallback sibling")
+    if "group_wait: 10m" not in fallback:
+        errors.append("fallback route must wait 10m")
+    if "continue: false" not in fallback:
+        errors.append("fallback route must not continue to the parent receiver")
+
+    contacts = CONTACTS.read_text(encoding="utf-8")
+    if "name: homelab-investigate" not in contacts or "$__env{SRE_AVAILABILITY_ALERT_URL}" not in contacts:
+        errors.append("investigate contact point must post to the sre-agent availability URL")
+    fallback_contact = contacts.split("name: homelab-phone-fallback", 1)[-1]
+    if "name: homelab-phone-fallback" not in contacts or "$__env{HOMELAB_FUNCTIONS_NOTIFY_URL}" not in fallback_contact:
+        errors.append("fallback contact point must post to the phone webhook")
+    if "investigation unavailable" not in TEMPLATES.read_text(encoding="utf-8"):
+        errors.append("fallback template must say investigation unavailable")
+
+    compose = COMPOSE.read_text(encoding="utf-8")
+    if '127.0.0.1}:${PROMETHEUS_HTTP_PORT:-9090}:9090' not in compose:
+        errors.append("prometheus must publish on the host loopback for the investigator")
+    if "SRE_AVAILABILITY_ALERT_URL=http://host.docker.internal:8094/v1/alerts/availability" not in MONITOR_ENV.read_text(
+        encoding="utf-8"
+    ):
+        errors.append("monitor env must point Grafana at the availability webhook")
+    sre_env = SRE_ENV.read_text(encoding="utf-8")
+    if "PROMETHEUS_URL=http://host.docker.internal:9090" not in sre_env:
+        errors.append("sre-agent env must point at the loopback Prometheus")
+    if "AVAILABILITY_MODEL=grok-4.7" not in sre_env:
+        errors.append("availability model must stay grok-4.7")
+
+    if errors:
+        print("\n".join(errors))
+        return 1
+    print(f"availability alerts: ok ({len(AVAILABILITY)} investigated, cpu left immediate)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

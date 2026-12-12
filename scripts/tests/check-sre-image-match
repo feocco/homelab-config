@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+
+from __future__ import annotations
+
+import fnmatch
+import re
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+CATALOG = Path("services/homelab-sre-agent/config/services.yaml")
+SERVICE = re.compile(r"^  ([^:\s][^:]*):\s*$")
+IMAGE_LINE = re.compile(r"^    image:\s*(.+?)\s*$")
+ITEM = re.compile(r"^      - (.+?)\s*$")
+VAR_DEFAULT = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*:-(.+)\}$")
+
+
+def catalog_patterns(text: str) -> dict[str, list[str]]:
+    services: dict[str, list[str]] = {}
+    current = ""
+    in_images = False
+    for line in text.splitlines():
+        service = SERVICE.match(line)
+        if service:
+            current = service.group(1)
+            services[current] = []
+            in_images = False
+            continue
+        if not current:
+            continue
+        if line == "    images:":
+            in_images = True
+            continue
+        if in_images:
+            item = ITEM.match(line)
+            if item:
+                services[current].append(item.group(1).strip().strip("'\""))
+                continue
+            if line.startswith("    "):
+                in_images = False
+    return services
+
+
+def literal_image(value: str) -> str | None:
+    value = value.strip().strip("'\"")
+    default = VAR_DEFAULT.fullmatch(value)
+    if default:
+        value = default.group(1).strip()
+    if value.startswith("$"):
+        return None
+    return value
+
+
+def compose_images(text: str) -> list[str | None]:
+    found: list[str | None] = []
+    for line in text.splitlines():
+        match = IMAGE_LINE.match(line)
+        if match:
+            found.append(literal_image(match.group(1)))
+    return found
+
+
+def suggest(image: str) -> str:
+    name = image.split("@", 1)[0]
+    if ":" in name:
+        return name.rsplit(":", 1)[0] + ":*"
+    return name + "*"
+
+
+def problems(service: str, patterns: list[str], images: list[str | None]) -> list[str]:
+    found: list[str] = []
+    literals = [image for image in images if image]
+    if any(image is None for image in images):
+        found.append(
+            f"{service}: a compose image: value is not a literal reference. "
+            "Put the image in the compose default (${VAR:-image:tag}) so an SRE pattern can match it."
+        )
+    seen: set[str] = set()
+    for image in literals:
+        if image in seen:
+            continue
+        seen.add(image)
+        if not any(fnmatch.fnmatch(image, pattern) for pattern in patterns):
+            found.append(
+                f"{service}: compose image {image} matches no SRE images pattern. "
+                f"Add {suggest(image)} under images: in services/homelab-sre-agent/config/services.yaml."
+            )
+    for pattern in patterns:
+        if not any(fnmatch.fnmatch(image, pattern) for image in literals):
+            found.append(
+                f"{service}: SRE image pattern {pattern} matches no compose image. "
+                "Replace it with a glob of the image name (name:*) so a tag bump still matches."
+            )
+    return found
+
+
+def scan(root: Path) -> list[str]:
+    catalog = root / CATALOG
+    if not catalog.is_file():
+        return [f"missing {CATALOG}"]
+    found: list[str] = []
+    for service, patterns in catalog_patterns(catalog.read_text(encoding="utf-8")).items():
+        compose = root / "services" / service / "docker-compose.yml"
+        if not compose.is_file():
+            found.append(
+                f"{service}: SRE catalog entry has no services/{service}/docker-compose.yml. "
+                "Point the catalog at that compose file or remove the entry."
+            )
+            continue
+        found.extend(problems(service, patterns, compose_images(compose.read_text(encoding="utf-8"))))
+    return found
+
+
+def self_test() -> None:
+    old = "ghcr.io/goauthentik/server:2026.5.4"
+    current = "ghcr.io/goauthentik/server:2026.5.9@sha256:abc"
+    drifted = problems("authentik", [old, "postgres:16-alpine"], ["postgres:16-alpine", current, current])
+    assert any(old in item and "name:*" in item for item in drifted)
+    assert any(current in item and "ghcr.io/goauthentik/server:*" in item for item in drifted)
+    assert problems("authentik", ["ghcr.io/goauthentik/server:*", "postgres:16-alpine"], [current, "postgres:16-alpine"]) == []
+    assert suggest("bitnami/jmx-exporter@sha256:abc") == "bitnami/jmx-exporter*"
+    assert literal_image("${CADDY_IMAGE_REF:-ghcr.io/feocco/homelab-caddy:2.11.9-cloudflare}") == (
+        "ghcr.io/feocco/homelab-caddy:2.11.9-cloudflare"
+    )
+
+
+def main() -> int:
+    self_test()
+    root = REPO
+    if len(sys.argv) == 3 and sys.argv[1] == "--root":
+        root = Path(sys.argv[2]).resolve()
+    elif len(sys.argv) != 1:
+        print("Usage: scripts/tests/check-sre-image-match [--root DIR]", file=sys.stderr)
+        return 2
+    found = scan(root)
+    if found:
+        print("SRE image catalog does not match compose.", file=sys.stderr)
+        print("\n".join(found), file=sys.stderr)
+        return 1
+    print("SRE image patterns match compose images.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

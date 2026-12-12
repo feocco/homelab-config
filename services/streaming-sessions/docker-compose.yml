@@ -28,7 +28,7 @@ services:
       - .env
     volumes:
       - ./data:/app/data
-      - /Users/maclab/.codex:/host-codex:ro
+      - ${CODEX_HOST_DIR:-${HOME}/.codex}:/host-codex:ro
     logging:
       driver: local
       options:

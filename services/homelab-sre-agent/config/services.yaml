@@ -10,7 +10,6 @@ services:
       - ghcr.io/feocco/hello-nas:*
     source:
       repo: feocco/hello-nas
-      path_hint: /Users/feocco/code/hello-nas
     issue_repo: feocco/hello-nas
     deploy:
       path: services/hello-nas
@@ -30,7 +29,6 @@ services:
       - ghcr.io/feocco/plant-monitor:*
     source:
       repo: feocco/plant-monitor
-      path_hint: /Users/feocco/code/plant-monitor
     issue_repo: feocco/plant-monitor
     deploy:
       path: services/plant-monitor
@@ -50,7 +48,6 @@ services:
       - ghcr.io/feocco/homelab-functions:*
     source:
       repo: feocco/homelab-functions
-      path_hint: /Users/feocco/code/homelab-functions
     issue_repo: feocco/homelab-functions
     deploy:
       path: services/homelab-functions
@@ -70,7 +67,6 @@ services:
       - ghcr.io/feocco/hass-janitor:*
     source:
       repo: feocco/hass-janitor
-      path_hint: /Users/feocco/code/hass-janitor
     issue_repo: feocco/hass-janitor
     deploy:
       path: services/hass-janitor
@@ -90,7 +86,6 @@ services:
       - ghcr.io/feocco/homelab-log-watcher:*
     source:
       repo: feocco/homelab-log-watcher
-      path_hint: /Users/feocco/code/homelab-log-watcher
     issue_repo: feocco/homelab-log-watcher
     deploy:
       path: services/homelab-log-watcher
@@ -110,7 +105,6 @@ services:
       - ghcr.io/feocco/homelab-sre-agent:*
     source:
       repo: feocco/homelab-sre-agent
-      path_hint: /Users/feocco/code/homelab-sre-agent
     issue_repo: feocco/homelab-sre-agent
     deploy:
       path: services/homelab-sre-agent
@@ -127,10 +121,9 @@ services:
     containers:
       - caddy
     images:
-      - caddy:*
+      - ghcr.io/feocco/homelab-caddy:*
     source:
       repo: feocco/homelab-config
-      path_hint: /Users/feocco/code/homelab-config/services/caddy
     issue_repo: feocco/homelab-config
     deploy:
       path: services/caddy
@@ -149,7 +142,6 @@ services:
       - gethomepage/homepage:*
     source:
       repo: feocco/homelab-config
-      path_hint: /Users/feocco/code/homelab-config/services/homepage
     issue_repo: feocco/homelab-config
     deploy:
       path: services/homepage
@@ -176,7 +168,6 @@ services:
       - python:*
     source:
       repo: feocco/homelab-config
-      path_hint: /Users/feocco/code/homelab-config/services/homelab-monitor
     issue_repo: feocco/homelab-config
     deploy:
       path: services/homelab-monitor
@@ -195,7 +186,6 @@ services:
       - ghcr.io/netalertx/netalertx:*
     source:
       repo: feocco/homelab-config
-      path_hint: /Users/feocco/homelab-config/services/netalertx
     issue_repo: feocco/homelab-config
     deploy:
       path: services/netalertx
@@ -214,7 +204,6 @@ services:
       - ghcr.io/feocco/bedtime:*
     source:
       repo: feocco/bedtime
-      path_hint: /Users/feocco/code/bedtime
     issue_repo: feocco/homelab-config
     deploy:
       path: services/bedtime
@@ -234,7 +223,6 @@ services:
       - ghcr.io/sysadminsmedia/homebox:*
     source:
       repo: feocco/homelab-config
-      path_hint: /Users/feocco/code/homelab-config/services/homebox
     issue_repo: feocco/homelab-config
     deploy:
       path: services/homebox
@@ -257,7 +245,6 @@ services:
       - cloudflare/cloudflared:*
     source:
       repo: feocco/homelab-config
-      path_hint: /Users/feocco/code/homelab-config/services/mealie
     issue_repo: feocco/homelab-config
     deploy:
       path: services/mealie
@@ -276,7 +263,6 @@ services:
       - ghcr.io/feocco/mealie-planner:*
     source:
       repo: feocco/mealie-planner
-      path_hint: /Users/feocco/code/mealie-planner
     issue_repo: feocco/mealie-planner
     deploy:
       path: services/mealie-planner
@@ -296,7 +282,6 @@ services:
       - ghcr.io/feocco/instacart-history-service:*
     source:
       repo: feocco/instacart-history-service
-      path_hint: /Users/feocco/code/instacart-history-service
     issue_repo: feocco/instacart-history-service
     deploy:
       path: services/instacart-history-service
@@ -317,7 +302,6 @@ services:
       - ghcr.io/feocco/laundry-monitor:*
     source:
       repo: feocco/laundry-monitor
-      path_hint: /Users/feocco/code/laundry-monitor
     issue_repo: feocco/laundry-monitor
     deploy:
       path: services/laundry-monitor
@@ -339,7 +323,6 @@ services:
       - postgres:17-alpine
     source:
       repo: feocco/pirate-radio
-      path_hint: /Users/feocco/code/pirate-radio
     issue_repo: feocco/pirate-radio
     deploy:
       path: services/pirate-radio
@@ -358,11 +341,10 @@ services:
       - authentik-worker
       - authentik-postgres
     images:
-      - ghcr.io/goauthentik/server:2026.5.4
+      - ghcr.io/goauthentik/server:*
       - postgres:16-alpine
     source:
       repo: feocco/homelab-config
-      path_hint: /Users/feocco/code/homelab-config/services/authentik
     issue_repo: feocco/homelab-config
     deploy:
       path: services/authentik
@@ -379,9 +361,9 @@ services:
       - streaming-sessions-kafka
     images:
       - apache/kafka:*
+      - bitnami/jmx-exporter*
     source:
       repo: feocco/homelab-config
-      path_hint: /Users/feocco/code/homelab-config/services/streaming-sessions-kafka
     issue_repo: feocco/homelab-config
     deploy:
       path: services/streaming-sessions-kafka
@@ -400,7 +382,6 @@ services:
       - postgres:*
     source:
       repo: feocco/homelab-config
-      path_hint: /Users/feocco/code/homelab-config/services/streaming-sessions-postgres
     issue_repo: feocco/homelab-config
     deploy:
       path: services/streaming-sessions-postgres
@@ -421,7 +402,6 @@ services:
       - ghcr.io/feocco/streaming-sessions:*
     source:
       repo: feocco/streaming-sessions
-      path_hint: /Users/feocco/code/streaming-sessions
     issue_repo: feocco/streaming-sessions
     deploy:
       path: services/streaming-sessions
@@ -441,7 +421,6 @@ services:
       - ghcr.io/feocco/dartsnut-widgets-stockfish-evaluator:19c649ae1af9046d8c28b394ae8d7ea049e29b5a
     source:
       repo: feocco/dartsnut-widget-tools
-      path_hint: /Users/feocco/code/dartsnut-widget-tools
     issue_repo: feocco/dartsnut-widget-tools
     deploy:
       path: services/stockfish-evaluator

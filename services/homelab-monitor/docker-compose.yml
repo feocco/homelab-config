@@ -10,6 +10,8 @@ services:
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION_TIME:-30d}
       - --web.enable-lifecycle
+    ports:
+      - "${HOST_BIND_ADDR:-127.0.0.1}:${PROMETHEUS_HTTP_PORT:-9090}:9090"
     volumes:
       - ./prometheus:/etc/prometheus-config:ro
       - prometheus_data:/prometheus

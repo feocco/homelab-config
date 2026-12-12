@@ -16,3 +16,41 @@ templates:
       {{- end }}
       {{- end -}}
       {{- end }}
+
+      {{ define "homelab.phone.fallback.title" -}}
+      {{- $name := "service" -}}
+      {{- if .CommonLabels.service -}}
+      {{- $name = .CommonLabels.service -}}
+      {{- else if .CommonLabels.name -}}
+      {{- $name = .CommonLabels.name -}}
+      {{- else if .CommonLabels.job -}}
+      {{- $name = .CommonLabels.job -}}
+      {{- end -}}
+      {{- if eq .Status "resolved" -}}
+      Homelab: {{ $name }} is back
+      {{- else -}}
+      Homelab: {{ $name }} down
+      {{- end -}}
+      {{- end }}
+
+      {{ define "homelab.phone.fallback.message" -}}
+      {{- $name := "service" -}}
+      {{- if .CommonLabels.service -}}
+      {{- $name = .CommonLabels.service -}}
+      {{- else if .CommonLabels.name -}}
+      {{- $name = .CommonLabels.name -}}
+      {{- else if .CommonLabels.job -}}
+      {{- $name = .CommonLabels.job -}}
+      {{- end -}}
+      {{- if eq .Status "resolved" -}}
+      {{ $name }} is back.
+      {{- else -}}
+      {{- range .Alerts -}}
+      {{ $name }}: {{ .Annotations.summary }}
+      {{- if .Annotations.description }}
+      {{ .Annotations.description }}
+      {{- end }}
+      {{- end }}
+      investigation unavailable
+      {{- end -}}
+      {{- end }}

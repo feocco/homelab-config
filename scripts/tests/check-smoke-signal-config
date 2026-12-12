@@ -11,6 +11,7 @@ python3 - "${tmp_dir}/smoke-signal-targets.json" <<'PY'
 import json
 import pathlib
 import sys
+from urllib.parse import urlparse
 
 payload = json.loads(pathlib.Path(sys.argv[1]).read_text())
 
@@ -33,6 +34,20 @@ for service in ("plant-monitor", "hass-janitor", "homelab-sre-agent"):
 
 if "homelab-smoke-signal" in runtime:
     raise SystemExit("Smoke Signal should not monitor itself as a Mac runtime service")
+
+# nasfeo cannot open a Mac loopback, and a tailnet port is not implied.
+for service in ("stockfish-evaluator", "homelab-incident-worker"):
+    if service in runtime:
+        raise SystemExit(f"Unreachable Smoke Signal target should be omitted: {service} {runtime[service]['url']}")
+
+backup = runtime.get("homelab-backup")
+if not backup or not backup["url"].startswith("http://maclabs-mac-mini.taildf3445.ts.net:8108/"):
+    raise SystemExit(f"homelab-backup should keep its declared tailnet health URL: {backup}")
+
+for service, target in runtime.items():
+    host = urlparse(target["url"]).hostname
+    if host in {"127.0.0.1", "localhost", "::1"}:
+        raise SystemExit(f"Runtime target is loopback: {service} {target['url']}")
 PY
 
 if git -C "${REPO_DIR}" ls-files --error-unmatch services/homelab-functions/config/smoke-signal-targets.json >/dev/null 2>&1; then

@@ -10,3 +10,32 @@ policies:
     group_wait: 1m
     group_interval: 10m
     repeat_interval: 4h
+    routes:
+      # Availability alerts are investigated before the phone rings. The
+      # fallback waits 10 minutes and pages only if that notification never
+      # claimed the episode. continue on the first route reaches the fallback,
+      # not the parent receiver.
+      - receiver: homelab-investigate
+        matchers:
+          - investigate = availability
+        group_by:
+          - alertname
+          - service
+          - name
+          - instance
+        group_wait: 0s
+        group_interval: 10m
+        repeat_interval: 4h
+        continue: true
+      - receiver: homelab-phone-fallback
+        matchers:
+          - investigate = availability
+        group_by:
+          - alertname
+          - service
+          - name
+          - instance
+        group_wait: 10m
+        group_interval: 10m
+        repeat_interval: 4h
+        continue: false

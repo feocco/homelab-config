@@ -129,6 +129,7 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-secret-rendering offline
   run_check check-declared-secrets-set offline
   run_check check-service-rollout offline --offline
+  run_check check-port-env offline
   run_check check-validator-runner-python offline
   run_check check-tailscale-services offline
   run_check check-authentik-config offline
@@ -158,8 +159,11 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-verify offline
   run_check check-deploy-service-choices offline
   run_check check-stop-removed-services offline
+  run_check check-prune-deploy-images offline
   run_check check-tailnet-client-probe offline
   run_check check-blackbox-targets offline
+  run_check check-availability-alerts offline
+  run_check check-sre-image-match offline
   run_check check-api-credit-exporter offline
   run_check check-homelab-backup offline
   run_check check-backup-verify offline
@@ -167,6 +171,7 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-no-file-binds offline
   run_check check-sre-suppressions offline
   run_check check-identity-fingerprints offline
+  run_check check-no-home-paths offline
 fi
 
 if [[ "${SCOPE}" != "offline" ]]; then
