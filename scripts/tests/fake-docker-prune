@@ -27,6 +27,36 @@ print(json.dumps([i for i in json.load(open(f"{s}/images.json")) if i["Id"] in w
 PY
   exit 0
 fi
-if [[ "$1 $2" == "image rm" ]]; then echo "$3" >> "$S/removed.txt"; exit 0; fi
+if [[ "$1 $2" == "image rm" ]]; then
+  python3 - "$S" "$3" <<'PY'
+import json, sys
+state, image_id = sys.argv[1], sys.argv[2]
+for img in json.load(open(f"{state}/images.json")):
+    if img.get("Id") != image_id:
+        continue
+    err = img.get("RmError")
+    if err:
+        sys.stderr.write(str(err) + "\n")
+        sys.exit(1)
+    break
+with open(f"{state}/removed.txt", "a") as fh:
+    fh.write(image_id + "\n")
+PY
+  exit $?
+fi
+if [[ "$1" == "history" ]]; then
+  python3 - "$S" "${!#}" <<'PY'
+import json, sys
+state, image_id = sys.argv[1], sys.argv[2]
+for img in json.load(open(f"{state}/images.json")):
+    if img.get("Id") != image_id:
+        continue
+    for entry in img.get("History") or []:
+        created_by = entry.get("CreatedBy", "") if isinstance(entry, dict) else ""
+        print(created_by)
+    break
+PY
+  exit 0
+fi
 echo "fake docker: unhandled $*" >&2
 exit 1

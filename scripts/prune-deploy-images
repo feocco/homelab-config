@@ -6,16 +6,17 @@ Called by homelab-deploy after `compose up`. Two phases:
   snapshot  Before the pull: remember, per container of this service, the image
             the container runs now. That image becomes the rollback candidate.
   prune     After `compose up`: wait until every container of the service is
-            running (and healthy, where it has a healthcheck). Then, for each
-            image repository the service uses, keep the image each container
-            runs now plus one previous image, and remove older images of that
-            repository.
+            running (and healthy, where it has a healthcheck). Then keep the
+            image each container runs now. One previous runnable image per
+            owned repository is kept. Untagged rebuild leftovers of this
+            service are removed.
 
 Never removed:
   * an image any container uses (running or stopped),
   * an image with a local-only tag (a tag outside a registry, e.g.
     pirate-radio:local, or listed in config/local-only-image-tags.txt),
-  * an image with no repository at all (dangling; not attributable to a service),
+  * dangling images with no repository, when they cannot be attributed to
+    this service,
   * for a shared upstream repository (postgres, python, ...), an image that no
     earlier snapshot recorded for this service.
 
@@ -66,6 +67,12 @@ def is_registry_repo(repo: str) -> bool:
     return "/" in repo and ("." in first or ":" in first or first == "localhost")
 
 
+def _str_list(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return ["" if item is None else str(item) for item in value]
+
+
 def parse_time(value: str) -> datetime:
     value = value.strip()
     if value.endswith("Z"):
@@ -97,6 +104,17 @@ class Image:
         self.size: int = int(raw.get("Size") or 0)
         repos = {repo_of(t) for t in self.tags} | {repo_of(d) for d in self.digests}
         self.repos: set[str] = repos
+        config = raw.get("Config") or {}
+        if not isinstance(config, dict):
+            config = {}
+        labels = config.get("Labels") or {}
+        if not isinstance(labels, dict):
+            labels = {}
+        self.labels: dict[str, str] = {
+            str(key): "" if value is None else str(value) for key, value in labels.items()
+        }
+        self.entrypoint: list[str] = _str_list(config.get("Entrypoint"))
+        self.cmd: list[str] = _str_list(config.get("Cmd"))
 
     @property
     def short(self) -> str:
@@ -235,6 +253,162 @@ def wait_healthy(service_dir: str, timeout: int) -> tuple[bool, list[dict], str]
         time.sleep(5)
 
 
+def service_tokens_span_repo_name(service: str, repo: str) -> bool:
+    segment = repo.rsplit("/", 1)[-1]
+    if segment == service:
+        return True
+    want = service.split("-")
+    have = segment.split("-")
+    width = len(want)
+    if width > len(have):
+        return False
+    return any(have[i:i + width] == want for i in range(len(have) - width + 1))
+
+
+def _config_fields_match(a: Image, b: Image) -> bool:
+    return (
+        bool(a.labels)
+        and bool(b.labels)
+        and a.labels == b.labels
+        and a.entrypoint == b.entrypoint
+        and a.cmd == b.cmd
+    )
+
+
+def same_nonempty_config(a: Image, b: Image, blocking: list[Image] | None = None) -> bool:
+    if not _config_fields_match(a, b):
+        return False
+    for other in blocking or []:
+        if other.id != b.id and _config_fields_match(a, other):
+            return False
+    return True
+
+
+def repos_or_matching_current(
+    img: Image,
+    by_id: dict[str, Image],
+    current_ids: set[str],
+    blocking: list[Image] | None = None,
+) -> set[str]:
+    if img.repos:
+        return img.repos
+    repos: set[str] = set()
+    for cid in current_ids:
+        current = by_id.get(cid)
+        if current is not None and same_nonempty_config(img, current, blocking):
+            repos |= current.repos
+    return repos
+
+
+def collapse_whitespace(text: str) -> str:
+    return " ".join(text.split())
+
+
+def is_generic_package_run(body: str) -> bool:
+    folded = body.lower()
+    if any(token in folded for token in ("xcaddy", "github.com", "caddy-dns")):
+        return False
+    first = folded.split(" ", 1)[0]
+    return first in {"apt-get", "apt", "apk", "yum", "dnf", "microdnf", "pacman"}
+
+
+def _dockerfile_lines(text: str) -> list[str]:
+    logical: list[str] = []
+    parts: list[str] = []
+    for raw in text.splitlines():
+        piece = raw.strip()
+        continued = piece.endswith("\\")
+        if continued:
+            piece = piece[:-1].strip()
+        if piece:
+            parts.append(piece)
+        if continued:
+            continue
+        line = " ".join(parts)
+        parts = []
+        if line and not line.startswith("#"):
+            logical.append(line)
+    if parts:
+        line = " ".join(parts)
+        if line and not line.startswith("#"):
+            logical.append(line)
+    return logical
+
+
+def _apply_args(text: str, args: dict[str, str]) -> str:
+    for name in sorted(args, key=len, reverse=True):
+        value = args[name]
+        text = text.replace("${" + name + "}", value)
+        text = text.replace("$" + name, value)
+    return text
+
+
+def _record_arg(line: str, args: dict[str, str]) -> None:
+    rest = line[4:].strip()
+    if "=" not in rest:
+        return
+    name, value = rest.split("=", 1)
+    name = name.strip()
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        value = value[1:-1]
+    if name:
+        args[name] = value
+
+
+def _from_base(line: str) -> str:
+    base: list[str] = []
+    for tok in line.split()[1:]:
+        if tok.startswith("--platform="):
+            continue
+        if tok == "AS":
+            break
+        base.append(tok)
+    return base[0] if base else ""
+
+
+def nonfinal_runs_min_40(service_dir: str) -> list[str]:
+    path = Path(service_dir) / "Dockerfile"
+    if not path.is_file():
+        return []
+    args: dict[str, str] = {}
+    stages: list[tuple[str, list[str]]] = []
+    for line in _dockerfile_lines(path.read_text()):
+        line = _apply_args(line, args)
+        if line.startswith("ARG "):
+            _record_arg(line, args)
+            continue
+        if line.startswith("FROM ") or line == "FROM":
+            stages.append((_from_base(line), []))
+            continue
+        if stages and line.startswith("RUN "):
+            body = collapse_whitespace(line[4:])
+            if body:
+                stages[-1][1].append(body)
+    markers: list[str] = []
+    for _base, runs in stages[:-1]:
+        for body in runs:
+            if len(body) >= 40 and not is_generic_package_run(body):
+                markers.append(body)
+    return markers
+
+
+def is_parent_layer_refusal(stderr: str) -> bool:
+    return "dependent child" in stderr.lower()
+
+
+def history_commands(image_id: str) -> list[str]:
+    res = docker("history", "--no-trunc", "--format", "{{.CreatedBy}}", image_id)
+    if res.returncode != 0 or not res.stdout.strip():
+        return []
+    lines = []
+    for line in res.stdout.splitlines():
+        collapsed = collapse_whitespace(line)
+        if collapsed:
+            lines.append(collapsed)
+    return lines
+
+
 def prune(args) -> int:
     base_dir = Path(args.base_dir)
     protected = load_local_only_tags(base_dir)
@@ -261,11 +435,8 @@ def prune(args) -> int:
         if cid in by_id:
             svc_repos |= by_id[cid].repos
 
-    # A repository is this service's own when a path segment is the service
-    # name (ghcr.io/feocco/pirate-radio for pirate-radio). Any other repository
-    # (postgres, python, cloudflared, ...) can be shared with other services,
-    # so only images an earlier deploy recorded for this service count there.
-    shared_repos = {r for r in svc_repos if args.service not in r.split("/")}
+    owned_repos = {r for r in svc_repos if service_tokens_span_repo_name(args.service, r)}
+    shared_repos = {r for r in svc_repos if r not in owned_repos}
 
     history_ids: set[str] = set()
     rollback_ids: set[str] = set()
@@ -276,27 +447,52 @@ def prune(args) -> int:
         if before:
             rollback_ids.add(before)
 
+    blocking: list[Image] = []
+    for c in containers:
+        if c["Image"] in current_ids:
+            continue
+        other = by_id.get(c["Image"])
+        if other is not None:
+            blocking.append(other)
+    markers = nonfinal_runs_min_40(args.service_dir)
+    seen_history: dict[str, list[str]] = {}
+
+    def untagged_history_has_nonfinal_run(img: Image) -> bool:
+        if img.repos or not markers:
+            return False
+        if img.id not in seen_history:
+            seen_history[img.id] = history_commands(img.id)
+        return any(marker in line for line in seen_history[img.id] for marker in markers)
+
     keep: dict[str, str] = {}
     for cid in current_ids:
         keep[cid] = "current"
     candidates: list[Image] = []
     for img in images:
-        if img.id in current_ids or not (img.repos & svc_repos):
+        if img.id in current_ids:
             continue
-        if (img.repos & svc_repos) <= shared_repos and img.id not in history_ids and img.id not in rollback_ids:
-            continue
-        candidates.append(img)
+        recorded = img.id in history_ids or img.id in rollback_ids
+        shared_with_service = img.repos & svc_repos
+        only_shared = bool(shared_with_service) and shared_with_service <= shared_repos
+        dangling = not img.repos
+        if shared_with_service and (not only_shared or recorded):
+            candidates.append(img)
+        elif dangling and recorded:
+            candidates.append(img)
+        elif dangling and (repos_or_matching_current(img, by_id, current_ids, blocking) & owned_repos):
+            candidates.append(img)
+        elif untagged_history_has_nonfinal_run(img):
+            candidates.append(img)
 
-    # Previous = the image this service ran before this deploy when that
-    # changed. For each repository that has no such rollback image (a redeploy
-    # of the same image, or no snapshot), keep the newest candidate of that
-    # repository that is older than the image the service runs now from it.
-    # Compare within one repository: a service that also runs an older
-    # database image must not lose its previous app image.
-    previous: set[str] = {r for r in rollback_ids if r in by_id and r not in current_ids}
+    previous: set[str] = set()
+    for rid in rollback_ids:
+        img = by_id.get(rid)
+        if img is None or rid in current_ids or untagged_history_has_nonfinal_run(img):
+            continue
+        previous.add(rid)
     covered_repos: set[str] = set()
     for pid in previous:
-        covered_repos |= by_id[pid].repos
+        covered_repos |= repos_or_matching_current(by_id[pid], by_id, current_ids, blocking)
     for repo in svc_repos:
         if repo in covered_repos:
             continue
@@ -305,12 +501,15 @@ def prune(args) -> int:
             continue
         older = [
             i for i in candidates
-            if repo in i.repos and all(i.created < c.created for c in current_of_repo)
+            if not untagged_history_has_nonfinal_run(i)
+            and repo in repos_or_matching_current(i, by_id, current_ids, blocking)
+            and all(i.created < c.created for c in current_of_repo)
         ]
         older.sort(key=lambda i: i.created, reverse=True)
         if older:
-            previous.add(older[0].id)
-            covered_repos |= older[0].repos
+            chosen = older[0]
+            previous.add(chosen.id)
+            covered_repos |= repos_or_matching_current(chosen, by_id, current_ids, blocking)
     for pid in previous:
         keep[pid] = "previous"
 
@@ -324,11 +523,8 @@ def prune(args) -> int:
         if is_local_only(img, protected):
             skipped.append((img, "local-only tag"))
             continue
-        if not img.repos:
-            skipped.append((img, "no repository"))
-            continue
         newer_than_current = False
-        for repo in img.repos & svc_repos:
+        for repo in repos_or_matching_current(img, by_id, current_ids, blocking) & svc_repos:
             current_of_repo = [by_id[c] for c in current_ids if c in by_id and repo in by_id[c].repos]
             if current_of_repo and all(img.created > c.created for c in current_of_repo):
                 newer_than_current = True
@@ -343,11 +539,18 @@ def prune(args) -> int:
         if res.returncode == 0:
             removed.append(img)
             log(f"removed {img.label()}")
+        elif is_parent_layer_refusal(res.stderr):
+            keep[img.id] = "parent of kept image"
         else:
-            skipped.append((img, "docker refused: " + res.stderr.strip().splitlines()[-1][:160] if res.stderr.strip() else "docker refused"))
+            detail = res.stderr.strip().splitlines()[-1][:160] if res.stderr.strip() else "docker refused"
+            skipped.append((img, "docker refused: " + detail))
 
     for pid, why in keep.items():
-        if pid in by_id:
+        if pid not in by_id:
+            continue
+        if why == "parent of kept image":
+            log(f"kept: parent of kept image {by_id[pid].label()}")
+        else:
             log(f"keep {why}: {by_id[pid].label()}")
     for img, why in skipped:
         log(f"skip {img.label()}: {why}")
