@@ -21,9 +21,11 @@ Bot box side (needs gh; never prints a credential):
 Service onboarding (Authentik OIDC applications plus a bot account in the service):
   app render [--check]    write blueprints/70-oidc-apps.yaml from services/authentik/oidc-apps.yaml
   app check               render --check plus the service contract (ops.yaml, service-secrets.yaml, groups)
-  app onboard <slug> [--dry-run] [--rotate-client-secret]
+  app onboard <slug> [--dry-run] [--rotate-client-secret] [--until STEP] [--check-owner-identity]
                           idempotent: box credentials, Actions secrets, provider/service readiness,
-                          bot account; prints the handoff path, never a value
+                          owner-identity check, bot account; prints the handoff path, never a value
+  app host-apply --action owner-check|bot-invite|bot-finish --app SLUG
+                          Mac mini runner side (called by .github/workflows/service-onboarding.yml)
 Mac mini runner side (called by .github/workflows/authentik-service-accounts.yml):
   host-apply --action list|rotate|revoke|prune|delete [--account NAME] [--stamp STAMP]
   host-notify --title T --url RUN_URL [--log FILE] [--container NAME]
@@ -550,9 +552,19 @@ def cmd_app_onboard(args) -> int:
         raise Fail("fix the manifest first:\n" + "\n".join(errors))
     ctx = authentik_apps.Ctx(
         repo=REPO_DIR, secrets_root=SECRETS_ROOT, audit_log=AUDIT_LOG, gh_repo=GH_REPO, dry_run=args.dry_run,
-        rotate=args.rotate_client_secret, idp_url=args.idp_url, service_url=args.service_url)
+        rotate=args.rotate_client_secret, idp_url=args.idp_url, service_url=args.service_url,
+        until=args.until, check_identity=args.check_owner_identity,
+        poll=float(os.environ.get("ONBOARD_POLL_SECONDS", "2")))
     try:
         return authentik_apps.onboard(ctx, app, apps)
+    except authentik_apps.Fail as exc:
+        raise Fail(str(exc)) from exc
+
+
+def cmd_app_host_apply(args) -> int:
+    authentik_apps = apps_lib()
+    try:
+        return authentik_apps.host_apply(REPO_DIR, args.action, args.app, args.token_hash, args.bot_email, dict(os.environ))
     except authentik_apps.Fail as exc:
         raise Fail(str(exc)) from exc
 
@@ -1307,9 +1319,19 @@ def main(argv: list[str]) -> int:
     p = app.add_parser("onboard"); p.add_argument("slug")
     p.add_argument("--dry-run", action="store_true", help="read-only: report what would change")
     p.add_argument("--rotate-client-secret", action="store_true", help="regenerate the OIDC client id and secret")
+    p.add_argument("--until", default="", choices=["", "blueprint", "client-credentials", "authentik-provider",
+                   "service-oidc", "owner-identity", "bot-account"], help="stop after this step")
+    p.add_argument("--check-owner-identity", action="store_true",
+                   help="also run the read-only host job that compares owner emails (always runs on apply)")
     p.add_argument("--idp-url", default=IDP_URL, help=argparse.SUPPRESS)
     p.add_argument("--service-url", default="", help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_app_onboard)
+    p = app.add_parser("host-apply")
+    p.add_argument("--action", required=True, choices=["owner-check", "bot-invite", "bot-finish"])
+    p.add_argument("--app", required=True)
+    p.add_argument("--token-hash", default="")
+    p.add_argument("--bot-email", default="")
+    p.set_defaults(fn=cmd_app_host_apply)
     p = sub.add_parser("revoke"); p.add_argument("name"); p.set_defaults(fn=cmd_revoke)
     p = sub.add_parser("delete"); p.add_argument("name"); p.set_defaults(fn=cmd_delete)
     p = sub.add_parser("list"); p.add_argument("--notify", action="store_true"); p.set_defaults(fn=cmd_simple("list"))

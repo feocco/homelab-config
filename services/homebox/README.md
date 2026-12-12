@@ -63,6 +63,13 @@ bot box at `<secrets root>/service-onboarding/homebox/bot.env`
 with the password at `POST /api/v1/users/login`. The key lasts a year and is
 replaced automatically by a rerun inside its last 30 days.
 
+No owner credential is involved. A `service-onboarding` host job takes an online
+backup of the database to `services/homebox/.local/db-backups/` and inserts one
+single-use, 10-minute group invitation (hash only) for the sole owner's group;
+the bot registers through the normal API with it, then the invitation is
+deleted. Each write briefly stops and restarts the container (a few seconds). Undo: delete the bot user and its API key in Homebox, or restore the
+backup with the container stopped.
+
 ## Storage
 
 Homebox stores its SQLite database, uploaded files, and generated config under
@@ -76,4 +83,5 @@ rotating it invalidates issued API keys. Generate it with
 `openssl rand -base64 48`.
 
 Back up the whole `data/` directory while the container is stopped, or use a
-SQLite-safe backup method before copying the database.
+SQLite-safe backup method before copying the database. Bot onboarding keeps its
+pre-change copies in `.local/db-backups/` beside it (git-ignored, mode 600).

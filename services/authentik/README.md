@@ -145,17 +145,32 @@ What each piece owns:
      issuer. `pending` until the Authentik deploy applies the blueprint.
   4. `service-oidc`: reads the service's own status. `pending` until the
      service deploys with OIDC on.
-  5. `bot-account`: runs the service's adapter (`ADAPTERS` in
-     `scripts/lib/authentik_apps.py`). For Homebox it logs in with the stored
-     credential and checks it; if the bot is missing it needs one owner
-     credential in the environment (`HOMEBOX_OWNER_API_KEY`, or
-     `HOMEBOX_OWNER_EMAIL` and `HOMEBOX_OWNER_PASSWORD`), creates a
-     single-use 10-minute group invitation, registers the bot with it (which
-     works while open registration is off), verifies it is in the owner's group
-     and not a new one, and mints a long-lived API key. Keys within 30 days of
-     expiry are replaced and the old key is deleted.
+  5. `owner-identity`: a read-only host job compares the service's owner
+     email with the Authentik group members' emails, case-insensitively, and
+     blocks on a mismatch or an ambiguous owner. Only match, mismatch, ambiguous
+     or error reaches the public run log, never an address.
+  6. `bot-account`: runs the service's adapter (`ADAPTERS` in
+     `scripts/lib/authentik_apps.py`). It needs no owner credential. For
+     Homebox, a stored credential that works means nothing more to do (keys
+     within 30 days of expiry are replaced and the old key deleted). Otherwise
+     the box generates a random invitation token and sends only its SHA-256 to
+     the `service-onboarding` workflow on the Mac mini runner (main only), which
+     takes an online SQLite backup to
+     `services/homebox/.local/db-backups/homebox-<stamp>.db` (700/600, git-ignored),
+     picks the one group owned by the sole owner user (refusing if that is
+     ambiguous), and inserts one single-use, 10-minute invitation for it. Docker
+     on macOS does not share SQLite's WAL memory with the host, so the host job
+     runs `docker stop` and `docker start` on the service container (a few seconds,
+     plain docker, never compose) around each write. The
+     box registers the bot with `POST /api/v1/users/register`, signs in, mints
+     the API key, then a second host job deletes the invitation and verifies
+     the bot is a member of the owner's group. The token plaintext never leaves
+     the box. Rolling back: delete the bot user and its key in Homebox, or
+     restore the backup with the container stopped.
 - `--dry-run` is read-only: `gh secret list`, discovery, status and a login
-  with the stored credential, never a write.
+  with the stored credential, never a write. `--until <step>` stops after a step (before
+  the host jobs: `--until client-credentials`); `--check-owner-identity` also dispatches the
+  read-only identity job during a dry run.
 - Output is the handoff: file paths and key names, never a value. Every change
   is recorded in the audit log without values.
 
