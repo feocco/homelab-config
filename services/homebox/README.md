@@ -44,8 +44,10 @@ to the request host, which is the one redirect URI Authentik accepts.
   local account to that identity. The Homebox owner's email must therefore
   equal the owner's Authentik email, or the first OIDC login creates a second,
   empty group.
-- Local password login stays on (`HBOX_OPTIONS_ALLOW_LOCAL_LOGIN=true`) for
-  the API and scripts. Registration stays off.
+- Local password login stays on (`HBOX_OPTIONS_ALLOW_LOCAL_LOGIN=true`). It
+  authenticates against Homebox's own password store and bypasses Authentik
+  (no group policy, no OIDC), and is kept on purpose for the API and scripts,
+  which sign in with a password or use the bot's API key. Registration stays off.
 - `HBOX_OIDC_CLIENT_ID` and `HBOX_OIDC_CLIENT_SECRET` are Actions secrets.
   They are generated and published by `scripts/authentik-sa app onboard homebox`.
 - Homebox reads the provider's discovery document once at startup. Deploy

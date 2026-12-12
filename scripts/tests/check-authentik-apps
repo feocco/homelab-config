@@ -35,7 +35,8 @@ def check(cond: bool, msg: str) -> None:
 
 def make_tree(root: pathlib.Path) -> pathlib.Path:
     files = ["scripts/authentik-sa", "scripts/lib/authentik_apps.py", "service-secrets.yaml",
-             "services/authentik/oidc-apps.yaml", "services/authentik/ops.yaml", "services/homebox/ops.yaml"]
+             "services/authentik/oidc-apps.yaml", "services/authentik/ops.yaml", "services/homebox/ops.yaml",
+             "services/homebox/.env.config"]
     for rel in files:
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / rel, root / rel)
@@ -86,6 +87,14 @@ with tempfile.TemporaryDirectory() as tmp:
          "      - HOMEBOX_OIDC_CLIENT_ID\n", "", "authentik must declare HOMEBOX_OIDC_CLIENT_ID"),
         ("unknown bot adapter", "services/authentik/oidc-apps.yaml",
          "kind: homebox", "kind: nonesuch", "has no adapter"),
+        ("homebox group allow-list removed", "services/homebox/.env.config",
+         "HBOX_OIDC_ALLOWED_GROUPS=homelab-owners\n", "", "HBOX_OIDC_ALLOWED_GROUPS must be homelab-owners"),
+        ("homebox group allow-list widened", "services/homebox/.env.config",
+         "HBOX_OIDC_ALLOWED_GROUPS=homelab-owners", "HBOX_OIDC_ALLOWED_GROUPS=homelab-owners,pirate-radio-users",
+         "HBOX_OIDC_ALLOWED_GROUPS must be homelab-owners"),
+        ("homebox registration open", "services/homebox/.env.config",
+         "HBOX_OPTIONS_ALLOW_REGISTRATION=false", "HBOX_OPTIONS_ALLOW_REGISTRATION=true",
+         "HBOX_OPTIONS_ALLOW_REGISTRATION must be false"),
     ]
     for label, rel, old, new, expect in cases:
         root = make_tree(tmp / label.replace(" ", "-"))
@@ -133,6 +142,7 @@ class Homebox:
         self.oidc_enabled = True
         self.provider_up = True
         self.misroute = False
+        self.drop_register = False
         self.lock = threading.Lock()
 
     def q(self, sql, args=()):
@@ -197,6 +207,12 @@ def serve(state: Homebox):
                 if method == "POST" and path == "/api/v1/users/register":
                     b = self.body()
                     state.register_bodies.append(b)
+                    if state.drop_register:
+                        # Close without answering: the client gets RemoteDisconnected, an OSError
+                        # and not a Fail, after the invitation exists.
+                        state.drop_register = False
+                        self.close_connection = True
+                        return
                     digest = hashlib.sha256(b.get("token", "").encode()).digest()
                     rows = state.q("SELECT id, uses, expires_at, group_invitation_tokens FROM group_invitation_tokens WHERE token=?", (digest,))
                     if not rows:
@@ -260,6 +276,8 @@ elif args[:2] == ["workflow", "run"]:
     title = f"service-onboarding {inputs['action']} {inputs['app']} {inputs['stamp']}"
     (state / f"run-{n}.title").write_text(title)
     with open(state / "runs", "a") as h: h.write(inputs["action"] + "\\n")
+    if inputs["action"] == "bot-finish" and (state / "fail-finish").exists():
+        sys.exit(1)
     cmd = [sys.executable, os.environ["FAKE_GH_SCRIPT"], "app", "host-apply", "--action", inputs["action"], "--app", inputs["app"],
            "--token-hash", inputs.get("token_hash", ""), "--bot-email", inputs.get("bot_email", "")]
     proc = subprocess.run(cmd, capture_output=True, text=True)
@@ -550,6 +568,36 @@ with tempfile.TemporaryDirectory() as tmp:
     check(state.q("SELECT count(*) FROM group_invitation_tokens")[0][0] == 0, "invitation must be removed after a failed registration")
     check(runs()[-1] == "bot-finish", f"bot-finish must still run after a failure: {runs()[-3:]}")
     reset_bot()
+
+    # 4m2. An unexpected (non-Fail) exception mid-flow still runs bot-finish: the invitation is
+    # deleted and the container is started again.
+    reset_bot()
+    state.drop_register = True
+    proc = onboard()
+    state.drop_register = False
+    check(proc.returncode != 0 and "RemoteDisconnected" in proc.stderr,
+          f"a dropped registration connection must surface as RemoteDisconnected (OSError): {proc.returncode} {proc.stderr[-400:]}")
+    check(runs()[-1] == "bot-finish", f"bot-finish must run after an unexpected exception: {runs()[-3:]}")
+    check(state.q("SELECT count(*) FROM group_invitation_tokens")[0][0] == 0,
+          "invitation must be deleted after an unexpected exception")
+    check(docker_calls()[-1].startswith("start homebox") and not (gh_state / "stopped").exists(),
+          f"container must be running again after an unexpected exception: {docker_calls()[-2:]}")
+    reset_bot()
+
+    # 4m3. When bot-finish itself fails too, the original mid-flow error is still the one reported,
+    # and the cleanup failure is attached, not substituted.
+    reset_bot()
+    state.drop_register = True
+    (gh_state / "fail-finish").write_text("1")
+    proc = onboard()
+    state.drop_register = False
+    (gh_state / "fail-finish").unlink()
+    check(proc.returncode != 0 and "RemoteDisconnected" in proc.stderr,
+          f"the original OSError must still be reported when cleanup fails: {proc.returncode} {proc.stderr[-600:]}")
+    check("bot-finish cleanup also failed" in proc.stderr,
+          f"a failed cleanup must be reported alongside the original error: {proc.stderr[-600:]}")
+    reset_bot()
+    state.q("DELETE FROM group_invitation_tokens")
 
     # 4n. Lost box copy while Actions secrets exist: refuse to guess; --rotate-client-secret recovers.
     oidc_env.unlink()

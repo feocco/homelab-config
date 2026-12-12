@@ -102,32 +102,79 @@ inputs = workflow_on(deploy).get("workflow_dispatch", {}).get("inputs", {})
 if "canary" in inputs or "inputs.canary" in deploy_text or "--canary" in deploy_text:
     raise SystemExit("deploy.yml must not keep a canary bypass")
 
-def without_concurrency_groups(text: str) -> str:
-    # Other host jobs (service-onboarding.yml) share the deploy concurrency
-    # groups so they never overlap a deploy; naming the group is not deploying.
-    lines, in_concurrency = [], False
-    for line in text.splitlines():
-        stripped = line.strip()
-        indent = len(line) - len(line.lstrip())
-        if stripped == "concurrency:":
-            in_concurrency, block_indent = True, indent
-            lines.append(line)
-            continue
-        if in_concurrency and stripped and indent <= block_indent:
-            in_concurrency = False
-        if in_concurrency and stripped.startswith("group:"):
-            continue
-        lines.append(line)
-    return "\n".join(lines)
+DEPLOY_GROUPS = {"homelab-deploy-macmini", "homelab-deploy-nasfeo"}
 
 
-callers = sorted(
-    path.name
-    for path in WORKFLOWS.glob("*.yml")
-    if "homelab-deploy" in without_concurrency_groups(path.read_text()) or "require-main-ref" in path.read_text()
-)
+def allowed_group_mentions(text: str) -> int:
+    """Count 'homelab-deploy' mentions that are a real concurrency group value.
+
+    Only a workflow-level `concurrency` or a `jobs.<id>.concurrency` whose group is
+    exactly homelab-deploy-macmini or homelab-deploy-nasfeo counts. Sharing that
+    group (service-onboarding.yml) is not deploying. Anything else, including text
+    inside a `run: |` script, is still scanned. Unparseable YAML counts nothing,
+    so the plain text scan applies.
+    """
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return 0
+    if not isinstance(doc, dict):
+        return 0
+
+    def group_of(value: object) -> object:
+        return value.get("group") if isinstance(value, dict) else value
+
+    groups = [group_of(doc.get("concurrency"))]
+    jobs = doc.get("jobs")
+    if isinstance(jobs, dict):
+        groups += [group_of(job.get("concurrency")) for job in jobs.values() if isinstance(job, dict)]
+    return sum(g.count("homelab-deploy") for g in groups if isinstance(g, str) and g in DEPLOY_GROUPS)
+
+
+def is_deploy_entrypoint(text: str) -> bool:
+    return text.count("homelab-deploy") > allowed_group_mentions(text) or "require-main-ref" in text
+
+
+callers = sorted(path.name for path in WORKFLOWS.glob("*.yml") if is_deploy_entrypoint(path.read_text()))
 if callers != ["deploy.yml"]:
     raise SystemExit(f"host deploy entrypoints must be only deploy.yml, found {callers}")
+
+# Sharing a deploy concurrency group is allowed; a deploy call hidden under a
+# `concurrency:` line inside a run script is not.
+SHARED_GROUP = """
+jobs:
+  apply:
+    concurrency:
+      group: homelab-deploy-macmini
+      cancel-in-progress: false
+    steps:
+      - run: scripts/authentik-sa app host-apply
+"""
+HIDDEN_CALL = """
+jobs:
+  sneaky:
+    steps:
+      - shell: bash {0}
+        run: |
+          concurrency:
+            group: ; ./scripts/homelab-deploy --host macmini
+"""
+OTHER_GROUP_CALL = """
+jobs:
+  sneaky:
+    concurrency:
+      group: homelab-deploy-macmini
+    steps:
+      - run: ./scripts/homelab-deploy --host macmini
+"""
+if is_deploy_entrypoint(SHARED_GROUP):
+    raise SystemExit("a job that only shares a deploy concurrency group must not count as a deploy entrypoint")
+if not is_deploy_entrypoint(HIDDEN_CALL):
+    raise SystemExit("a homelab-deploy call inside a run script under a concurrency: line must be caught")
+if not is_deploy_entrypoint(OTHER_GROUP_CALL):
+    raise SystemExit("a homelab-deploy call beside a shared concurrency group must be caught")
+if not is_deploy_entrypoint((WORKFLOWS / "deploy.yml").read_text()):
+    raise SystemExit("deploy.yml must still count as the deploy entrypoint")
 
 printed = subprocess.run(
     [str(REPO / "scripts" / "redeploy-image"), "--host", "macmini", "plant-monitor", "--print"],

@@ -20,6 +20,7 @@ import pathlib
 import re
 import secrets
 import sqlite3
+import sys
 import subprocess
 import tempfile
 import time
@@ -317,6 +318,20 @@ def check_apps(apps: list[dict], repo: pathlib.Path) -> list[str]:
         for kind in ("CLIENT_ID", "CLIENT_SECRET"):
             if authentik_env(app, kind) not in secrets_manifest.get("authentik", []):
                 errors.append(f"{where}: service-secrets.yaml authentik must declare {authentik_env(app, kind)}")
+        env_config = repo / "services" / service / ".env.config"
+        if service == "homebox":
+            # Defense in depth behind the Authentik group binding: Homebox's own group
+            # allow-list must name the same group, and registration must stay closed.
+            values = {}
+            if env_config.exists():
+                for line in env_config.read_text().splitlines():
+                    key, sep, value = line.strip().partition("=")
+                    if sep and not key.startswith("#"):
+                        values[key.strip()] = value.strip()
+            if group and values.get("HBOX_OIDC_ALLOWED_GROUPS") != group:
+                errors.append(f"{where}: services/homebox/.env.config HBOX_OIDC_ALLOWED_GROUPS must be {group}")
+            if values.get("HBOX_OPTIONS_ALLOW_REGISTRATION") != "false":
+                errors.append(f"{where}: services/homebox/.env.config HBOX_OPTIONS_ALLOW_REGISTRATION must be false")
         bot = app.get("bot")
         if bot is not None:
             if not isinstance(bot, dict):
@@ -517,7 +532,6 @@ def step_service_oidc(ctx: Ctx, app: dict) -> None:
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$")
-STAMP_RE = re.compile(r"^\d{8}T\d{6}Z(-[0-9a-f]{4})?$")
 WORKFLOW_FILE = "service-onboarding.yml"
 MARKER = "authentik-sa "
 AUTHENTIK_CONTAINER = os.environ.get("AUTHENTIK_SERVER_CONTAINER", "authentik-server")
@@ -908,6 +922,10 @@ class HomeboxBot:
         token_hash = hashlib.sha256(plaintext.encode()).hexdigest()
         saved = {"HOMEBOX_URL": cfg["base_url"].rstrip("/"), "HOMEBOX_BOT_EMAIL": cfg["email"], "HOMEBOX_BOT_PASSWORD": password}
         write_env_file(self.path, ctx.secrets_root, saved)
+        # From the invitation dispatch on, bot-finish always runs (finally below), whatever fails.
+        invite: dict = {}
+        failure: BaseException | None = None
+        finish: dict = {}
         try:
             invite = dispatch_host(ctx, self.app, "bot-invite", token_hash=token_hash, bot_email=cfg["email"])[-1]
             result = invite.get("result")
@@ -916,15 +934,6 @@ class HomeboxBot:
                            f"delete that user in Homebox and rerun, or restore {self.path} ({invite['run']})")
             if result != "created":
                 raise Fail(f"host job refused to create the invitation: {result} ({invite['run']})")
-        except Fail:
-            # nothing was created, so leave the credential file as it was
-            if original:
-                write_env_file(self.path, ctx.secrets_root, original)
-            else:
-                self.path.unlink(missing_ok=True)
-            raise
-        failure = None
-        try:
             self.wait_ready()
             status, _ = http_json("POST", self.base + "/users/register", body={
                 "token": plaintext, "name": cfg["name"], "email": cfg["email"], "password": password})
@@ -934,10 +943,27 @@ class HomeboxBot:
             if not session:
                 raise Fail("the new bot could not sign in")
             self.mint_key(session, saved)
-        except Fail as exc:
+        except BaseException as exc:
             failure = exc
-        finish = dispatch_host(ctx, self.app, "bot-finish", token_hash=token_hash, bot_email=cfg["email"])[-1]
-        if failure:
+            if invite.get("result") != "created":
+                # The invitation was not created, so leave the credential file as it was.
+                if original:
+                    write_env_file(self.path, ctx.secrets_root, original)
+                else:
+                    self.path.unlink(missing_ok=True)
+        finally:
+            # The invitation must be deleted and the container restarted whatever went
+            # wrong mid-flow, including exceptions other than Fail (OSError, TimeoutError).
+            # A failed cleanup is reported but never replaces the original error.
+            try:
+                finish = dispatch_host(ctx, self.app, "bot-finish", token_hash=token_hash, bot_email=cfg["email"])[-1]
+            except BaseException as cleanup_exc:
+                if failure is None:
+                    raise
+                failure.add_note(f"bot-finish cleanup also failed: {type(cleanup_exc).__name__}: {cleanup_exc}")
+                print(f"authentik-sa: bot-finish cleanup also failed: {type(cleanup_exc).__name__}: {cleanup_exc}",
+                      file=sys.stderr)
+        if failure is not None:
             raise failure
         if finish.get("result") != "present":
             raise Fail(f"bot is not in the owner's group ({finish.get('result')}); inspect in Homebox ({finish['run']})")
