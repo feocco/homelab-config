@@ -34,6 +34,9 @@ from typing import Callable
 SLUG_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 GROUP_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+# Groups an OIDC app in the manifest may be bound to. Widening it is a reviewed change to this
+# constant (it needs Joe's yes: it decides who can sign in), not a manifest edit.
+ALLOWED_GROUPS = frozenset({"homelab-owners"})
 BLUEPRINT_NAME = "70-oidc-apps.yaml"
 IDP_URL = "https://auth.home.feocco.com"
 OWNERS_BLUEPRINT = "Homelab owner-only forward auth"
@@ -292,14 +295,21 @@ def check_apps(apps: list[dict], repo: pathlib.Path) -> list[str]:
             url = str(app.get(key, ""))
             if not url.startswith("https://") or "*" in url or not urllib.parse.urlparse(url).netloc:
                 errors.append(f"{where}: {key} must be an exact https URL without wildcards")
+        launch_host = urllib.parse.urlparse(str(app.get("launch_url", ""))).netloc.lower()
+        redirect_host = urllib.parse.urlparse(str(app.get("redirect_uri", ""))).netloc.lower()
+        if launch_host and redirect_host and launch_host != redirect_host:
+            errors.append(f"{where}: redirect_uri host {redirect_host!r} must equal the launch_url host {launch_host!r}")
         for key in ("client_id_env", "client_secret_env"):
             if not ENV_RE.match(str(app.get(key, ""))):
                 errors.append(f"{where}: {key} must be an UPPER_SNAKE env name")
         group = str(app.get("group", ""))
         if not GROUP_RE.match(group):
             errors.append(f"{where}: group is required (an app without a group binding admits every user)")
-        elif not re.search(rf"model: authentik_core.group\n\s+identifiers:\n\s+name: {re.escape(group)}\b", texts):
-            errors.append(f"{where}: group {group!r} is not defined in a blueprint")
+        else:
+            if group not in ALLOWED_GROUPS:
+                errors.append(f"{where}: group {group!r} is not in the allow-list {sorted(ALLOWED_GROUPS)}")
+            if not re.search(rf"model: authentik_core.group\n\s+identifiers:\n\s+name: {re.escape(group)}\b", texts):
+                errors.append(f"{where}: group {group!r} is not defined in a blueprint")
         service = str(app.get("service", ""))
         ops = repo / "services" / service / "ops.yaml"
         if not ops.exists():

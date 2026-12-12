@@ -131,6 +131,10 @@ What each piece owns:
   logout flow and the group policy binding. Authentik has no admin API token by
   design, so the blueprint is the reconcile path, the same as blueprints 30
   and 60. The app is bound to one group; `check` fails an app without one.
+  `check` also fails a group outside the allow-list (`ALLOWED_GROUPS` in
+  `scripts/lib/authentik_apps.py`, today only `homelab-owners`) and a
+  `redirect_uri` whose host differs from the `launch_url` host. Widening the
+  allow-list is a code change that needs Joe's yes.
 - `app onboard` runs on the bot box, reports each step as
   `ok | would-create | created | would-update | updated | pending | blocked`,
   and changes nothing on a rerun:
