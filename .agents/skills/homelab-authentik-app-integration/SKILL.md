@@ -61,6 +61,12 @@ code package is worthwhile.
 
 ## Provider Workflow
 
+Use `scripts/authentik-sa app` (see `services/authentik/README.md`,
+"Onboarding a service"). It renders the blueprint, checks the service contract,
+and runs the idempotent credential and bot-account steps. The numbered steps
+below are what it automates; do them by hand only for an app the manifest
+cannot describe, and then extend the tool.
+
 1. Add `<app>-users` and, when needed, `<app>-admins` groups to a mounted
    blueprint.
 2. Add `services/authentik/blueprints/<number>-<app>.yaml` with the OIDC

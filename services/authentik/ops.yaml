@@ -35,6 +35,8 @@ secrets:
   - GOOGLE_OAUTH_CLIENT_SECRET
   - PIRATE_RADIO_OIDC_CLIENT_ID
   - PIRATE_RADIO_OIDC_CLIENT_SECRET
+  - HOMEBOX_OIDC_CLIENT_ID
+  - HOMEBOX_OIDC_CLIENT_SECRET
 # Stores backed up nightly by homelab-backup. Format: sqlite:<path in service dir>
 # or postgres:<container>:<database>:<user>. See docs/storage-guide.md.
 storage:

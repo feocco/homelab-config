@@ -1,0 +1,71 @@
+name: Service onboarding
+run-name: service-onboarding ${{ inputs.action }} ${{ inputs.app }} ${{ inputs.stamp }}
+
+# Host-side steps of `scripts/authentik-sa app onboard` on the Mac mini: a
+# read-only owner-identity check, and the single-use invitation that lets the
+# onboarding tool register a service bot account through the service's own
+# registration endpoint (scripts/authentik-sa app host-apply). Dispatched from
+# the bot box. No secret enters this job: the invitation arrives as a SHA-256
+# hash of a random token the bot box keeps. Runs only on main. Major tier
+# (.github/risk-paths.yml: .github/workflows/**).
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: owner-check (read only), bot-invite or bot-finish
+        required: true
+        type: choice
+        options:
+          - owner-check
+          - bot-invite
+          - bot-finish
+      app:
+        description: App slug from services/authentik/oidc-apps.yaml
+        required: true
+        type: string
+      stamp:
+        description: Run id chosen by the dispatcher
+        required: true
+        type: string
+      token_hash:
+        description: SHA-256 hex of the invitation token (bot-invite and bot-finish)
+        required: false
+        type: string
+        default: ""
+      bot_email:
+        description: Bot email from the manifest (bot-invite and bot-finish)
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  host-apply:
+    name: Host apply
+    if: github.repository == 'feocco/homelab-config' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, macmini]
+    # Shares the Mac mini deploy job's concurrency group (deploy.yml,
+    # deploy-macmini) so onboarding never runs while a deploy is running, and
+    # the reverse. Never cancels a running deploy or onboarding job.
+    concurrency:
+      group: homelab-deploy-macmini
+      cancel-in-progress: false
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Apply
+        env:
+          ACTION: ${{ inputs.action }}
+          APP: ${{ inputs.app }}
+          TOKEN_HASH: ${{ inputs.token_hash }}
+          BOT_EMAIL: ${{ inputs.bot_email }}
+        run: |
+          ./scripts/authentik-sa app host-apply --action "${ACTION}" --app "${APP}" \
+            --token-hash "${TOKEN_HASH}" --bot-email "${BOT_EMAIL}"

@@ -1,0 +1,41 @@
+# Authentik OIDC applications and the bot account each service needs.
+# Managed by `scripts/authentik-sa app`; see services/authentik/README.md
+# ("Onboarding a service").
+#
+# This file is public. It holds names, URLs and variable names, never a value.
+# `scripts/authentik-sa app render` writes blueprints/70-oidc-apps.yaml from it
+# and `app check` fails CI on drift or on a broken service contract.
+#
+# Fields:
+#   slug              Authentik application slug and OIDC issuer path component
+#   name              display name in Authentik
+#   service           services/<service> that is the OIDC client
+#   launch_url        the app's https URL
+#   redirect_uri      exact callback URL (https, no wildcards)
+#   group             Authentik group allowed to use the app (bound by policy)
+#   client_id_env     env var the service reads for the client id
+#   client_secret_env env var the service reads for the client secret
+#   bot               optional: a dedicated machine account inside the service
+#     kind            adapter in scripts/lib/authentik_apps.py (homebox)
+#     base_url        https URL scripts call
+#     name, email     the bot's profile in the service
+#     store           directory under the secrets root holding the credential
+#     api_key_days    lifetime of the long-lived API key the bot receives
+version: 1
+defaults:
+  group: homelab-owners
+apps:
+  - slug: homebox
+    name: Homebox
+    service: homebox
+    launch_url: https://inventory.home.feocco.com
+    redirect_uri: https://inventory.home.feocco.com/api/v1/users/login/oidc/callback
+    client_id_env: HBOX_OIDC_CLIENT_ID
+    client_secret_env: HBOX_OIDC_CLIENT_SECRET
+    bot:
+      kind: homebox
+      base_url: https://inventory.home.feocco.com
+      name: Inventory Bot
+      email: inventory-bot@homebox.invalid
+      store: homebox
+      api_key_days: 365

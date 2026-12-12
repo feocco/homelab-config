@@ -109,6 +109,18 @@ for name, (host, marker) in markers.items():
     last = steps[-1]
     if "deploy-sha-guard record" not in last.get("run", "") or marker not in last["run"]:
         errors.append(f"{name}: last step must record the deployed commit in {marker}")
+# service-onboarding.yml runs host-side DB writes on the Mac mini, so it must
+# share the Mac mini deploy group: onboarding and deploys never overlap.
+onboarding = yaml.safe_load(open(sys.argv[1].replace("deploy.yml", "service-onboarding.yml"), encoding="utf-8"))
+deploy_group = (workflow["jobs"]["deploy-macmini"].get("concurrency") or {}).get("group")
+if "concurrency" in onboarding:
+    errors.append("service-onboarding.yml: concurrency must be on the host job, not the workflow")
+for name, job in onboarding["jobs"].items():
+    concurrency = job.get("concurrency") or {}
+    if concurrency.get("group") != deploy_group:
+        errors.append(f"service-onboarding.yml {name}: concurrency group must be {deploy_group}, the Mac mini deploy group")
+    if concurrency.get("cancel-in-progress") is not False:
+        errors.append(f"service-onboarding.yml {name}: cancel-in-progress must be false")
 if errors:
     print("\n".join(errors), file=sys.stderr)
     sys.exit(1)

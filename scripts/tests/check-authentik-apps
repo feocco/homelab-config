@@ -1,0 +1,664 @@
+#!/usr/bin/env python3
+"""Offline tests for scripts/authentik-sa app (service onboarding).
+
+Runs the real script. Repo checks use temp copies of the files they read. The
+onboarding tests run against a fake Homebox + Authentik discovery HTTP server
+(loopback) and a fake gh, and assert what a caller can observe: step states,
+requests the server saw, file modes, that a second run changes nothing, and that
+no credential value reaches output, argv or the audit log.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import uuid
+import datetime as dt
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+failures: list[str] = []
+
+
+def check(cond: bool, msg: str) -> None:
+    if not cond:
+        failures.append(msg)
+
+
+def make_tree(root: pathlib.Path) -> pathlib.Path:
+    files = ["scripts/authentik-sa", "scripts/lib/authentik_apps.py", "service-secrets.yaml",
+             "services/authentik/oidc-apps.yaml", "services/authentik/ops.yaml", "services/homebox/ops.yaml",
+             "services/homebox/.env.config"]
+    for rel in files:
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO / rel, root / rel)
+    shutil.copytree(REPO / "services/authentik/blueprints", root / "services/authentik/blueprints")
+    return root
+
+
+def sa(root: pathlib.Path, *args: str, env: dict | None = None):
+    return subprocess.run([sys.executable, str(root / "scripts/authentik-sa"), *args], capture_output=True,
+                          text=True, env={**os.environ, **(env or {})})
+
+
+def edit(path: pathlib.Path, old: str, new: str) -> None:
+    text = path.read_text()
+    assert old in text, (path, old)
+    path.write_text(text.replace(old, new, 1))
+
+
+# 1. The committed repo is rendered and satisfies the contract.
+proc = subprocess.run([sys.executable, str(REPO / "scripts/authentik-sa"), "app", "check"], capture_output=True, text=True)
+check(proc.returncode == 0, f"repo app check failed: {proc.stderr.strip()}")
+
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = pathlib.Path(tmp)
+
+    # 2. Drift in the generated blueprint fails render --check; render repairs it.
+    root = make_tree(tmp / "drift")
+    bp = root / "services/authentik/blueprints/70-oidc-apps.yaml"
+    edit(bp, "matching_mode: strict", "matching_mode: regex")
+    proc = sa(root, "app", "render", "--check")
+    check(proc.returncode != 0 and "stale" in proc.stderr, "edited blueprint 70 should fail render --check")
+    check(sa(root, "app", "render").returncode == 0 and sa(root, "app", "render", "--check").returncode == 0,
+          "render should repair blueprint 70")
+
+    # 3. Contract violations each fail with a specific message.
+    cases = [
+        ("redirect over http", "services/authentik/oidc-apps.yaml",
+         "redirect_uri: https://inventory", "redirect_uri: http://inventory", "exact https URL"),
+        ("wildcard redirect", "services/authentik/oidc-apps.yaml",
+         "login/oidc/callback", "login/*", "without wildcards"),
+        ("unknown group", "services/authentik/oidc-apps.yaml",
+         "group: homelab-owners\napps:", "group: nobody\napps:", "not defined in a blueprint"),
+        ("route not oidc", "services/homebox/ops.yaml",
+         "route_auth: authentik_oidc", "route_auth: tailnet_open", "route_auth must be authentik_oidc"),
+        ("service secret undeclared", "service-secrets.yaml",
+         "      - HBOX_OIDC_CLIENT_SECRET\n", "", "must declare HBOX_OIDC_CLIENT_SECRET"),
+        ("authentik secret undeclared", "service-secrets.yaml",
+         "      - HOMEBOX_OIDC_CLIENT_ID\n", "", "authentik must declare HOMEBOX_OIDC_CLIENT_ID"),
+        ("unknown bot adapter", "services/authentik/oidc-apps.yaml",
+         "kind: homebox", "kind: nonesuch", "has no adapter"),
+        ("homebox group allow-list removed", "services/homebox/.env.config",
+         "HBOX_OIDC_ALLOWED_GROUPS=homelab-owners\n", "", "HBOX_OIDC_ALLOWED_GROUPS must be homelab-owners"),
+        ("homebox group allow-list widened", "services/homebox/.env.config",
+         "HBOX_OIDC_ALLOWED_GROUPS=homelab-owners", "HBOX_OIDC_ALLOWED_GROUPS=homelab-owners,pirate-radio-users",
+         "HBOX_OIDC_ALLOWED_GROUPS must be homelab-owners"),
+        ("homebox registration open", "services/homebox/.env.config",
+         "HBOX_OPTIONS_ALLOW_REGISTRATION=false", "HBOX_OPTIONS_ALLOW_REGISTRATION=true",
+         "HBOX_OPTIONS_ALLOW_REGISTRATION must be false"),
+    ]
+    for label, rel, old, new, expect in cases:
+        root = make_tree(tmp / label.replace(" ", "-"))
+        edit(root / rel, old, new)
+        sa(root, "app", "render")
+        proc = sa(root, "app", "check")
+        check(proc.returncode != 0 and expect in proc.stderr, f"{label}: expected {expect!r}, got {proc.stderr.strip()[:300]!r}")
+
+# 4. Onboarding against fakes: a fake Homebox over a real SQLite file, a fake gh that runs the
+#    real host-apply against that file, and a fake docker for the Authentik email lookup.
+
+DDL = """
+CREATE TABLE users (id uuid PRIMARY KEY, name text, email text, default_group_id uuid);
+CREATE TABLE groups (id uuid PRIMARY KEY, name text);
+CREATE TABLE user_groups (role text NOT NULL DEFAULT 'user', user_id uuid NOT NULL, group_id uuid NOT NULL);
+CREATE TABLE group_invitation_tokens (id uuid PRIMARY KEY, created_at datetime, updated_at datetime, token blob UNIQUE,
+  expires_at datetime, uses integer DEFAULT 0, group_invitation_tokens uuid);
+"""
+
+
+def make_db(path: pathlib.Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path)
+    con.executescript(DDL)
+    gid, uid = str(uuid.uuid4()), str(uuid.uuid4())
+    con.execute("INSERT INTO groups VALUES (?, 'Home')", (gid,))
+    con.execute("INSERT INTO users VALUES (?, 'Owner', 'Owner@Example.Test', ?)", (uid, gid))
+    con.execute("INSERT INTO user_groups VALUES ('owner', ?, ?)", (uid, gid))
+    con.commit()
+    con.close()
+    return gid, uid
+
+
+class Homebox:
+    """Just enough of Homebox v0.27: registration is closed unless a valid invitation token is presented."""
+
+    def __init__(self, db: pathlib.Path):
+        self.db = db
+        self.port = 0
+        self.passwords: dict[str, str] = {}
+        self.sessions: dict[str, str] = {}
+        self.keys: dict[str, dict] = {}
+        self.log: list[tuple[str, str]] = []
+        self.register_bodies: list[dict] = []
+        self.oidc_enabled = True
+        self.provider_up = True
+        self.misroute = False
+        self.drop_register = False
+        self.lock = threading.Lock()
+
+    def q(self, sql, args=()):
+        con = sqlite3.connect(self.db, timeout=10)
+        try:
+            rows = con.execute(sql, args).fetchall()
+            con.commit()
+            return rows
+        finally:
+            con.close()
+
+    def user_for(self, auth: str):
+        token = auth.removeprefix("Bearer ")
+        email = self.sessions.get(token) or (self.keys.get(token) or {}).get("user")
+        if not email:
+            return None
+        rows = self.q("SELECT id, name, email, default_group_id FROM users WHERE lower(email)=lower(?)", (email,))
+        return rows[0] if rows else None
+
+
+def serve(state: Homebox):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def reply(self, code, body=None):
+            raw = json.dumps(body).encode() if body is not None else b""
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def body(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            return json.loads(self.rfile.read(n)) if n else {}
+
+        def handle_any(self, method):
+            with state.lock:
+                path = self.path.split("?")[0]
+                state.log.append((method, path))
+                auth = self.headers.get("Authorization", "")
+                me = state.user_for(auth) if auth else None
+                if method == "GET" and path == "/api/v1/status":
+                    return self.reply(200, {"healthy": True, "allowRegistration": False,
+                                            "oidc": {"enabled": state.oidc_enabled, "allowLocal": True}})
+                if method == "GET" and path == "/application/o/homebox/.well-known/openid-configuration":
+                    if not state.provider_up:
+                        return self.reply(404, {})
+                    return self.reply(200, {"issuer": f"http://127.0.0.1:{state.port}/application/o/homebox/"})
+                if method == "POST" and path == "/api/v1/users/login":
+                    b = self.body()
+                    if state.passwords.get(b.get("username")) != b.get("password") or not b.get("password"):
+                        return self.reply(401, {"error": "Unauthorized"})
+                    tok = "sess-" + uuid.uuid4().hex
+                    state.sessions[tok] = b["username"]
+                    return self.reply(200, {"token": "Bearer " + tok, "expiresAt": "2099-01-01T00:00:00Z"})
+                if method == "GET" and path == "/api/v1/users/self":
+                    if not me:
+                        return self.reply(401, {})
+                    return self.reply(200, {"item": {"id": me[0], "name": me[1], "email": me[2], "defaultGroupId": me[3]}})
+                if method == "POST" and path == "/api/v1/users/register":
+                    b = self.body()
+                    state.register_bodies.append(b)
+                    if state.drop_register:
+                        # Close without answering: the client gets RemoteDisconnected, an OSError
+                        # and not a Fail, after the invitation exists.
+                        state.drop_register = False
+                        self.close_connection = True
+                        return
+                    digest = hashlib.sha256(b.get("token", "").encode()).digest()
+                    rows = state.q("SELECT id, uses, expires_at, group_invitation_tokens FROM group_invitation_tokens WHERE token=?", (digest,))
+                    if not rows:
+                        return self.reply(403, {"error": "user registration disabled"})
+                    inv_id, uses, expires_at, group = rows[0]
+                    if uses < 1 or dt.datetime.fromisoformat(expires_at) < dt.datetime.now(dt.timezone.utc):
+                        return self.reply(500, {"error": "invitation expired or used up"})
+                    if state.misroute:
+                        group = str(uuid.uuid4())
+                        state.q("INSERT INTO groups VALUES (?, 'Stray')", (group,))
+                    uid = str(uuid.uuid4())
+                    state.q("UPDATE group_invitation_tokens SET uses = uses - 1 WHERE id=?", (inv_id,))
+                    state.q("INSERT INTO users VALUES (?, ?, ?, ?)", (uid, b["name"], b["email"], group))
+                    state.q("INSERT INTO user_groups VALUES ('user', ?, ?)", (uid, group))
+                    state.passwords[b["email"]] = b["password"]
+                    return self.reply(204)
+                if method == "POST" and path == "/api/v1/users/self/api-keys":
+                    if not me or not auth.startswith("Bearer sess-"):
+                        return self.reply(401, {})
+                    b = self.body()
+                    kid, tok = str(uuid.uuid4()), "key-" + uuid.uuid4().hex
+                    state.keys[tok] = {"id": kid, "user": me[2], "exp": b.get("expiresAt")}
+                    return self.reply(201, {"id": kid, "token": tok, "expiresAt": b.get("expiresAt")})
+                if method == "DELETE" and path.startswith("/api/v1/users/self/api-keys/"):
+                    kid = path.rsplit("/", 1)[1]
+                    for tok in [t for t, k in state.keys.items() if k["id"] == kid]:
+                        del state.keys[tok]
+                    return self.reply(204)
+                return self.reply(404, {})
+
+        def do_GET(self):
+            self.handle_any("GET")
+
+        def do_POST(self):
+            self.handle_any("POST")
+
+        def do_DELETE(self):
+            self.handle_any("DELETE")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    state.port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+FAKE_GH = """#!/usr/bin/env python3
+import hashlib, json, os, pathlib, subprocess, sys
+state = pathlib.Path(os.environ["FAKE_GH_STATE"])
+args = sys.argv[1:]
+if args[:2] == ["secret", "list"]:
+    f = state / "names"
+    print(f.read_text(), end="") if f.exists() else None
+elif args[:2] == ["secret", "set"]:
+    value = sys.stdin.read()
+    with open(state / "names", "a") as h: h.write(args[2] + "\\n")
+    with open(state / "sets", "a") as h: h.write(args[2] + " " + hashlib.sha256(value.encode()).hexdigest() + "\\n")
+    with open(state / "argv", "a") as h: h.write(" ".join(args) + "\\n")
+elif args[:2] == ["workflow", "run"]:
+    inputs = dict(a.split("=", 1) for a in args if "=" in a and not a.startswith("-"))
+    n = len(list(state.glob("run-*.title"))) + 1000
+    title = f"service-onboarding {inputs['action']} {inputs['app']} {inputs['stamp']}"
+    (state / f"run-{n}.title").write_text(title)
+    with open(state / "runs", "a") as h: h.write(inputs["action"] + "\\n")
+    if inputs["action"] == "bot-finish" and (state / "fail-finish").exists():
+        sys.exit(1)
+    cmd = [sys.executable, os.environ["FAKE_GH_SCRIPT"], "app", "host-apply", "--action", inputs["action"], "--app", inputs["app"],
+           "--token-hash", inputs.get("token_hash", ""), "--bot-email", inputs.get("bot_email", "")]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    (state / f"run-{n}.log").write_text("".join("host-apply\\tApply\\t2026-12-12T12:00:00Z " + l + "\\n" for l in (proc.stdout + proc.stderr).splitlines()))
+    (state / f"run-{n}.rc").write_text(str(proc.returncode))
+    # snapshot invitation rows right after the host job, as the server would see them
+    import sqlite3
+    con = sqlite3.connect(os.environ["FAKE_DB"])
+    rows = con.execute("SELECT uses, expires_at FROM group_invitation_tokens").fetchall()
+    with open(state / "invites", "a") as h: h.write(inputs["action"] + " " + json.dumps(rows) + "\\n")
+elif args[:2] == ["run", "list"]:
+    print(json.dumps([{"databaseId": int(p.stem.split("-")[1]), "displayTitle": p.read_text()} for p in state.glob("run-*.title")]))
+elif args[:2] == ["run", "watch"]:
+    sys.exit(int((state / f"run-{args[2]}.rc").read_text()))
+elif args[:2] == ["run", "view"]:
+    print((state / f"run-{args[2]}.log").read_text(), end="")
+else:
+    sys.exit(2)
+"""
+
+FAKE_DOCKER = """#!/usr/bin/env python3
+import os, pathlib, sqlite3, sys
+state = pathlib.Path(os.environ["FAKE_GH_STATE"])
+def log(line):
+    with open(state / "docker_calls", "a") as h: h.write(line + "\\n")
+if sys.argv[1:2] == ["inspect"]:
+    print("true" if not (state / "stopped").exists() else "false")
+elif sys.argv[1:2] == ["stop"]:
+    (state / "stopped").write_text("1"); log("stop " + sys.argv[-1])
+elif sys.argv[1:2] == ["start"]:
+    rows = sqlite3.connect(os.environ["FAKE_DB"]).execute("SELECT count(*) FROM group_invitation_tokens").fetchone()[0]
+    (state / "stopped").unlink(); log(f"start {sys.argv[-1]} invites_at_start={rows}")
+elif sys.argv[1:2] == ["exec"] and "ak" in sys.argv:
+    print("some ak shell banner")
+    print("AK_EMAILS=" + pathlib.Path(os.environ["FAKE_GH_STATE"], "ak_emails").read_text().strip())
+else:
+    sys.exit(2)
+"""
+
+
+def sha(path: pathlib.Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def kv(path: pathlib.Path) -> dict:
+    return dict(l.split("=", 1) for l in path.read_text().splitlines())
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = pathlib.Path(tmp)
+    runtime = tmp / "runtime"
+    db = runtime / "services/homebox/data/homebox.db"
+    group, owner_id = make_db(db)
+    state = Homebox(db)
+    server = serve(state)
+    url = f"http://127.0.0.1:{state.port}"
+    gh_state = tmp / "gh"
+    gh_state.mkdir()
+    (gh_state / "ak_emails").write_text("owner@example.test,other@example.test")
+    (tmp / "bin").mkdir()
+    for name, body in (("gh", FAKE_GH), ("docker", FAKE_DOCKER)):
+        (tmp / "bin" / name).write_text(body)
+        (tmp / "bin" / name).chmod(0o755)
+    secrets_root = tmp / "secrets"
+    audit = tmp / "audit.jsonl"
+    script = REPO / "scripts/authentik-sa"
+    env = {"PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "FAKE_GH_STATE": str(gh_state), "FAKE_GH_SCRIPT": str(script),
+           "FAKE_DB": str(db), "HOMELAB_RUNTIME_BASE": str(runtime), "ONBOARD_POLL_SECONDS": "0.05",
+           "AUTHENTIK_SA_SECRETS_ROOT": str(secrets_root), "AUTHENTIK_SA_AUDIT_LOG": str(audit),
+           "AUTHENTIK_SA_GH_REPO": "example/repo"}
+    common = ("--idp-url", url, "--service-url", url)
+    transcripts: list[str] = []
+
+    def onboard(*extra: str):
+        proc = subprocess.run([sys.executable, str(script), "app", "onboard", "homebox", *common, *extra],
+                              capture_output=True, text=True, env={**os.environ, **env})
+        transcripts.append(proc.stdout + proc.stderr)
+        return proc
+
+    def posts() -> list[str]:
+        return [p for m, p in state.log if m in ("POST", "DELETE") and p != "/api/v1/users/login"]
+
+    def docker_calls() -> list[str]:
+        f = gh_state / "docker_calls"
+        return f.read_text().splitlines() if f.exists() else []
+
+    def runs() -> list[str]:
+        f = gh_state / "runs"
+        return f.read_text().split() if f.exists() else []
+
+    def states(out: str) -> dict[str, str]:
+        rows = {}
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and line.startswith("  ") and parts[0] in (
+                    "blueprint", "client-credentials", "authentik-provider", "service-oidc", "bot-account", "owner-identity"):
+                rows[parts[0]] = parts[1]
+        return rows
+
+    def reset_bot():
+        for email in ("inventory-bot@homebox.invalid",):
+            for (uid,) in state.q("SELECT id FROM users WHERE lower(email)=?", (email,)):
+                state.q("DELETE FROM user_groups WHERE user_id=?", (uid,))
+                state.q("DELETE FROM users WHERE id=?", (uid,))
+        state.q("DELETE FROM group_invitation_tokens")
+        state.passwords.pop("inventory-bot@homebox.invalid", None)
+        (secrets_root / "service-onboarding/homebox/bot.env").unlink(missing_ok=True)
+
+    oidc_env = secrets_root / "service-onboarding/homebox/oidc.env"
+    bot_env = secrets_root / "service-onboarding/homebox/bot.env"
+    backups = runtime / "services/homebox/.local/db-backups"
+    leaks: list[str] = []
+
+    # 4a. Dry run on a clean box changes nothing and says what it would do.
+    db_before = sha(db)
+    proc = onboard("--dry-run")
+    s = states(proc.stdout)
+    check(proc.returncode == 0, f"dry run should exit 0: {proc.stdout} {proc.stderr}")
+    check(s.get("blueprint") == "ok" and s.get("client-credentials") == "would-create", f"dry run states: {s}")
+    check(s.get("owner-identity") == "would-check" and s.get("bot-account") == "would-create", f"dry run bot states: {s}")
+    check(not secrets_root.exists(), "dry run must not create the secrets root")
+    check(not (gh_state / "sets").exists() and runs() == [], "dry run must not set secrets or dispatch host jobs")
+    check(posts() == [] and sha(db) == db_before and not backups.exists(), "dry run must not touch Homebox or its DB")
+
+    # 4b. --until stops after client credentials, before any bot work.
+    proc = onboard("--until", "client-credentials")
+    s = states(proc.stdout)
+    check(proc.returncode == 0 and s == {"blueprint": "ok", "client-credentials": "created"}, f"--until states: {s} {proc.stderr}")
+    check(oidc_env.exists() and stat.S_IMODE(oidc_env.stat().st_mode) == 0o600, "oidc.env must be mode 600")
+    check(stat.S_IMODE(oidc_env.parent.stat().st_mode) == 0o700, "oidc dir must be mode 700")
+    check(not bot_env.exists() and runs() == [] and sha(db) == db_before, "--until client-credentials must not start the bot step")
+    values = kv(oidc_env)
+    sets = dict(l.split() for l in (gh_state / "sets").read_text().splitlines())
+    check(set(sets) == {"AUTHENTIK__HOMEBOX_OIDC_CLIENT_ID", "AUTHENTIK__HOMEBOX_OIDC_CLIENT_SECRET",
+                        "HOMEBOX__HBOX_OIDC_CLIENT_ID", "HOMEBOX__HBOX_OIDC_CLIENT_SECRET"}, f"secret names: {sorted(sets)}")
+    check(sets["AUTHENTIK__HOMEBOX_OIDC_CLIENT_SECRET"] == hashlib.sha256(values["OIDC_CLIENT_SECRET"].encode()).hexdigest()
+          == sets["HOMEBOX__HBOX_OIDC_CLIENT_SECRET"], "both sides must receive the box copy's client secret")
+    check(values["OIDC_CLIENT_SECRET"] not in (gh_state / "argv").read_text(), "secret value must not appear in gh argv")
+    leaks.append(values["OIDC_CLIENT_SECRET"])
+
+    # 4c. Fixture realism: registration is closed without an invitation token.
+    code = subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", "POST", "-H", "Content-Type: application/json",
+                           "-d", '{"name":"x","email":"x@example.test","password":"pw123456","token":"nope"}',
+                           url + "/api/v1/users/register"], capture_output=True, text=True).stdout
+    check(code == "403", f"fake Homebox should refuse registration without a valid token, got {code}")
+    state.log.clear()
+    state.register_bodies.clear()
+
+    # 4d. Identity mismatch blocks before any invitation or backup exists.
+    (gh_state / "ak_emails").write_text("someone-else@example.test")
+    proc = onboard()
+    check(proc.returncode == 1 and states(proc.stdout).get("owner-identity") == "blocked", f"mismatch must block: {proc.stdout}")
+    check(runs() == ["owner-check"] and sha(db) == db_before and not backups.exists() and not bot_env.exists(),
+          f"mismatch must stop after the read-only check: {runs()}")
+    check("someone-else" not in proc.stdout + proc.stderr and "owner@example" not in proc.stdout.lower(), "emails must not be printed")
+    (gh_state / "ak_emails").write_text("owner@example.test,other@example.test")
+
+    # 4e. A second owner makes the group ambiguous: refuse, change nothing.
+    other = str(uuid.uuid4())
+    state.q("INSERT INTO users VALUES (?, 'Second', 'second@example.test', ?)", (other, group))
+    state.q("INSERT INTO user_groups VALUES ('owner', ?, ?)", (other, group))
+    db_mid = sha(db)
+    proc = onboard()
+    check(proc.returncode == 1 and states(proc.stdout).get("owner-identity") == "blocked" and "cannot pick the owner group" in proc.stdout,
+          f"ambiguous owners must block: {proc.stdout}")
+    check(sha(db) == db_mid and not backups.exists(), "ambiguous owners must leave the DB alone")
+    state.q("DELETE FROM user_groups WHERE user_id=?", (other,))
+    state.q("DELETE FROM users WHERE id=?", (other,))
+    db_before = sha(db)
+
+    # 4f. A bot that already exists in another group is refused, not adopted or duplicated.
+    stray = str(uuid.uuid4())
+    state.q("INSERT INTO groups VALUES (?, 'Stray')", (stray,))
+    state.q("INSERT INTO users VALUES (?, 'Inventory Bot', 'inventory-bot@homebox.invalid', ?)", (str(uuid.uuid4()), stray))
+    proc = onboard()
+    check(proc.returncode != 0 and "bot-wrong-group" in proc.stderr and not bot_env.exists(), f"wrong-group bot must be refused: {proc.stdout} {proc.stderr}")
+    check(not backups.exists() and state.q("SELECT count(*) FROM group_invitation_tokens")[0][0] == 0, "wrong-group refusal must not back up or invite")
+    state.q("DELETE FROM users WHERE lower(email)='inventory-bot@homebox.invalid'")
+    state.q("DELETE FROM groups WHERE id=?", (stray,))
+    (gh_state / "runs").unlink()
+
+    check(docker_calls() == [], f"read-only and refused runs must not stop the container: {docker_calls()}")
+
+    # 4g. Happy path: backup, single-use short invitation, official registration, key, invitation removed.
+    proc = onboard()
+    s = states(proc.stdout)
+    check(proc.returncode == 0 and s.get("owner-identity") == "ok" and s.get("bot-account") == "created",
+          f"bot should be created: {proc.stdout} {proc.stderr}")
+    check(runs() == ["owner-check", "bot-invite", "bot-finish"], f"host job sequence: {runs()}")
+    check(docker_calls() == ["stop homebox", "start homebox invites_at_start=1", "stop homebox", "start homebox invites_at_start=0"],
+          f"the container must be stopped around each DB write and restarted after it: {docker_calls()}")
+    check(not (gh_state / "stopped").exists(), "container must be running again")
+    snaps = [l.split(" ", 1) for l in (gh_state / "invites").read_text().splitlines()]
+    after_invite = json.loads([r for a, r in snaps if a == "bot-invite"][-1])
+    check(len(after_invite) == 1 and after_invite[0][0] == 1, f"exactly one single-use invitation expected: {after_invite}")
+    exp = dt.datetime.fromisoformat(after_invite[0][1])
+    check(dt.timedelta(0) < exp - dt.datetime.now(dt.timezone.utc) <= dt.timedelta(minutes=11), f"invitation must expire within 11 minutes: {exp}")
+    check(json.loads([r for a, r in snaps if a == "bot-finish"][-1]) == [], "invitation must be gone after bot-finish")
+    files = sorted(backups.glob("homebox-*.db")) if backups.exists() else []
+    check(len(files) == 1 and stat.S_IMODE(files[0].stat().st_mode) == 0o600, f"one 600 backup expected: {files}")
+    if files:
+        bk = sqlite3.connect(files[0])
+        check(bk.execute("PRAGMA integrity_check").fetchone()[0] == "ok", "backup integrity")
+        check(bk.execute("SELECT count(*) FROM users").fetchone()[0] == 1, "backup must predate the bot")
+        bk.close()
+    check(stat.S_IMODE(backups.stat().st_mode) == 0o700, "backup dir must be 700")
+    bot = kv(bot_env)
+    check(stat.S_IMODE(bot_env.stat().st_mode) == 0o600, "bot.env must be mode 600")
+    check({"HOMEBOX_URL", "HOMEBOX_BOT_EMAIL", "HOMEBOX_BOT_PASSWORD", "HOMEBOX_BOT_API_KEY"} <= set(bot), f"bot.env keys: {sorted(bot)}")
+    row = state.q("SELECT u.default_group_id, g.role FROM users u JOIN user_groups g ON g.user_id=u.id WHERE lower(u.email)=?",
+                  (bot["HOMEBOX_BOT_EMAIL"],))
+    check(row == [(group, "user")], f"bot must be a non-owner member of the owner's group: {row}")
+    check(state.q("SELECT count(*) FROM users")[0][0] == 2 and state.q("SELECT count(*) FROM groups")[0][0] == 1,
+          "no second group or extra user may be created")
+    check(bot["HOMEBOX_BOT_API_KEY"] in state.keys, "stored API key must be live on the server")
+    check(len(state.register_bodies) == 1 and state.register_bodies[0]["email"] == bot["HOMEBOX_BOT_EMAIL"], "one registration through the API")
+    invite_plain = state.register_bodies[0]["token"]
+    leaks += [bot["HOMEBOX_BOT_PASSWORD"], bot["HOMEBOX_BOT_API_KEY"], invite_plain]
+
+    # 4h. Idempotence: a rerun and a dry run change nothing, dispatch nothing, and leave file hashes alone.
+    before = {p: sha(p) for p in (oidc_env, bot_env)}
+    db_done, runs_done, sets_done = sha(db), len(runs()), (gh_state / "sets").read_text()
+    state.log.clear()
+    for extra in ((), ("--dry-run",), ("--dry-run", "--check-owner-identity")):
+        proc = onboard(*extra)
+        s = states(proc.stdout)
+        check(proc.returncode == 0, f"rerun {extra} should exit 0: {proc.stdout} {proc.stderr}")
+        check(s.get("client-credentials") == "ok" and s.get("bot-account") == "ok", f"rerun {extra} states: {s}")
+        check(s.get("authentik-provider") == "ok" and s.get("service-oidc") == "ok", f"rerun {extra} readiness: {s}")
+    check(posts() == [], f"rerun must not POST/DELETE: {posts()}")
+    check({p: sha(p) for p in before} == before and sha(db) == db_done, "rerun must not rewrite credential files or the DB")
+    check(len(runs()) == runs_done and len(docker_calls()) == 4, "rerun must not dispatch host jobs or touch the container")
+    check((gh_state / "sets").read_text() == sets_done, "rerun must not set Actions secrets again")
+
+    # 4i. Readiness is pending, not failed, before the deploys.
+    state.provider_up, state.oidc_enabled = False, False
+    proc = onboard("--dry-run")
+    s = states(proc.stdout)
+    check(proc.returncode == 0 and s.get("authentik-provider") == "pending" and s.get("service-oidc") == "pending", f"pre-deploy readiness: {s}")
+    state.provider_up, state.oidc_enabled = True, True
+
+    # 4j. A key near expiry is replaced; the old one is deleted; the password stays; no host job needed.
+    old_key = bot["HOMEBOX_BOT_API_KEY"]
+    bot_env.write_text(bot_env.read_text().replace(bot["HOMEBOX_BOT_API_KEY_EXPIRES"], "2020-01-01T00:00:00Z"))
+    n_runs = len(runs())
+    proc = onboard()
+    new = kv(bot_env)
+    check(states(proc.stdout).get("bot-account") == "updated", f"expiring key should be renewed: {proc.stdout}")
+    check(new["HOMEBOX_BOT_API_KEY"] != old_key and old_key not in state.keys and new["HOMEBOX_BOT_API_KEY"] in state.keys,
+          "renewal must swap the key and delete the old one")
+    check(new["HOMEBOX_BOT_PASSWORD"] == bot["HOMEBOX_BOT_PASSWORD"] and len(runs()) == n_runs, "renewal keeps the password and needs no host job")
+    leaks.append(new["HOMEBOX_BOT_API_KEY"])
+
+    # 4k. Bot exists in the right group but its credential is lost: do nothing to Homebox, refuse to guess.
+    bot_env.unlink()
+    db_x, n_backups = sha(db), len(list(backups.glob("*.db")))
+    proc = onboard()
+    check(proc.returncode != 0 and "already exists in the owner's group" in proc.stderr and not bot_env.exists(),
+          f"lost credential must be reported and not replaced: {proc.stdout} {proc.stderr}")
+    check(sha(db) == db_x and len(list(backups.glob("*.db"))) == n_backups, "lost-credential case must not change or back up the DB")
+
+    # 4l. A bot that lands outside the owner's group fails the host verification.
+    reset_bot()
+    state.misroute = True
+    proc = onboard()
+    check(proc.returncode != 0 and "not in the owner's group" in proc.stderr, f"misrouted bot must fail: {proc.stdout} {proc.stderr}")
+    check(state.q("SELECT count(*) FROM group_invitation_tokens")[0][0] == 0, "invitation must be deleted even when the run fails")
+    state.misroute = False
+    state.q("DELETE FROM user_groups WHERE role='user'")
+    state.q("DELETE FROM users WHERE lower(email)='inventory-bot@homebox.invalid'")
+    state.q("DELETE FROM groups WHERE name='Stray'")
+    bot_env.unlink(missing_ok=True)
+
+    # 4m. Registration failing after the invitation exists still removes the invitation and the half-made credential file.
+    reset_bot()
+    real_hash = hashlib.sha256
+    state.sessions.clear()
+    # make the server reject the token by expiring it right after the invite job inserts it
+    original_register = state.q
+    def expire_then_query(sql, args=()):
+        if "SELECT id, uses, expires_at" in sql:
+            original_register("UPDATE group_invitation_tokens SET expires_at='2000-01-01 00:00:00.000000+00:00'")
+        return original_register(sql, args)
+    state.q = expire_then_query
+    proc = onboard()
+    state.q = original_register
+    check(proc.returncode != 0 and "registration returned" in proc.stderr, f"failed registration must fail the run: {proc.stdout} {proc.stderr}")
+    check(state.q("SELECT count(*) FROM group_invitation_tokens")[0][0] == 0, "invitation must be removed after a failed registration")
+    check(runs()[-1] == "bot-finish", f"bot-finish must still run after a failure: {runs()[-3:]}")
+    reset_bot()
+
+    # 4m2. An unexpected (non-Fail) exception mid-flow still runs bot-finish: the invitation is
+    # deleted and the container is started again.
+    reset_bot()
+    state.drop_register = True
+    proc = onboard()
+    state.drop_register = False
+    check(proc.returncode != 0 and "RemoteDisconnected" in proc.stderr,
+          f"a dropped registration connection must surface as RemoteDisconnected (OSError): {proc.returncode} {proc.stderr[-400:]}")
+    check(runs()[-1] == "bot-finish", f"bot-finish must run after an unexpected exception: {runs()[-3:]}")
+    check(state.q("SELECT count(*) FROM group_invitation_tokens")[0][0] == 0,
+          "invitation must be deleted after an unexpected exception")
+    check(docker_calls()[-1].startswith("start homebox") and not (gh_state / "stopped").exists(),
+          f"container must be running again after an unexpected exception: {docker_calls()[-2:]}")
+    reset_bot()
+
+    # 4m3. When bot-finish itself fails too, the original mid-flow error is still the one reported,
+    # and the cleanup failure is attached, not substituted.
+    reset_bot()
+    state.drop_register = True
+    (gh_state / "fail-finish").write_text("1")
+    proc = onboard()
+    state.drop_register = False
+    (gh_state / "fail-finish").unlink()
+    check(proc.returncode != 0 and "RemoteDisconnected" in proc.stderr,
+          f"the original OSError must still be reported when cleanup fails: {proc.returncode} {proc.stderr[-600:]}")
+    check("bot-finish cleanup also failed" in proc.stderr,
+          f"a failed cleanup must be reported alongside the original error: {proc.stderr[-600:]}")
+    reset_bot()
+    state.q("DELETE FROM group_invitation_tokens")
+
+    # 4n. Lost box copy while Actions secrets exist: refuse to guess; --rotate-client-secret recovers.
+    oidc_env.unlink()
+    proc = onboard("--until", "client-credentials")
+    check(proc.returncode == 1 and states(proc.stdout).get("client-credentials") == "blocked", f"lost box copy must block: {proc.stdout}")
+    proc = onboard("--until", "client-credentials", "--rotate-client-secret")
+    new_oidc = kv(oidc_env)
+    check(new_oidc["OIDC_CLIENT_SECRET"] != values["OIDC_CLIENT_SECRET"], "rotate must issue a new client secret")
+    last = {}
+    for l in (gh_state / "sets").read_text().splitlines():
+        n, h = l.split()
+        last[n] = h
+    check(last["HOMEBOX__HBOX_OIDC_CLIENT_SECRET"] == hashlib.sha256(new_oidc["OIDC_CLIENT_SECRET"].encode()).hexdigest(),
+          "rotate must republish the new secret to Actions")
+    leaks.append(new_oidc["OIDC_CLIENT_SECRET"])
+
+    # 4o. Host-side input and schema guards.
+    def host(*args: str, run_env: dict | None = None):
+        return subprocess.run([sys.executable, str(script), "app", "host-apply", *args], capture_output=True, text=True,
+                              env={**os.environ, **env, **(run_env or {})})
+
+    check(host("--action", "bot-invite", "--app", "homebox", "--token-hash", "xyz", "--bot-email", "inventory-bot@homebox.invalid").returncode != 0,
+          "a non-hex token hash must be refused")
+    check(host("--action", "bot-invite", "--app", "homebox", "--token-hash", "a" * 64, "--bot-email", "evil@example.test").returncode != 0,
+          "a bot email other than the manifest's must be refused")
+    bad = tmp / "badruntime"
+    make_db(bad / "services/homebox/data/homebox.db")
+    c = sqlite3.connect(bad / "services/homebox/data/homebox.db")
+    c.execute("ALTER TABLE group_invitation_tokens RENAME COLUMN uses TO use_count")
+    c.commit()
+    c.close()
+    proc = host("--action", "owner-check", "--app", "homebox", run_env={"HOMELAB_RUNTIME_BASE": str(bad)})
+    check(proc.returncode != 0 and "schema mismatch" in proc.stderr, f"an unexpected schema must be refused: {proc.stderr}")
+
+    # bot-finish with nothing to delete leaves the container alone.
+    n_calls = len(docker_calls())
+    host("--action", "bot-finish", "--app", "homebox", "--token-hash", "b" * 64, "--bot-email", "inventory-bot@homebox.invalid")
+    check(len(docker_calls()) == n_calls, "bot-finish with no invitation must not stop the container")
+
+    # 4p. Permission and transport guards.
+    reset_bot()
+    bot_env.parent.mkdir(parents=True, exist_ok=True)
+    bot_env.write_text("HOMEBOX_BOT_PASSWORD=x\n")
+    os.chmod(bot_env, 0o644)
+    proc = onboard()
+    check(proc.returncode != 0 and "readable by others" in proc.stderr, f"loose bot.env must be refused: {proc.stderr}")
+    bot_env.unlink()
+    proc = subprocess.run([sys.executable, str(script), "app", "onboard", "homebox", "--dry-run", "--idp-url", "http://example.com",
+                           "--service-url", url], capture_output=True, text=True, env={**os.environ, **env})
+    check(proc.returncode != 0 and "non-HTTPS" in proc.stderr, f"plain http to a non-loopback host must be refused: {proc.stderr}")
+
+    # 4q. No credential, invitation token or email in any output, host log or the audit log.
+    run_logs = "\n".join(p.read_text() for p in gh_state.glob("run-*.log"))
+    transcript = "\n".join(transcripts) + run_logs + (audit.read_text() if audit.exists() else "")
+    for value in leaks:
+        check(value not in transcript, "a credential or invitation token leaked into output, a host log or the audit log")
+    check("owner@example.test" not in transcript.lower(), "an email address leaked into output or a host log")
+    server.shutdown()
+
+if failures:
+    for f in failures:
+        print("FAIL:", f, file=sys.stderr)
+    sys.exit(1)
+print("authentik app onboarding checks passed.")
