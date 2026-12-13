@@ -62,26 +62,14 @@ working v1 pattern is local-only Docker ports plus Tailnet-only Tailscale Serve.
 
 ## Current App Placement
 
-The Mac mini is expected to run:
+Which service runs where is `hosts/macmini/services.yaml` and
+`hosts/nasfeo/services.yaml`. An `enabled: true` row is the live placement.
+`netalertx` is `enabled: false` on nasfeo.
 
-- `hello-nas`
-- `bedtime`
-- `homepage`
-- `hass-janitor`
-- `homelab-functions`
-- `homelab-monitor`
-- `plant-monitor`
-- `homelab-log-watcher`
-- `homelab-sre-agent`
-
-The NAS keeps Portainer, the NAS runner, Pi-hole outside this repo, and its own
-`homelab-log-watcher`. `netalertx` remains disabled until its Mac mini host
-networking and scan interface are validated.
-
-`homelab-monitor` uses native Homebrew `node_exporter` on Mac mini for host
-metrics and a Docker socket exporter for high-level container stats. Grafana is
-exposed only through Tailscale Serve at
-`http://maclabs-mac-mini.taildf3445.ts.net:3000`.
+`homelab-monitor` uses native Homebrew `node_exporter` on the Mac mini for host
+metrics and a Docker socket exporter for high-level container stats. Grafana's
+LAN route is `https://grafana.home.feocco.com`. Tailscale Serve still publishes
+the fallback `http://maclabs-mac-mini.taildf3445.ts.net:3000`.
 
 ## Tailscale Dependency
 
