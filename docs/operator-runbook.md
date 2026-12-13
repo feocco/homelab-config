@@ -39,7 +39,8 @@ docs/
 ## Host Placement
 
 - `nasfeo`: Portainer, NAS GitHub runner, Pi-hole (outside this repo), NAS
-  `homelab-log-watcher`, Smoke Signal.
+  `homelab-log-watcher`, Smoke Signal, `homelab-backup-nas`, and
+  `tailnet-client-probe`.
 - `macmini`: Homepage, Caddy, Authentik, apps, monitoring, SRE agent, Mac
   `homelab-log-watcher`.
 - Disabled for later: `netalertx`.
