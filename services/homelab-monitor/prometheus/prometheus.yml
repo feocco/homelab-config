@@ -197,3 +197,27 @@ scrape_configs:
         target_label: instance
       - target_label: __address__
         replacement: blackbox-exporter:9115
+
+  # Liveness is the blackbox-http /health target above. This job probes /ready,
+  # which answers 503 while the Google session is signed out, so an expired
+  # session alerts (rule nest_web_snapshot_signed_out) instead of staying green.
+  - job_name: blackbox-ready
+    metrics_path: /probe
+    params:
+      module:
+        - http_2xx
+    static_configs:
+      - targets:
+          - http://host.docker.internal:8114/ready
+        labels:
+          service: nest-web-snapshot
+          host: macmini
+    relabel_configs:
+      - source_labels:
+          - __address__
+        target_label: __param_target
+      - source_labels:
+          - __param_target
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox-exporter:9115
