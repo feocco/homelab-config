@@ -64,11 +64,24 @@ def main() -> int:
     contacts = CONTACTS.read_text(encoding="utf-8")
     if "name: homelab-investigate" not in contacts or "$__env{SRE_AVAILABILITY_ALERT_URL}" not in contacts:
         errors.append("investigate contact point must post to the sre-agent availability URL")
-    fallback_contact = contacts.split("name: homelab-phone-fallback", 1)[-1]
+    before_fallback, _, fallback_contact = contacts.partition("name: homelab-phone-fallback")
     if "name: homelab-phone-fallback" not in contacts or "$__env{HOMELAB_FUNCTIONS_NOTIFY_URL}" not in fallback_contact:
         errors.append("fallback contact point must post to the phone webhook")
-    if "investigation unavailable" not in TEMPLATES.read_text(encoding="utf-8"):
+    # The fallback has no episode cause, so a resolved restart would be a bare "is back".
+    if "disableResolveMessage: true" not in fallback_contact or "disableResolveMessage: false" in fallback_contact:
+        errors.append("fallback contact must not send a resolve message")
+    investigate_contact = before_fallback.split("name: homelab-investigate", 1)[-1]
+    if "disableResolveMessage: false" not in investigate_contact:
+        errors.append("investigate contact must still receive resolves")
+    templates = TEMPLATES.read_text(encoding="utf-8")
+    if "investigation unavailable" not in templates:
         errors.append("fallback template must say investigation unavailable")
+    bare_back = [line.strip() for line in templates.splitlines() if line.strip() in {
+        "{{ $name }} is back.",
+        "Homelab: {{ $name }} is back",
+    }]
+    if bare_back:
+        errors.append("fallback template must not be a bare is back")
 
     compose = COMPOSE.read_text(encoding="utf-8")
     if '127.0.0.1}:${PROMETHEUS_HTTP_PORT:-9090}:9090' not in compose:
