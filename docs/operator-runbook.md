@@ -189,6 +189,15 @@ Stop the old container manually after verifying the new host.
 offline self-hosted runners, an empty runner list, and Deploy jobs queued for
 15 minutes or longer on the orphan branch `runner-watch-state`.
 
+Listing self-hosted runners (`GET /repos/{owner}/{repo}/actions/runners`)
+needs repository **Administration: read**, which the workflow `GITHUB_TOKEN`
+cannot be granted. Detect reads the runners with the Actions secret
+`RUNNER_WATCH_RUNNERS_TOKEN`: a fine-grained token limited to this repository
+with Administration read-only and no other permissions. Run and job listings
+keep using `GITHUB_TOKEN` (`actions: read`). If the secret is missing or the
+token expires, detect fails with `RUNNER_WATCH_RUNNERS_TOKEN is unset` or a
+403, and runner outages go undetected until it is rotated.
+
 `Runner watch notify` runs on the macmini runner and phones Joe through
 homelab-functions at `http://127.0.0.1:8091`. The broker is on the tailnet, so
 the GitHub-hosted job only records the incident. The notification ledger is
