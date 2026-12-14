@@ -63,9 +63,15 @@ down, container restart, container OOM and root disk high. Grafana posts them to
 `homelab-sre-agent` first, which reads container state, probe history, disk
 usage and recent deploys, then phones one notification with the cause. The
 `homelab-phone-fallback` route sends the raw alert after 10 minutes only if
-that notification never landed. Both share one phone tag per outage, so a repeat
-or a late raw alert is dropped. Other rules page directly, and
-`homelab-functions` stops repeating one once Joe has answered it.
+that notification never landed. Both share one phone tag per outage, so a late
+raw alert is dropped.
+
+Grafana re-sends a still-firing alert every 4 hours. An unanswered alert pages
+again after 3h45m, just under that interval, with a fresh diagnosis from the
+sre-agent. Once Joe answers it, the ledger row is `responded` and no later
+re-page goes out, however long the alert keeps firing. Other rules page
+directly, and `homelab-functions` applies the same rule to them: an answered
+alert stops repeating, an unanswered one repeats after 3h45m.
 
 Grafana is the normal alerting and review surface. It is allowed to depend on
 the Mac mini because it watches ordinary service, host, container, and cost
