@@ -51,3 +51,5 @@ storage:
   - sqlite:data/notifications.sqlite3
   - sqlite:data/pebble-events.sqlite3
   - files:data/pebble-audio
+  - sqlite:data/vision.sqlite3
+  - files:data/camera
