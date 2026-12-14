@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""The container restart alert fires for a recreate (new container id) and a crash loop, not for a steady container.
+
+docker_stats_exporter.py labels homelab_docker_container_start_time_seconds with the
+container id, so a compose recreate stops one series and starts another. The rule has to
+compare start times by container name. This test lifts the rule's PromQL out of rules.yml,
+feeds promtool the series a recreate, a crash loop and a steady container produce, and
+checks which ones alert.
+
+Usage: check-container-restart-rule [--rules PATH]
+
+promtool comes from PATH, else from the prom/prometheus image pinned in the monitor compose file.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+MONITOR = REPO / "services" / "homelab-monitor"
+RULES = MONITOR / "grafana" / "provisioning" / "alerting" / "rules.yml"
+COMPOSE = MONITOR / "docker-compose.yml"
+UID = "homelab_container_restart"
+METRIC = "homelab_docker_container_start_time_seconds"
+
+# One sample a minute. "_" is no sample, "stale" is Prometheus's end-of-series marker.
+RULE_TESTS = """\
+rule_files:
+  - rule.yml
+evaluation_interval: 1m
+tests:
+  - name: recreate gives the container a new id
+    interval: 1m
+    input_series:
+      - series: '{metric}{{name="homebox",id="aaa111",image="img",state="running"}}'
+        values: '1000x9 stale'
+      - series: '{metric}{{name="homebox",id="bbb222",image="img",state="running"}}'
+        values: '_x10 2000x30'
+      - series: '{metric}{{name="mealie-planner",id="ccc333",image="img",state="running"}}'
+        values: '3000x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ContainerRestart
+      - eval_time: 12m
+        alertname: ContainerRestart
+        exp_alerts:
+          - exp_labels: {{name: homebox}}
+      - eval_time: 20m
+        alertname: ContainerRestart
+        exp_alerts:
+          - exp_labels: {{name: homebox}}
+      - eval_time: 40m
+        alertname: ContainerRestart
+  - name: a crash loop keeps the same id
+    interval: 1m
+    input_series:
+      - series: '{metric}{{name="homebox",id="aaa111",image="img",state="running"}}'
+        values: '1000x5 1100x5 1200x30'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ContainerRestart
+      - eval_time: 8m
+        alertname: ContainerRestart
+        exp_alerts:
+          - exp_labels: {{name: homebox}}
+      - eval_time: 11m
+        alertname: ContainerRestart
+        exp_alerts:
+          - exp_labels: {{name: homebox}}
+      - eval_time: 30m
+        alertname: ContainerRestart
+  - name: a steady container never alerts
+    interval: 1m
+    input_series:
+      - series: '{metric}{{name="homebox",id="aaa111",image="img",state="running"}}'
+        values: '1000x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ContainerRestart
+      - eval_time: 55m
+        alertname: ContainerRestart
+"""
+
+
+def rule_expr(path: Path) -> str:
+    text = path.read_text(encoding="utf-8")
+    marker = f"uid: {UID}"
+    if marker not in text:
+        raise SystemExit(f"{path} has no {UID} rule")
+    body = text.split(marker, 1)[1].split("\n      - uid:", 1)[0]
+    match = re.search(r"^\s+expr: (.+)$", body, re.MULTILINE)
+    if not match:
+        raise SystemExit(f"{UID} has no expr")
+    return match.group(1).strip()
+
+
+def prometheus_image() -> str:
+    match = re.search(r"image: (prom/prometheus:\S+)", COMPOSE.read_text(encoding="utf-8"))
+    if not match:
+        raise SystemExit("no prom/prometheus image in the monitor compose file")
+    return match.group(1)
+
+
+def promtool_command(workdir: Path) -> list[str]:
+    if shutil.which("promtool"):
+        return ["promtool", "test", "rules", "tests.yml"]
+    if shutil.which("docker"):
+        return [
+            "docker", "run", "--rm", "--entrypoint", "promtool",
+            "-v", f"{workdir}:/t:ro", "-w", "/t", prometheus_image(),
+            "test", "rules", "tests.yml",
+        ]
+    raise SystemExit("promtool or docker is required to run the restart rule test")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--rules", type=Path, default=RULES)
+    args = parser.parse_args()
+    expr = rule_expr(args.rules)
+    with tempfile.TemporaryDirectory() as tmp:
+        workdir = Path(tmp)
+        (workdir / "rule.yml").write_text(
+            "groups:\n  - name: restart\n    rules:\n"
+            f"      - alert: ContainerRestart\n        expr: {expr}\n",
+            encoding="utf-8",
+        )
+        (workdir / "tests.yml").write_text(RULE_TESTS.format(metric=METRIC), encoding="utf-8")
+        workdir.chmod(0o755)
+        result = subprocess.run(promtool_command(workdir), cwd=workdir, text=True, capture_output=True, check=False)
+    print(result.stdout + result.stderr, end="")
+    if result.returncode != 0:
+        print("FAIL: the restart rule does not alert as expected", file=sys.stderr)
+        return 1
+    print("PASS: the restart rule alerts on a recreate and a crash loop, and stays quiet for a steady container")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
