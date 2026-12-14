@@ -6,7 +6,7 @@ Google Home web live view by a headed Chrome with a persistent, signed-in
 profile. homelab-functions calls it first for camera snapshots and falls back
 to Home Assistant WebRTC (`SNAPSHOT_SOURCES` in its env).
 
-- API: `http://maclabs-mac-mini.taildf3445.ts.net:8112`, tailnet only, every
+- API: `http://maclabs-mac-mini.taildf3445.ts.net:8114`, tailnet only, every
   route except `/health` needs `Authorization: Bearer $NEST_WEB_SNAPSHOT_TOKEN`.
   `GET /cameras`, `GET /snapshot/{camera}` (JPEG plus `X-Snapshot-*` headers),
   `POST|DELETE /signin`.
@@ -15,8 +15,8 @@ to Home Assistant WebRTC (`SNAPSHOT_SOURCES` in its env).
 
 ## Sign in (first deploy, or when `/health` says `signed_in: false`)
 
-1. `curl -X POST -H "Authorization: Bearer $NEST_WEB_SNAPSHOT_TOKEN" http://maclabs-mac-mini.taildf3445.ts.net:8112/signin`
-2. Open `SIGNIN_URL` (port 8113, tailnet only) on a tailnet device and sign in
+1. `curl -X POST -H "Authorization: Bearer $NEST_WEB_SNAPSHOT_TOKEN" http://maclabs-mac-mini.taildf3445.ts.net:8114/signin`
+2. Open `SIGNIN_URL` (port 8115, tailnet only) on a tailnet device and sign in
    to Google in the browser shown.
 3. The window closes itself once Google Home loads signed in (or after 15
    minutes). `/health` then shows `signed_in: true`.

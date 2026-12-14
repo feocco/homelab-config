@@ -5,11 +5,11 @@ source_repo: feocco/nest-web-snapshot
 image: ghcr.io/feocco/nest-web-snapshot:latest
 public_image: false
 container: nest-web-snapshot
-http_port: 8112
+http_port: 8114
 port_env: SERVICE_PORT
 health_path: /health
 api_framework: aiohttp
-live_base_url: http://maclabs-mac-mini.taildf3445.ts.net:8112
+live_base_url: http://maclabs-mac-mini.taildf3445.ts.net:8114
 tailnet: true
 monitoring: true
 sre: true

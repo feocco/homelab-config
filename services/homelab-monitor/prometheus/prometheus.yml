@@ -99,7 +99,7 @@ scrape_configs:
           service: bedtime
           host: macmini
       - targets:
-          - http://host.docker.internal:8112/health
+          - http://host.docker.internal:8114/health
         labels:
           service: nest-web-snapshot
           host: macmini
