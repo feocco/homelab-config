@@ -25,6 +25,21 @@ Never removed:
     earlier snapshot recorded for this service.
 
 A prune failure is reported and never fails the deploy.
+
+Build cache: after the same healthy check, and never in a dry run, the host's
+BuildKit build cache is pruned with
+
+    docker builder prune -f --filter until=72h
+
+which removes only cache records not used in the last 72 hours. The deploy
+workflow builds the local Caddy image on every push to main, so the expensive
+xcaddy stage cache stays in use and is kept, while stale cache from old or
+one-off builds ages out. A size cap (--max-used-space) was not chosen because
+it evicts least-recently-used records regardless of whether a current build
+still needs them. `docker builder prune` only removes build cache records; it
+never removes images, containers or volumes. The build-cache size from
+`docker system df` is logged before and after. A build-cache prune failure is
+reported and never fails the deploy.
 """
 from __future__ import annotations
 
@@ -416,6 +431,49 @@ def history_commands(image_id: str) -> list[str]:
             lines.append(collapsed)
     return lines
 
+BUILD_CACHE_PRUNE_ARGS = ("builder", "prune", "-f", "--filter", "until=72h")
+
+
+def build_cache_size() -> str:
+    """The Build Cache row of `docker system df`, as 'SIZE (N entries)'."""
+    res = docker("system", "df")
+    if res.returncode != 0:
+        return "unknown"
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0] == "Build" and parts[1] == "Cache":
+            return f"{parts[4]} ({parts[2]} entries)"
+    return "unknown"
+
+
+def safe_build_cache_size() -> str:
+    try:
+        return build_cache_size()
+    except Exception:
+        return "unknown"
+
+
+def prune_build_cache(service: str) -> None:
+    """Drop build cache unused for 72h. Only called after a healthy deploy."""
+    try:
+        before = build_cache_size()
+        res = docker(*BUILD_CACHE_PRUNE_ARGS)
+        if res.returncode != 0:
+            detail = res.stderr.strip().splitlines()[-1][:160] if res.stderr.strip() else "docker refused"
+            log(f"{service}: build cache prune failed ({detail}); build cache {before}")
+            return
+        reclaimed = ""
+        for line in res.stdout.splitlines():
+            if line.lower().startswith("total:"):
+                reclaimed = ", reclaimed " + line.split(":", 1)[1].strip()
+        after = build_cache_size()
+        log(
+            f"{service}: build cache prune (docker {' '.join(BUILD_CACHE_PRUNE_ARGS)}): "
+            f"before {before}, after {after}{reclaimed}"
+        )
+    except Exception as exc:  # never fail the deploy because of cleanup
+        log(f"{service}: build cache prune skipped after error: {exc}")
+
 
 def prune(args) -> int:
     base_dir = Path(args.base_dir)
@@ -423,7 +481,16 @@ def prune(args) -> int:
     ok, svc_conts, reason = wait_healthy(args.service_dir, 0 if args.dry_run else args.health_timeout)
     if not ok:
         log(f"skip {args.service}: deploy is not healthy ({reason}); no images removed")
+        log(f"skip {args.service}: deploy is not healthy ({reason}); build cache not pruned")
         return 0
+
+    if args.dry_run:
+        log(
+            f"DRY-RUN: would prune build cache with docker {' '.join(BUILD_CACHE_PRUNE_ARGS)}; "
+            f"build cache now {safe_build_cache_size()}"
+        )
+    else:
+        prune_build_cache(args.service)
 
     images = all_images()
     by_id = {i.id: i for i in images}
