@@ -165,6 +165,7 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-blackbox-targets offline
   run_check check-availability-alerts offline
   run_check check-container-restart-rule offline
+  run_check check-grafana-provisioning-reload offline
   run_check check-sre-image-match offline
   run_check check-api-credit-exporter offline
   run_check check-homelab-backup offline
