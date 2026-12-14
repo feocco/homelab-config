@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""A deploy of homelab-monitor restarts Grafana only when its provisioning files changed.
+
+Grafana reads provisioning (alert rules, contact points, policies) at startup, and the
+files are bind mounts, so a changed rule file does not recreate the container. This runs
+the real scripts/homelab-deploy against stub docker tools and checks the compose calls.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPT = REPO / "scripts" / "homelab-deploy"
+
+
+class Fixture:
+    def __init__(self, root: Path, service: str = "homelab-monitor") -> None:
+        self.repo = root / "repo"
+        self.runtime = root / "runtime"
+        self.bin = root / "bin"
+        self.log = root / "compose.log"
+        self.service = service
+        self.service_dir = self.runtime / "services" / service
+        for path in (self.repo / "scripts", self.repo / "hosts" / "macmini", self.service_dir, self.bin):
+            path.mkdir(parents=True)
+        shutil.copy(SCRIPT, self.repo / "scripts" / "homelab-deploy")
+        shutil.copy(REPO / "scripts" / "lib-service-secrets", self.repo / "scripts" / "lib-service-secrets")
+        validator = self.repo / "scripts" / "validate-service-rollout"
+        validator.write_text("#!/usr/bin/env bash\nexit 0\n")
+        validator.chmod(0o755)
+        (self.repo / "hosts" / "macmini" / "services.yaml").write_text(
+            f"host:\n  name: macmini\n  deploy_base_dir: {self.runtime}\n\n"
+            f"services:\n  {service}:\n    path: services/{service}\n    enabled: true\n"
+        )
+        (self.service_dir / "docker-compose.yml").write_text(
+            f"services:\n  {service}:\n    image: example.invalid/{service}:1\n"
+        )
+        if service == "homelab-monitor":
+            self.rules.parent.mkdir(parents=True)
+            self.rules.write_text("groups: []\n")
+        self.write_tool("docker-compose", '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$COMPOSE_LOG"\n'
+                        'if [ "$1" = restart ] && [ -n "${RESTART_FAIL:-}" ]; then exit 1; fi\nexit 0\n')
+        self.write_tool("docker", '#!/usr/bin/env bash\ncase "$1" in ps) echo "CONTAINER ID";; esac\nexit 0\n')
+        for args in (["init", "-q", "-b", "main"], ["config", "user.email", "test@example.invalid"],
+                     ["config", "user.name", "Grafana Reload Test"]):
+            subprocess.run(["git", "-C", str(self.repo), *args], check=True)
+
+    @property
+    def rules(self) -> Path:
+        return self.service_dir / "grafana" / "provisioning" / "alerting" / "rules.yml"
+
+    @property
+    def stamp(self) -> Path:
+        return self.runtime / ".homelab-deploy-state" / "macmini" / "homelab-monitor-grafana-provisioning.sha256"
+
+    def write_tool(self, name: str, body: str) -> None:
+        path = self.bin / name
+        path.write_text(body)
+        path.chmod(0o755)
+
+    def deploy(self, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        subprocess.run(["git", "-C", str(self.repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "--allow-empty", "-m", "fixture"], check=True)
+        environment = {k: v for k, v in os.environ.items() if k not in ("GITHUB_REF_NAME", "DOCKER_SOCKET_GID")}
+        environment.update(PATH=f"{self.bin}:{os.environ['PATH']}", COMPOSE_LOG=str(self.log),
+                           HOMELAB_CONFIG_DIR=str(self.repo), **(env or {}))
+        return subprocess.run(
+            [str(self.repo / "scripts" / "homelab-deploy"), "--host", "macmini", self.service,
+             "--deploy-base-dir", str(self.runtime)],
+            text=True, capture_output=True, env=environment, check=False,
+        )
+
+    @property
+    def restarts(self) -> int:
+        return self.log.read_text().count("restart grafana") if self.log.exists() else 0
+
+
+def expect(condition: bool, label: str, result: subprocess.CompletedProcess[str] | None = None) -> None:
+    if not condition:
+        if result:
+            print(result.stdout, result.stderr, file=sys.stderr)
+        print(f"FAIL: {label}", file=sys.stderr)
+        raise SystemExit(1)
+    print(f"grafana reload: {label}")
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+
+        fx = Fixture(root / "monitor")
+        result = fx.deploy()
+        expect(result.returncode == 0 and fx.restarts == 1 and fx.stamp.exists(),
+               "first deploy has no record of loaded provisioning, so Grafana restarts once", result)
+
+        result = fx.deploy()
+        expect(result.returncode == 0 and fx.restarts == 1,
+               "a deploy with unchanged provisioning does not restart Grafana", result)
+
+        fx.rules.write_text("groups:\n  - name: changed\n")
+        result = fx.deploy()
+        expect(result.returncode == 0 and fx.restarts == 2, "a changed alert rule restarts Grafana", result)
+
+        result = fx.deploy()
+        expect(result.returncode == 0 and fx.restarts == 2,
+               "unchanged provisioning after a change does not restart", result)
+
+        fx.rules.write_text("groups:\n  - name: changed again\n")
+        before = fx.stamp.read_text()
+        result = fx.deploy(env={"RESTART_FAIL": "1"})
+        expect(result.returncode != 0 and fx.stamp.read_text() == before,
+               "a failed Grafana restart fails the deploy and keeps the old record, so the next deploy retries", result)
+        result = fx.deploy()
+        expect(result.returncode == 0 and fx.restarts == 4, "the next deploy retries the restart", result)
+
+        other = Fixture(root / "other", service="demo")
+        result = other.deploy()
+        expect(result.returncode == 0 and other.restarts == 0, "another service never restarts Grafana", result)
+    print("PASS: homelab-monitor deploys restart Grafana only when provisioning changed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

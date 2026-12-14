@@ -324,6 +324,49 @@ EOF
   fi
 }
 
+grafana_provisioning_hash() {
+  python3 - "$1" <<'PY'
+import hashlib, os, sys
+root = sys.argv[1]
+digest = hashlib.sha256()
+for base, dirs, files in os.walk(root):
+    dirs.sort()
+    for name in sorted(files):
+        path = os.path.join(base, name)
+        digest.update(os.path.relpath(path, root).encode())
+        digest.update(b"\0")
+        with open(path, "rb") as handle:
+            digest.update(handle.read())
+print(digest.hexdigest())
+PY
+}
+
+# Grafana reads its provisioning files only at startup. They are bind mounts, so
+# a rules or contact point change does not recreate the container. Restart only
+# Grafana when the provisioning content differs from what the last restart loaded.
+reload_grafana_if_provisioning_changed() {
+  local service_dir="$1"
+  local provisioning="${service_dir}/grafana/provisioning"
+  local state_dir="${DEPLOY_BASE_DIR}/.homelab-deploy-state/${HOST}"
+  local stamp="${state_dir}/homelab-monitor-grafana-provisioning.sha256"
+  local current previous
+
+  [[ -d "${provisioning}" ]] || return 0
+  current="$(grafana_provisioning_hash "${provisioning}")"
+  previous="$(cat "${stamp}" 2>/dev/null || true)"
+  if [[ "${current}" == "${previous}" ]]; then
+    echo "Grafana provisioning unchanged; not restarting homelab-monitor-grafana."
+    return 0
+  fi
+  echo "Grafana provisioning changed; restarting homelab-monitor-grafana to load it."
+  if ! compose restart grafana; then
+    echo "Could not restart homelab-monitor-grafana; Grafana still runs the old provisioning." >&2
+    return 1
+  fi
+  mkdir -p "${state_dir}"
+  printf '%s\n' "${current}" > "${stamp}"
+}
+
 write_deploy_state() {
   local service="$1"
   local state_dir="${DEPLOY_BASE_DIR}/.homelab-deploy-state/${HOST}"
@@ -847,6 +890,9 @@ deploy_service() {
       exit 1
     fi
     docker ps --filter "name=${service}"
+    if [[ "${service}" == "homelab-monitor" ]]; then
+      reload_grafana_if_provisioning_changed "${service_dir}" || exit 1
+    fi
     if [[ "${service}" == "caddy" ]]; then
       # The Caddyfile is a bind mount, so a config-only change does not
       # recreate the container. Reload it explicitly (a no-op when unchanged).
