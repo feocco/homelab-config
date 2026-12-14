@@ -538,3 +538,60 @@ fi
 
 assert_contains "${REPO_DIR}/.github/workflows/deploy.yml" 'hosts/macmini/tailscale-serve.yaml scripts/apply-tailscale-serve'
 assert_contains "${REPO_DIR}/.github/workflows/deploy.yml" 'Skipping Tailscale Serve config for service-only deployment.'
+
+# The macmini "Use noninteractive Docker config" step points DOCKER_CONFIG at an
+# empty temp dir. Docker finds CLI plugins under DOCKER_CONFIG, so that hid the
+# host's buildx plugin and the Caddy build fell back to the legacy builder,
+# which keeps the xcaddy builder stage as a 2 GB untagged image. Run the step's
+# own script against a fake HOME and check buildx is reachable through it.
+python3 - "${REPO_DIR}/.github/workflows/deploy.yml" <<'PY_BUILDX'
+import os, pathlib, re, subprocess, sys, tempfile
+wf = pathlib.Path(sys.argv[1]).read_text()
+m = re.search(r"- name: Use noninteractive Docker config\n.*?run: \|\n(.*?)\n\n", wf, re.S)
+if not m:
+    sys.exit("deploy.yml: 'Use noninteractive Docker config' step not found")
+script = "\n".join(line[10:] if line.startswith(" " * 10) else line for line in m.group(1).splitlines())
+build = wf.find("- name: Build local Caddy image")
+if not (0 < m.start() < build):
+    sys.exit("deploy.yml: the Docker config step must run before 'Build local Caddy image'")
+
+def run_step(with_plugin):
+    root = pathlib.Path(tempfile.mkdtemp())
+    home, runner_temp, bin_dir = root / "home", root / "temp", root / "bin"
+    for d in (home, runner_temp, bin_dir):
+        d.mkdir()
+    if with_plugin:
+        plug = home / ".docker/cli-plugins/docker-buildx"
+        plug.parent.mkdir(parents=True)
+        plug.write_text("#!/bin/sh\n")
+        plug.chmod(0o755)
+    docker = bin_dir / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        'cfg="${DOCKER_CONFIG:-$HOME/.docker}"\n'
+        'if [ "$1" = buildx ] && [ -x "$cfg/cli-plugins/docker-buildx" ]; then echo "buildx ok"; exit 0; fi\n'
+        'echo "docker: unknown command: docker buildx" >&2; exit 1\n'
+    )
+    docker.chmod(0o755)
+    env = dict(os.environ, HOME=str(home), RUNNER_TEMP=str(runner_temp),
+               GITHUB_ENV=str(root / "github_env"), PATH=f"{bin_dir}:{os.environ['PATH']}")
+    env.pop("DOCKER_CONFIG", None)
+    (root / "github_env").write_text("")
+    res = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
+    cfg_line = [l for l in (root / "github_env").read_text().splitlines() if l.startswith("DOCKER_CONFIG=")]
+    if res.returncode != 0 or not cfg_line:
+        sys.exit(f"Docker config step failed (exit {res.returncode}): {res.stderr}")
+    cfg = cfg_line[-1].split("=", 1)[1]
+    probe = subprocess.run(["docker", "buildx", "version"], env=dict(env, DOCKER_CONFIG=cfg), capture_output=True, text=True)
+    return probe.returncode == 0, res.stdout + res.stderr, cfg
+
+ok, out, cfg = run_step(True)
+if not ok:
+    sys.exit("deploy.yml: with buildx installed on the host, the deploy DOCKER_CONFIG still hides it, so the Caddy build uses the legacy builder")
+if pathlib.Path(cfg, "config.json").read_text().strip() != "{}":
+    sys.exit("deploy.yml: the noninteractive Docker config must stay empty ({})")
+ok, out, _ = run_step(False)
+if ok or "::warning::" not in out:
+    sys.exit("deploy.yml: a host without buildx must warn that the Caddy build falls back to the legacy builder")
+print("ok deploy Docker config keeps the host buildx plugin visible (BuildKit), and warns when it is missing")
+PY_BUILDX
