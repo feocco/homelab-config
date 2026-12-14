@@ -40,4 +40,6 @@ contactPoints:
           title: '{{ template "homelab.phone.fallback.title" . }}'
           message: '{{ template "homelab.phone.fallback.message" . }}'
           maxAlerts: 5
-        disableResolveMessage: false
+        # No episode cause lives here. A resolved restart would be a bare "is back".
+        # sre-agent sends the recovery, and it names the cause.
+        disableResolveMessage: true

@@ -27,7 +27,7 @@ templates:
       {{- $name = .CommonLabels.job -}}
       {{- end -}}
       {{- if eq .Status "resolved" -}}
-      Homelab: {{ $name }} is back
+      Homelab: {{ $name }} is back. Reason: {{ (index .Alerts 0).Annotations.summary }}
       {{- else -}}
       Homelab: {{ $name }} down
       {{- end -}}
@@ -43,7 +43,7 @@ templates:
       {{- $name = .CommonLabels.job -}}
       {{- end -}}
       {{- if eq .Status "resolved" -}}
-      {{ $name }} is back.
+      {{ $name }} is back. Reason: {{ (index .Alerts 0).Annotations.summary }}
       {{- else -}}
       {{- range .Alerts -}}
       {{ $name }}: {{ .Annotations.summary }}
