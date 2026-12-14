@@ -216,6 +216,25 @@ services:
       autofix: false
       repo_daily_limit: 1
 
+  nest-web-snapshot:
+    containers:
+      - nest-web-snapshot
+    images:
+      - ghcr.io/feocco/nest-web-snapshot:*
+    source:
+      repo: feocco/nest-web-snapshot
+    issue_repo: feocco/nest-web-snapshot
+    deploy:
+      path: services/nest-web-snapshot
+    runbook_url: https://github.com/feocco/homelab-config/tree/main/services/nest-web-snapshot
+    labels:
+      - homelab-sre
+      - nest-web-snapshot
+    sre:
+      enabled: true
+      autofix: false
+      repo_daily_limit: 1
+
   homebox:
     containers:
       - homebox

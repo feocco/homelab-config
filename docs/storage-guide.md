@@ -101,6 +101,7 @@ the Docker network only; never publish them on the tailnet.
 | Mealie recipe images and users, Authentik media, Pirate Radio `state.json` | Mac mini | Files | Weekly | Monthly drill (file count and bytes) |
 | Pirate Radio audio library | Mac mini | Files | Weekly, NAS only (regenerable, mp3 does not compress) | Monthly drill |
 | Pirate Radio `playwright-profile` | Mac mini | Browser cache | Not backed up (re-login with `pirate-radio-reauth-browser`) | n/a |
+| nest-web-snapshot `data/profile` | Mac mini | Signed-in Google browser profile | Never backed up or copied (it holds a Google session); sign in again with `POST /signin` | n/a |
 | streaming-sessions-kafka (KRaft, auto-create off) | Mac mini | Kafka | Not needed (rebuildable stream) | n/a |
 | Prometheus (30d) and Grafana | Mac mini | TSDB and Grafana DB | Dashboards are provisioned from this repo | n/a |
 | Smoke signal and tailnet probe `data/` | NAS | Files | Nightly on the NAS (homelab-backup-nas) | Monthly drill |
