@@ -33,6 +33,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FILES=(runner-watch runner-watchdog runner-restart-local)
+# Mac mini only: applies a staged Grok Bot update in quiet hours.
+MAC_FILES=(grok-bot-update)
+GROK_UPDATE_LABEL="com.feocco.runner-watchdog.grok-bot-update"
+GROK_UPDATE_PLIST_TEMPLATE="launchd/${GROK_UPDATE_LABEL}.plist"
 CRON_NAME="hl-runner-watchdog"
 INTERVAL_MINUTES=5
 
@@ -118,7 +122,9 @@ ensure_key() {
 install_files() {
   run mkdir -p "${INSTALL_DIR}" "${INSTALL_DIR}/state"
   run chmod 700 "${INSTALL_DIR}"
-  for name in "${FILES[@]}"; do
+  local names=("${FILES[@]}")
+  if [[ "${host}" == "macmini" ]]; then names+=("${MAC_FILES[@]}"); fi
+  for name in "${names[@]}"; do
     run cp "${SCRIPT_DIR}/${name}" "${INSTALL_DIR}/${name}.new"
     run chmod 755 "${INSTALL_DIR}/${name}.new"
     run mv "${INSTALL_DIR}/${name}.new" "${INSTALL_DIR}/${name}"
@@ -315,6 +321,30 @@ PLIST
 
 TASKS_FILE="/usr/syno/etc/scheduled_tasks"
 
+mac_grok_update_schedule() {
+  # Nightly Grok Bot update. The job does nothing unless an update is staged,
+  # and skips while local execution is active. It writes
+  # state/desktop-app-planned-restart so the watchdog's desktop-app check treats
+  # the restart as planned. No RunAtLoad: loading it must not restart the app.
+  local uid plist logs template
+  uid="$(id -u)"
+  plist="${HOME}/Library/LaunchAgents/${GROK_UPDATE_LABEL}.plist"
+  logs="${HOME}/Library/Logs/runner-watchdog"
+  template="${SCRIPT_DIR}/${GROK_UPDATE_PLIST_TEMPLATE}"
+  if [[ "${DRY_RUN}" == "true" ]]; then echo "would write ${plist} (mode 644) from ${GROK_UPDATE_PLIST_TEMPLATE} and load it"; return; fi
+  mkdir -p "${logs}"
+  sed -e "s|@INSTALL_DIR@|${INSTALL_DIR}|g" -e "s|@LOG_DIR@|${logs}|g" "${template}" > "${plist}.new"
+  chmod 644 "${plist}.new"
+  if [[ -f "${plist}" ]] && cmp -s "${plist}.new" "${plist}" && launchctl print "gui/${uid}/${GROK_UPDATE_LABEL}" >/dev/null 2>&1; then
+    rm -f "${plist}.new"
+    echo "${GROK_UPDATE_LABEL} already installed and loaded"
+    return
+  fi
+  mv "${plist}.new" "${plist}"
+  reload_agent "${GROK_UPDATE_LABEL}" "${plist}"
+  echo "loaded ${GROK_UPDATE_LABEL}, at 03:15, 03:35 and 03:55"
+}
+
 nas_schedule() {
   local cmd="${INSTALL_DIR}/runner-watchdog run" encoded id
   if [[ "${DRY_RUN}" == "true" ]]; then echo "would add DSM task ${CRON_NAME} to ${TASKS_FILE} and run synoschedtask --sync"; return; fi
@@ -417,6 +447,7 @@ case "${action}" in
       mac_keepalive
       mac_schedule
       mac_caffeinate_schedule
+      mac_grok_update_schedule
     else
       nas_schedule
     fi
@@ -448,7 +479,9 @@ case "${action}" in
     ;;
   status)
     echo "install dir: ${INSTALL_DIR} mode=$(stat -c %a "${INSTALL_DIR}" 2>/dev/null || stat -f %OLp "${INSTALL_DIR}")"
-    for name in "${FILES[@]}" watchdog.conf; do
+    status_names=("${FILES[@]}" watchdog.conf)
+    if [[ "${host}" == "macmini" ]]; then status_names=("${FILES[@]}" "${MAC_FILES[@]}" watchdog.conf); fi
+    for name in "${status_names[@]}"; do
       if [[ -f "${INSTALL_DIR}/${name}" ]]; then
         if command -v sha256sum >/dev/null 2>&1; then sum="$(sha256sum "${INSTALL_DIR}/${name}" | cut -c1-12)"; else sum="$(shasum -a 256 "${INSTALL_DIR}/${name}" | cut -c1-12)"; fi
         echo "  ${name} ${sum}"
@@ -463,6 +496,7 @@ case "${action}" in
       echo "  runner RunAtLoad: $(/usr/libexec/PlistBuddy -c 'Print :RunAtLoad' "${plist}" 2>&1)"
       launchctl print "gui/$(id -u)/com.feocco.runner-watchdog" 2>&1 | grep -E 'state =|run interval|runs =|last exit' || echo "  watchdog LaunchAgent not loaded"
       launchctl print "gui/$(id -u)/com.feocco.runner-watchdog.caffeinate" 2>&1 | grep -E 'state =|runs =|last exit|pid =' || echo "  caffeinate LaunchAgent not loaded"
+      launchctl print "gui/$(id -u)/${GROK_UPDATE_LABEL}" 2>&1 | grep -E 'state =|runs =|last exit' || echo "  grok-bot-update LaunchAgent not loaded"
     else
       grep -A1 -E "^name=${CRON_NAME}\$" "${TASKS_FILE}" >/dev/null && echo "  DSM task ${CRON_NAME} present" || echo "  DSM task ${CRON_NAME} MISSING"
       grep "runner-watchdog" /etc/crontab || echo "  no crontab line yet"
