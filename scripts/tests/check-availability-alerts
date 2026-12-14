@@ -20,6 +20,7 @@ AVAILABILITY = (
     "homelab_target_down",
     "homelab_container_oom",
     "homelab_container_restart",
+    "homelab_root_disk_full",
 )
 LEFT_ALONE = ("homelab_cpu_pressure",)
 

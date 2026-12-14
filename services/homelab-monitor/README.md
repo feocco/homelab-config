@@ -58,6 +58,15 @@ uses a 1300 MiB threshold because the Kafka JVM normally reserves about 1 GiB.
 
 ## Alerting Boundary
 
+Page-worthy rules carry `investigate: availability`: probe down, scrape target
+down, container restart, container OOM and root disk high. Grafana posts them to
+`homelab-sre-agent` first, which reads container state, probe history, disk
+usage and recent deploys, then phones one notification with the cause. The
+`homelab-phone-fallback` route sends the raw alert after 10 minutes only if
+that notification never landed. Both share one phone tag per outage, so a repeat
+or a late raw alert is dropped. Other rules page directly, and
+`homelab-functions` stops repeating one once Joe has answered it.
+
 Grafana is the normal alerting and review surface. It is allowed to depend on
 the Mac mini because it watches ordinary service, host, container, and cost
 signals.
