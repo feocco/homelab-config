@@ -310,6 +310,8 @@ groups:
           description: Root filesystem pressure can break package updates and service startup.
         labels:
           severity: critical
+          investigate: availability
+          rule_uid: homelab_root_disk_full
 
       - uid: homelab_container_oom
         title: Container OOM killed
