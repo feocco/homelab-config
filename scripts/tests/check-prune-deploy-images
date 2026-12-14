@@ -663,4 +663,75 @@ else
   bad "prune call sites in homelab-deploy changed ($prune_calls prune calls)"
 fi
 
+# Build cache prune: runs only after a healthy deploy, never in a dry run or a
+# snapshot, uses exactly "docker builder prune -f --filter until=72h", logs the
+# build-cache size before and after, and never fails the deploy.
+builder_calls() { cat "$fx/builder_prune_calls.txt" 2>/dev/null | tr '\n' ';'; }
+exact="builder prune -f --filter until=72h;"
+
+build_fixture
+: > "$fx/removed.txt"
+out="$(prune)"
+if [[ "$(builder_calls)" == "$exact" ]]; then
+  ok "healthy deploy prunes the build cache with exactly: docker builder prune -f --filter until=72h"
+else
+  bad "healthy deploy build cache prune calls: '$(builder_calls)'"
+fi
+if grep -qF "[prune-deploy-images] pirate-radio: build cache prune (docker builder prune -f --filter until=72h): before 5.723GB (82 entries), after 3.6GB (30 entries), reclaimed 2.1GB" <<<"$out"; then
+  ok "build cache size is logged before and after the prune"
+else
+  bad "build cache before/after log missing"; echo "$out"
+fi
+
+build_fixture
+out="$(prune --dry-run)"
+if [[ -z "$(builder_calls)" ]] && grep -qF "DRY-RUN: would prune build cache with docker builder prune -f --filter until=72h; build cache now 5.723GB (82 entries)" <<<"$out"; then
+  ok "dry run does not prune the build cache and says what it would run"
+else
+  bad "dry run build cache prune calls: '$(builder_calls)'"; echo "$out"
+fi
+
+build_fixture
+out="$(snapshot)"
+if [[ -z "$(builder_calls)" ]]; then
+  ok "snapshot (before the pull) does not prune the build cache"
+else
+  bad "snapshot pruned the build cache: '$(builder_calls)'"
+fi
+
+build_fixture
+set_container_image c1 bbbb unhealthy
+: > "$fx/removed.txt"
+out="$(prune)"; rc=$?
+if [[ -z "$(builder_calls)" && -z "$(removed)" && "$rc" == 0 ]] && grep -q "build cache not pruned" <<<"$out"; then
+  ok "unhealthy deploy does not prune the build cache"
+else
+  bad "unhealthy deploy build cache prune calls: '$(builder_calls)' rc=$rc"; echo "$out"
+fi
+
+build_fixture
+: > "$fx/removed.txt"
+out="$(FAKE_DOCKER_BUILDER_PRUNE_FAIL=1 prune)"; rc=$?
+if [[ "$rc" == 0 ]] && grep -q "build cache prune failed" <<<"$out" && [[ -n "$(removed)" ]]; then
+  ok "failed build cache prune is reported, exits 0, and the image prune still runs"
+else
+  bad "failed build cache prune: rc=$rc removed='$(removed)'"; echo "$out"
+fi
+
+build_fixture
+out="$(FAKE_DOCKER_DF_FAIL=1 prune)"; rc=$?
+if [[ "$rc" == 0 && "$(builder_calls)" == "$exact" ]] && grep -q "before unknown, after unknown" <<<"$out"; then
+  ok "unreadable docker system df logs an unknown size and still prunes"
+else
+  bad "df failure case: rc=$rc calls='$(builder_calls)'"; echo "$out"
+fi
+
+# The deploy dry run returns before deploy_service reaches either prune call.
+if awk '/^deploy_service\(\)/{inside=1} inside && /DRY_RUN.*==.*true/{dry=NR} inside && /prune-deploy-images" snapshot /{snap=NR} inside && /^}/{inside=0} END{exit !(dry && snap && dry < snap)}' "$ROOT/scripts/homelab-deploy"; then
+  ok "homelab-deploy --dry-run returns before the snapshot and prune, so no build cache prune"
+else
+  bad "homelab-deploy dry-run no longer returns before the prune calls"
+fi
+
+
 exit "$fail"

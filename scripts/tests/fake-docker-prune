@@ -5,7 +5,10 @@
 #
 # Failure switches (comma list in FAKE_DOCKER_FAIL): ps, image-ls, image-inspect,
 # inspect. FAKE_DOCKER_EMPTY_PS=1 makes `ps` succeed with no output.
-# FAKE_DOCKER_REFUSE=<id,...> makes `image rm` of those ids fail. Like docker,
+# FAKE_DOCKER_REFUSE=<id,...> makes `image rm` of those ids fail.
+# Every `builder prune` call is appended to builder_prune_calls.txt.
+# FAKE_DOCKER_BUILDER_PRUNE_FAIL=1 makes `builder prune` fail; FAKE_DOCKER_DF_FAIL=1
+# makes `system df` fail. Like docker,
 # an `image rm <id>` of an image that carries more than one tag is refused.
 S="$FAKE_DOCKER_STATE"
 fails=",${FAKE_DOCKER_FAIL:-},"
@@ -80,6 +83,27 @@ for img in json.load(open(f"{state}/images.json")):
         print(created_by)
     break
 PY
+  exit 0
+fi
+if [[ "$1 $2" == "system df" ]]; then
+  # Build cache usage; FAKE_DOCKER_DF_FAIL=1 makes it fail.
+  if [[ -n "${FAKE_DOCKER_DF_FAIL:-}" ]]; then echo "fake docker: system df failed" >&2; exit 1; fi
+  pruned=0; [[ -f "$S/builder_pruned" ]] && pruned=1
+  echo "TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE"
+  echo "Images          65        34        22.28GB   5.21GB (23%)"
+  if [[ "$pruned" == 1 ]]; then
+    echo "Build Cache     30        0         3.6GB     0B"
+  else
+    echo "Build Cache     82        0         5.723GB   3.504GB"
+  fi
+  exit 0
+fi
+if [[ "$1 $2" == "builder prune" ]]; then
+  printf '%s\n' "$*" >> "$S/builder_prune_calls.txt"
+  if [[ -n "${FAKE_DOCKER_BUILDER_PRUNE_FAIL:-}" ]]; then echo "fake docker: builder prune failed" >&2; exit 1; fi
+  touch "$S/builder_pruned"
+  echo "ID	RECLAIMABLE	SIZE"
+  echo "Total:	2.1GB"
   exit 0
 fi
 echo "fake docker: unhandled $*" >&2
