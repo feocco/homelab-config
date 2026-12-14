@@ -10,7 +10,7 @@ to Home Assistant WebRTC (`SNAPSHOT_SOURCES` in its env).
   route except `/health` and `/ready` needs `Authorization: Bearer $NEST_WEB_SNAPSHOT_TOKEN`.
   `GET /cameras`, `GET /snapshot/{camera}` (JPEG plus `X-Snapshot-*` headers),
   `GET /status`, `POST|DELETE /signin`. `/health` is 200 while the process is up;
-  `/ready` is 503 while Google is signed out and is what the `nest_web_snapshot_signed_out`
+  `/ready` is 503 only when a Google session that worked has been signed out (not before the first sign-in) and is what the `nest_web_snapshot_signed_out`
   alert probes.
 - Chrome runs with `mem_limit: 2g` and `pids_limit: 512`.
 - Profile: `data/profile` (mode 700). Not backed up and never copied anywhere:

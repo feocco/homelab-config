@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""The nest-web-snapshot signed-out alert fires only when /ready answers 503.
+
+/ready answers 503 only after a session that worked has been signed out. It answers 200
+while signed in and before the first sign-in, and the probe fails with status 0 when the
+service or the host is down. The alert must fire for the 503 and stay quiet for the rest,
+so an outage is reported by the HTTP probe alert, not as "session expired, do not restart".
+
+This test lifts the rule's PromQL and its for-duration out of rules.yml and feeds promtool
+the probe_http_status_code series each case produces.
+
+promtool comes from PATH, else from the prom/prometheus image pinned in the monitor compose file.
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+RULES = REPO / "services" / "homelab-monitor" / "grafana" / "provisioning" / "alerting" / "rules.yml"
+COMPOSE = REPO / "services" / "homelab-monitor" / "docker-compose.yml"
+UID = "nest_web_snapshot_signed_out"
+ALERT = "GoogleSessionExpired"
+NL = chr(10)
+
+LABELS = 'job="blackbox-ready",service="nest-web-snapshot",instance="http://host.docker.internal:8114/ready"'
+SERIES = "probe_http_status_code{" + LABELS + "}"
+SUCCESS = "probe_success{" + LABELS + "}"
+
+
+def success_values(values: str) -> str:
+    out = []
+    for token in values.split():
+        value, _, repeat = token.partition("x")
+        ok = "1" if value.startswith("2") else "0"
+        out.append(ok + ("x" + repeat if repeat else ""))
+    return " ".join(out)
+
+# One sample a minute. Values are the HTTP status the probe saw; 0 means no response.
+CASES = {
+    "signed in: /ready 200": ("200x60", []),
+    "session expired: /ready 503 for 30 minutes": ("200x5 503x55", [25, 30, 50]),
+    "session expired, but for less than 15 minutes": ("200x5 503x8 200x47", []),
+    "service down: probe status 0": ("200x5 0x55", []),
+    "service down after an expired session": ("503x5 0x55", []),
+    "unexpected /ready status 500": ("200x5 500x55", []),
+}
+
+
+def rule_body() -> str:
+    text = RULES.read_text(encoding="utf-8")
+    if f"uid: {UID}" not in text:
+        raise SystemExit(f"{RULES} has no {UID} rule")
+    return text.split(f"uid: {UID}", 1)[1].split(NL + "      - uid:", 1)[0]
+
+
+def promtool_command(workdir: Path) -> list[str]:
+    if shutil.which("promtool"):
+        return ["promtool", "test", "rules", "tests.yml"]
+    if shutil.which("docker"):
+        image = re.search(r"image: (prom/prometheus:" + chr(92) + "S+)", COMPOSE.read_text(encoding="utf-8"))
+        if not image:
+            raise SystemExit("no prom/prometheus image in the monitor compose file")
+        return [
+            "docker", "run", "--rm", "--entrypoint", "promtool",
+            "-v", f"{workdir}:/t:ro", "-w", "/t", image.group(1),
+            "test", "rules", "tests.yml",
+        ]
+    raise SystemExit("promtool or docker is required to run the signed-out rule test")
+
+
+def main() -> int:
+    body = rule_body()
+    expr = re.search(r"^" + chr(92) + "s+expr: (.+)$", body, re.MULTILINE)
+    hold = re.search(r"^" + chr(92) + "s+for: (" + chr(92) + "S+)$", body, re.MULTILINE)
+    if not expr or not hold:
+        raise SystemExit(f"{UID} has no expr or for")
+    failures = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        workdir = Path(tmp)
+        workdir.chmod(0o755)
+        (workdir / "rule.yml").write_text(
+            NL.join([
+                "groups:", "  - name: signed-out", "    rules:",
+                f"      - alert: {ALERT}", f"        expr: {expr.group(1).strip()}",
+                f"        for: {hold.group(1)}", "",
+            ]),
+            encoding="utf-8",
+        )
+        for name, (values, alert_minutes) in CASES.items():
+            checks: list[str] = []
+            for minute in (10, 25, 30, 50):
+                checks.append(f"      - eval_time: {minute}m")
+                checks.append(f"        alertname: {ALERT}")
+                if minute in alert_minutes:
+                    checks += ["        exp_alerts:", "          - exp_labels: {job: blackbox-ready, service: nest-web-snapshot, instance: 'http://host.docker.internal:8114/ready'}"]
+            (workdir / "tests.yml").write_text(
+                NL.join([
+                    "rule_files:", "  - rule.yml", "evaluation_interval: 1m", "tests:",
+                    f"  - name: '{name}'", "    interval: 1m", "    input_series:",
+                    f"      - series: '{SERIES}'", f"        values: '{values}'",
+                f"      - series: '{SUCCESS}'", f"        values: '{success_values(values)}'",
+                    "    alert_rule_test:", *checks, "",
+                ]),
+                encoding="utf-8",
+            )
+            result = subprocess.run(promtool_command(workdir), cwd=workdir, text=True, capture_output=True, check=False)
+            ok = result.returncode == 0
+            failures += 0 if ok else 1
+            print(f"{'PASS' if ok else 'FAIL'}: {name}")
+            if not ok:
+                print(result.stdout + result.stderr, end="")
+    if failures:
+        print(f"FAIL: {failures} signed-out rule case(s) failed", file=sys.stderr)
+        return 1
+    print("PASS: the signed-out alert fires only on a sustained /ready 503")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

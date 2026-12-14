@@ -110,7 +110,7 @@ groups:
                 type: prometheus
                 uid: prometheus
               editorMode: code
-              expr: probe_success{job="blackbox-ready",service="nest-web-snapshot"} == bool 0
+              expr: probe_http_status_code{job="blackbox-ready",service="nest-web-snapshot"} == 503
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
