@@ -263,6 +263,33 @@ on the host that owns the runner first, and on the peer if you also want to
 silence its alerts, then remove the file afterwards. The same file also pauses
 Wi-Fi self-heal on the Mac mini (see below).
 
+### Grok Bot updates (Mac mini)
+
+Grok Bot stages updates with Squirrel.Mac and applies them when the app quits.
+Its own "auto update when idle" setting only restarts the app when the screen is
+locked or the screensaver is active, which never happens on the always-awake Mac
+mini, so staged updates waited for a manual quit.
+
+`scripts/install-runner-watchdog macmini install` also installs
+`grok-bot-update` into `~/runner-watchdog` and the LaunchAgent
+`com.feocco.runner-watchdog.grok-bot-update` (from
+`scripts/launchd/com.feocco.runner-watchdog.grok-bot-update.plist`) that runs it
+at 03:15, 03:35 and 03:55. Each run:
+
+- does nothing unless ShipIt has a staged bundle newer than the installed app,
+- skips while local execution is active (any child of the local-exec daemon, or
+  its `inflightCount` above 0) and never kills work,
+- writes `~/runner-watchdog/state/desktop-app-planned-restart`, quits the app
+  with AppleScript `quit`, waits for ShipIt to install, relaunches with
+  `open -b` if needed, checks the version, and removes the marker.
+
+While that marker exists, the watchdog's desktop-app check skips, so it does not
+relaunch the old bundle mid-install or count the gap as downtime. A marker older
+than 30 minutes is treated as stale and removed. The log is
+`~/Library/Logs/runner-watchdog/grok-bot-update.log`. Check state with
+`~/runner-watchdog/grok-bot-update status`; preview a run with
+`~/runner-watchdog/grok-bot-update run --dry-run --ignore-window`.
+
 ### Wi-Fi self-heal (Mac mini)
 
 When `WIFI_SELF_HEAL=1` (the macmini installer only), the same watchdog

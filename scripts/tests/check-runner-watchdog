@@ -11,6 +11,7 @@ import os
 import stat
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -909,6 +910,39 @@ def test_desktop_app_watch(tmp: Path, broker) -> None:
         "watch off must not launch the app",
     )
 
+    # A planned restart by grok-bot-update: fresh marker skips the check and
+    # clears the down timer; a stale marker is removed and the check resumes.
+    planned = setup.dir / "attempts" / "desktop-app-planned-restart"
+    files["ps_mode"].write_text("missing")
+    files["open_log"].write_text("")
+    down.write_text(str(int(time.time()) - 900) + "\n")
+    planned.write_text("pid=1\n")
+    downs_before = sum(item["tag"] == "rw-desktop-app-down" for item in broker.notifications)
+    held = setup.run(**env)
+    expect(held.returncode == 0, f"planned-restart run failed: {held.stdout}{held.stderr}")
+    expect(
+        (files["open_log"].read_text() if files["open_log"].exists() else "") == "",
+        "a fresh planned-restart marker must not relaunch the desktop app",
+    )
+    expect(not down.exists(), "a planned restart must not count as downtime")
+    expect(planned.exists(), "a fresh planned-restart marker must stay")
+    expect(
+        sum(item["tag"] == "rw-desktop-app-down" for item in broker.notifications) == downs_before,
+        "a planned restart must not notify",
+    )
+    old = time.time() - 40 * 60
+    os.utime(planned, (old, old))
+    stale = setup.run(**env)
+    expect(stale.returncode == 0, f"stale-marker run failed: {stale.stdout}{stale.stderr}")
+    expect(not planned.exists(), "a stale planned-restart marker must be removed")
+    expect(
+        (files["open_log"].read_text() if files["open_log"].exists() else "").strip() == f"-b {bundle}",
+        "after a stale marker is removed the normal relaunch must resume",
+    )
+    files["ps_mode"].write_text("running")
+    setup.run(**env)
+    files["open_log"].write_text("")
+
     # maintenance pauses before any launch, even when the app is missing.
     (setup.dir / "attempts" / "maintenance").write_text("")
     files["ps_mode"].write_text("missing")
@@ -953,13 +987,18 @@ def test_installer() -> None:
         "DESKTOP_APP_WATCH=1" in mac_plan.stdout,
         f"macmini dry run should enable the desktop-app watch:\n{mac_plan.stdout}{mac_plan.stderr}",
     )
+    expect("grok-bot-update" not in plan.stdout, f"NAS install must not install grok-bot-update:\n{plan.stdout}")
+    expect(
+        "com.feocco.runner-watchdog.grok-bot-update.plist" in mac_plan.stdout,
+        f"macmini dry run should mention the grok-bot-update LaunchAgent:\n{mac_plan.stdout}{mac_plan.stderr}",
+    )
     expect(
         "com.feocco.runner-watchdog.caffeinate.plist" in mac_plan.stdout,
         f"macmini dry run should mention the caffeinate LaunchAgent:\n{mac_plan.stdout}{mac_plan.stderr}",
     )
     expect(
-        mac_plan.stdout.count("(mode 644)") == 2,
-        f"macmini dry run should chmod 644 both LaunchAgent plists:\n{mac_plan.stdout}{mac_plan.stderr}",
+        mac_plan.stdout.count("(mode 644)") == 3,
+        f"macmini dry run should chmod 644 all three LaunchAgent plists:\n{mac_plan.stdout}{mac_plan.stderr}",
     )
     expect(installer("nowhere", "install").returncode == 2, "an unknown host must be refused")
 

@@ -351,6 +351,22 @@ desktop_app_watch() {
   fi
   down_file="$STATE_DIR/desktop-app-down-since"
   hung_file="$STATE_DIR/desktop-app-hung-pid"
+  # grok-bot-update writes state/desktop-app-planned-restart while it quits and
+  # relaunches the app to apply a staged update. Treat that gap as planned: do
+  # not relaunch the old bundle while ShipIt swaps it, and do not count it as
+  # downtime. A marker older than 30 minutes is stale (the job died), so remove
+  # it and resume the normal check.
+  planned_file="$STATE_DIR/desktop-app-planned-restart"
+  if [ -e "$planned_file" ]; then
+    if [ -n "$(find "$planned_file" -mmin +30 2>/dev/null)" ]; then
+      rm -f "$planned_file"
+      log "desktop app: removed stale planned-restart marker $planned_file"
+    else
+      rm -f "$STATE_DIR/desktop-app-down-since" "$STATE_DIR/desktop-app-hung-pid"
+      log "desktop app: planned restart in progress ($planned_file); skipping desktop-app check"
+      return 0
+    fi
+  fi
   down_secs="${DESKTOP_APP_DOWN_SECONDS:-600}"
   tag="rw-desktop-app-down"
 
