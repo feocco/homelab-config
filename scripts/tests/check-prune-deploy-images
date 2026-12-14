@@ -664,20 +664,20 @@ else
 fi
 
 # Build cache prune: runs only after a healthy deploy, never in a dry run or a
-# snapshot, uses exactly "docker builder prune -f --filter until=72h", logs the
+# snapshot, uses exactly "docker builder prune -a -f --filter until=72h", logs the
 # build-cache size before and after, and never fails the deploy.
 builder_calls() { cat "$fx/builder_prune_calls.txt" 2>/dev/null | tr '\n' ';'; }
-exact="builder prune -f --filter until=72h;"
+exact="builder prune -a -f --filter until=72h;"
 
 build_fixture
 : > "$fx/removed.txt"
 out="$(prune)"
 if [[ "$(builder_calls)" == "$exact" ]]; then
-  ok "healthy deploy prunes the build cache with exactly: docker builder prune -f --filter until=72h"
+  ok "healthy deploy prunes the build cache with exactly: docker builder prune -a -f --filter until=72h"
 else
   bad "healthy deploy build cache prune calls: '$(builder_calls)'"
 fi
-if grep -qF "[prune-deploy-images] pirate-radio: build cache prune (docker builder prune -f --filter until=72h): before 5.723GB (82 entries), after 3.6GB (30 entries), reclaimed 2.1GB" <<<"$out"; then
+if grep -qF "[prune-deploy-images] pirate-radio: build cache prune (docker builder prune -a -f --filter until=72h): before 5.723GB (82 entries), after 3.6GB (30 entries), reclaimed 2.1GB" <<<"$out"; then
   ok "build cache size is logged before and after the prune"
 else
   bad "build cache before/after log missing"; echo "$out"
@@ -685,7 +685,7 @@ fi
 
 build_fixture
 out="$(prune --dry-run)"
-if [[ -z "$(builder_calls)" ]] && grep -qF "DRY-RUN: would prune build cache with docker builder prune -f --filter until=72h; build cache now 5.723GB (82 entries)" <<<"$out"; then
+if [[ -z "$(builder_calls)" ]] && grep -qF "DRY-RUN: would prune build cache with docker builder prune -a -f --filter until=72h; build cache now 5.723GB (82 entries)" <<<"$out"; then
   ok "dry run does not prune the build cache and says what it would run"
 else
   bad "dry run build cache prune calls: '$(builder_calls)'"; echo "$out"
