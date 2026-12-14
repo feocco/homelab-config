@@ -1,0 +1,23 @@
+services:
+  nest-web-snapshot:
+    image: ghcr.io/feocco/nest-web-snapshot:latest
+    platform: ${SERVICE_PLATFORM:-linux/amd64}
+    container_name: nest-web-snapshot
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      # Bearer API. homelab-functions reaches it at host.docker.internal:8112.
+      - "${HOST_BIND_ADDR:-127.0.0.1}:${SERVICE_PORT:-8112}:8112"
+      # noVNC sign-in view. Nothing listens here unless POST /signin opened a
+      # window; it closes itself once signed in or after SIGNIN_MINUTES.
+      - "${HOST_BIND_ADDR:-127.0.0.1}:${SIGNIN_PORT:-8113}:6080"
+    volumes:
+      - ./data:/data
+    shm_size: "1gb"
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "1"
+        compress: "false"

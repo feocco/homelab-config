@@ -1,0 +1,26 @@
+service: nest-web-snapshot
+kind: app
+host: macmini
+source_repo: feocco/nest-web-snapshot
+image: ghcr.io/feocco/nest-web-snapshot:latest
+public_image: false
+container: nest-web-snapshot
+http_port: 8112
+port_env: SERVICE_PORT
+health_path: /health
+api_framework: aiohttp
+live_base_url: http://maclabs-mac-mini.taildf3445.ts.net:8112
+tailnet: true
+monitoring: true
+sre: true
+route_exempt_reason: machine API for homelab-functions plus a temporary sign-in view, both tailnet only
+dashboard_name: Nest Web Snapshot
+dashboard_group: Runtime Services
+dashboard_description: Full-resolution Nest camera stills from the Google Home web live view
+dashboard_icon: mdi-cctv
+dashboard_url: https://github.com/feocco/nest-web-snapshot
+secrets:
+  - NEST_WEB_SNAPSHOT_TOKEN
+# No storage: entry on purpose. data/profile is a signed-in Google browser
+# profile: it is never backed up or copied (docs/storage-guide.md). If it is
+# lost, sign in again with POST /signin.

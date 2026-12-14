@@ -108,3 +108,7 @@ services:
   homelab-backup:
     path: services/homelab-backup
     enabled: true
+
+  nest-web-snapshot:
+    path: services/nest-web-snapshot
+    enabled: true
