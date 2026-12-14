@@ -198,6 +198,21 @@ keep using `GITHUB_TOKEN` (`actions: read`). If the secret is missing or the
 token expires, detect fails with `RUNNER_WATCH_RUNNERS_TOKEN is unset` or a
 403, and runner outages go undetected until it is rotated.
 
+**Token settings and rotation.** Create the fine-grained token with resource
+owner `feocco`, repository access "Only select repositories" set to
+`feocco/homelab-config`, repository permission Administration: Read-only
+(Metadata: Read-only is added automatically), no account permissions, and an
+**expiration of 90 days**. Store it as the Actions secret
+`RUNNER_WATCH_RUNNERS_TOKEN` by name only.
+
+**Rotation reminder.** Rotate the token before it expires, at most every 90
+days. Record the expiry date when the secret is set or rotated, and set a
+reminder for 7 days before that date to create a replacement token with the
+same settings and update the secret. After rotating, dispatch `Runner watch`
+and confirm the run is green. Until a detect failure sends a phone alert, a
+red `Runner watch` run is the only sign that the token expired or was
+revoked, so check the workflow's recent runs when runner alerts seem quiet.
+
 `Runner watch notify` runs on the macmini runner and phones Joe through
 homelab-functions at `http://127.0.0.1:8091`. The broker is on the tailnet, so
 the GitHub-hosted job only records the incident. The notification ledger is
