@@ -45,6 +45,20 @@
       "source": "data/pebble-audio"
     },
     {
+      "service": "homelab-functions",
+      "name": "vision",
+      "kind": "sqlite",
+      "path": "/stores/homelab-functions/data/vision.sqlite3",
+      "source": "data/vision.sqlite3"
+    },
+    {
+      "service": "homelab-functions",
+      "name": "camera",
+      "kind": "files",
+      "path": "/stores/homelab-functions/data/camera",
+      "source": "data/camera"
+    },
+    {
       "service": "homelab-sre-agent",
       "name": "sre-agent",
       "kind": "sqlite",
