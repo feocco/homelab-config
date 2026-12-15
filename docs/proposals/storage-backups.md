@@ -1,11 +1,14 @@
 # Proposal: scheduled backups, then maybe a shared Postgres
 
-Status: proposal. Nothing here is deployed.
+Status: scheduled backups shipped. This page keeps the original shape.
+Shared Postgres stays deferred. The live inventory is `docs/storage-guide.md`.
+The schedule is `services/homelab-backup/README.md`.
 
-## 1. Scheduled backups (recommended next)
+## 1. Scheduled backups (original shape)
 
-Problem: no store has a scheduled backup or a tested restore. The S3
-`db-backups/` prefix has a 365-day lifecycle but nothing writes to it.
+This is the shape that was proposed. It is not a plan to build another
+backup system. The live service already writes the weekly archive to S3
+`db-backups/`.
 
 Shape:
 
@@ -23,8 +26,8 @@ Shape:
 - Prometheus scrapes last-success timestamps so Grafana and the SRE agent see
   a stale backup.
 
-Tier: new service and new secret mapping are normal ops. Writing to S3 uses
-an existing bucket and lifecycle.
+The service and the S3 archive shipped. Writing to S3 uses the existing
+bucket and lifecycle.
 
 ## 2. Shared Postgres (deferred)
 
@@ -37,5 +40,4 @@ declaration, with the password in Actions secrets. Existing upstream-app
 databases (Authentik, Mealie, Pirate Radio, streaming-sessions) stay where
 they are. Moving any of them is a separate major-tier migration.
 
-Tier: the new instance is normal ops once scheduled backups exist. Moving
-existing data into it is major.
+Tier: the new instance is normal ops. Moving existing data into it is major.

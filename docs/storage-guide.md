@@ -115,5 +115,5 @@ Not now. The four Postgres instances belong to upstream apps that pin
 different major versions, and moving their data is a major-tier migration
 with little gain. A shared instance would also put Authentik's database next
 to experiments. Bot-built features fit SQLite or the homelab-functions ledger
-today. The gap that matters is backups. Revisit a shared instance when two
-new services need Postgres; the proposal lists the trigger and the shape.
+today. Revisit a shared instance when two new services need Postgres; the
+proposal lists the trigger and the shape.

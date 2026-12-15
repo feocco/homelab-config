@@ -64,9 +64,8 @@ Mealie's documentation warns that PostgreSQL major-version upgrades require
 manual steps. Do not change the Postgres major image tag without planning a
 database upgrade or dump/restore.
 
-Backup TODO: fold Mealie into the broader homelab backup strategy. At minimum,
-that plan needs scheduled PostgreSQL dumps plus `data/app` archives, restore
-testing, retention policy, and off-host storage.
+Postgres, recipe images, and users are already in the homelab backup. See
+`docs/storage-guide.md`.
 
 ## AI Provider
 
