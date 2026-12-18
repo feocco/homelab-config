@@ -17,7 +17,8 @@ Keep application code and runtime configuration separate.
 - NAS runtime path is `/volume1/docker/homelab-config`.
 - Mac mini runtime path is `${HOME}/homelab-config-runtime`.
 - Never commit real secrets. Use `.env.example` and tracked `.env.config` for
-  non-secret runtime config, with runtime `.env` files rendered on the NAS.
+  non-secret runtime config, with runtime `.env` files rendered on whichever
+  host deploys the service.
 
 ## Workflow
 
