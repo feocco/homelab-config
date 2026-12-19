@@ -1064,9 +1064,13 @@ def test_grok_bot_update_daemon_state(tmp: Path) -> None:
         f"corrupt daemon state must fail closed as busy: {local_exec_line(corrupt)}",
     )
 
-    state.write_text(json.dumps({"pid": 999999, "inflightCount": 2}) + "\n")
+    state.write_text(json.dumps({"pid": 999999, "inflightCount": 0}) + "\n")
     state.chmod(0)
     try:
+        expect(
+            not os.access(state, os.R_OK),
+            "chmod 0 left the daemon state file readable; cannot prove the unreadable case",
+        )
         unreadable = grok_update_status(home)
     finally:
         state.chmod(0o644)

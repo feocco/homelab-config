@@ -96,11 +96,14 @@ except Exception:
     pass' "$DAEMON_STATE" 2>/dev/null
 }
 
-# Print inflightCount. A missing state file means no daemon state (idle, 0).
-# If the file exists but cannot be read or parsed, or inflightCount is present
+# Print inflightCount. A missing state path means no daemon state (idle, 0).
+# If the path exists but cannot be read or parsed, or inflightCount is present
 # and not a non-negative integer, return 1 so the caller fails closed.
 daemon_inflight() {
-  [ -f "$DAEMON_STATE" ] || { echo 0; return 0; }
+  if [ ! -e "$DAEMON_STATE" ] && [ ! -L "$DAEMON_STATE" ]; then
+    echo 0
+    return 0
+  fi
   /usr/bin/python3 -c 'import json,sys
 try:
     data = json.load(open(sys.argv[1]))
