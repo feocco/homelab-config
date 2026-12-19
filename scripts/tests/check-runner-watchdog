@@ -20,6 +20,7 @@ WATCHDOG = SCRIPTS / "runner-watchdog"
 RESTART = SCRIPTS / "runner-restart-local"
 INSTALL = SCRIPTS / "install-runner-watchdog"
 RUNNER_WATCH = SCRIPTS / "runner-watch"
+GROK_UPDATE = SCRIPTS / "grok-bot-update"
 
 
 def load_broker():
@@ -1007,6 +1008,83 @@ def os_is_mac() -> bool:
     return os.uname().sysname == "Darwin"
 
 
+def grok_update_status(home: Path) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "HOME": str(home)}
+    return subprocess.run(
+        [str(GROK_UPDATE), "status"],
+        text=True,
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+
+
+def local_exec_line(result: subprocess.CompletedProcess[str]) -> str:
+    for line in result.stdout.splitlines():
+        if line.startswith("local exec:"):
+            return line
+    raise AssertionError(f"status did not report local exec:\n{result.stdout}{result.stderr}")
+
+
+def test_grok_bot_update_daemon_state(tmp: Path) -> None:
+    """grok-bot-update status is the public busy/idle report the nightly run uses."""
+    home = tmp / "grok-bot-update-home"
+    state_dir = home / ".grokbot"
+    state_dir.mkdir(parents=True)
+    state = state_dir / "local-exec-daemon.json"
+
+    missing = grok_update_status(home)
+    expect(missing.returncode == 0, f"missing-file status failed: {missing.stdout}{missing.stderr}")
+    expect(
+        local_exec_line(missing) == "local exec: idle",
+        f"a missing daemon state file must stay idle: {local_exec_line(missing)}",
+    )
+
+    state.write_text(json.dumps({"pid": 999999, "inflightCount": 0}) + "\n")
+    idle = grok_update_status(home)
+    expect(idle.returncode == 0, f"inflight-0 status failed: {idle.stdout}{idle.stderr}")
+    expect(
+        local_exec_line(idle) == "local exec: idle",
+        f"inflightCount 0 must stay idle: {local_exec_line(idle)}",
+    )
+
+    state.write_text(json.dumps({"pid": 999999, "inflightCount": 2}) + "\n")
+    busy = grok_update_status(home)
+    expect(busy.returncode == 0, f"inflight-2 status failed: {busy.stdout}{busy.stderr}")
+    expect(
+        local_exec_line(busy) == "local exec: busy: local-exec daemon reports inflightCount=2",
+        f"inflightCount > 0 must stay busy: {local_exec_line(busy)}",
+    )
+
+    state.write_text("{not json\n")
+    corrupt = grok_update_status(home)
+    expect(corrupt.returncode == 0, f"corrupt-state status failed: {corrupt.stdout}{corrupt.stderr}")
+    expect(
+        local_exec_line(corrupt).startswith("local exec: busy:"),
+        f"corrupt daemon state must fail closed as busy: {local_exec_line(corrupt)}",
+    )
+
+    state.write_text(json.dumps({"pid": 999999, "inflightCount": 2}) + "\n")
+    state.chmod(0)
+    try:
+        unreadable = grok_update_status(home)
+    finally:
+        state.chmod(0o644)
+    expect(unreadable.returncode == 0, f"unreadable-state status failed: {unreadable.stdout}{unreadable.stderr}")
+    expect(
+        local_exec_line(unreadable).startswith("local exec: busy:"),
+        f"unreadable daemon state must fail closed as busy: {local_exec_line(unreadable)}",
+    )
+
+    state.write_text(json.dumps({"pid": 999999, "inflightCount": "nope"}) + "\n")
+    non_numeric = grok_update_status(home)
+    expect(non_numeric.returncode == 0, f"non-numeric status failed: {non_numeric.stdout}{non_numeric.stderr}")
+    expect(
+        local_exec_line(non_numeric).startswith("local exec: busy:"),
+        f"non-numeric inflightCount must fail closed as busy: {local_exec_line(non_numeric)}",
+    )
+
+
 def main() -> None:
     broker = WATCH.Broker()
     try:
@@ -1022,6 +1100,7 @@ def main() -> None:
             test_restart_docker(tmp)
             test_wifi_self_heal(tmp, broker)
             test_desktop_app_watch(tmp, broker)
+            test_grok_bot_update_daemon_state(tmp)
             test_installer()
     finally:
         broker.close()
