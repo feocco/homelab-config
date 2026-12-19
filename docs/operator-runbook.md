@@ -277,8 +277,9 @@ mini, so staged updates waited for a manual quit.
 at 03:15, 03:35 and 03:55. Each run:
 
 - does nothing unless ShipIt has a staged bundle newer than the installed app,
-- skips while local execution is active (any child of the local-exec daemon, or
-  its `inflightCount` above 0) and never kills work,
+- skips while local execution is active (any child of the local-exec daemon,
+  its `inflightCount` above 0, or a daemon state file that exists but cannot
+  be read or parsed) and never kills work,
 - writes `~/runner-watchdog/state/desktop-app-planned-restart`, quits the app
   with AppleScript `quit`, waits for ShipIt to install, relaunches with
   `open -b` if needed, checks the version, and removes the marker.

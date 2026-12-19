@@ -19,7 +19,8 @@
 #      update bundle whose version is newer than the installed one),
 #   2. outside 03:00-03:59 it only logs (unless --ignore-window, manual use),
 #   3. skips the night while local execution is active: any child process of the
-#      local-exec daemon, or a daemon inflightCount above 0. It never kills work,
+#      local-exec daemon, a daemon inflightCount above 0, or a daemon state file
+#      that exists but cannot be read or parsed. It never kills work,
 #   4. writes state/desktop-app-planned-restart so the runner-watchdog desktop-app
 #      check treats the gap as planned. It must not relaunch the old bundle while
 #      ShipIt swaps it, and must not phone Joe. state/maintenance is not used
@@ -95,13 +96,28 @@ except Exception:
     pass' "$DAEMON_STATE" 2>/dev/null
 }
 
+# Print inflightCount. A missing state path means no daemon state (idle, 0).
+# If the path exists but cannot be read or parsed, or inflightCount is present
+# and not a non-negative integer, return 1 so the caller fails closed.
 daemon_inflight() {
-  [ -f "$DAEMON_STATE" ] || { echo 0; return; }
+  if [ ! -e "$DAEMON_STATE" ] && [ ! -L "$DAEMON_STATE" ]; then
+    echo 0
+    return 0
+  fi
   /usr/bin/python3 -c 'import json,sys
 try:
-    print(int(json.load(open(sys.argv[1])).get("inflightCount") or 0))
+    data = json.load(open(sys.argv[1]))
 except Exception:
-    print(0)' "$DAEMON_STATE" 2>/dev/null
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+if "inflightCount" not in data:
+    print(0)
+    raise SystemExit(0)
+val = data["inflightCount"]
+if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+    sys.exit(1)
+print(val)' "$DAEMON_STATE" 2>/dev/null
 }
 
 # Print one line per descendant process of $1: "pid command".
@@ -135,8 +151,16 @@ local_exec_busy() {
       return 0
     fi
   fi
-  inflight=$(daemon_inflight)
-  case "$inflight" in ''|*[!0-9]*) inflight=0 ;; esac
+  if ! inflight=$(daemon_inflight); then
+    BUSY_REASON="local-exec daemon state exists but could not be read or parsed: $DAEMON_STATE"
+    return 0
+  fi
+  case "$inflight" in
+    ''|*[!0-9]*)
+      BUSY_REASON="local-exec daemon inflightCount is not a number"
+      return 0
+      ;;
+  esac
   if [ "$inflight" -gt 0 ]; then
     BUSY_REASON="local-exec daemon reports inflightCount=$inflight"
     return 0
