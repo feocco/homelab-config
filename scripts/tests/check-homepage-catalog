@@ -154,7 +154,7 @@ assert_contains "${homepage_tmp}/services.yaml" 'https://github.com/feocco/homel
 assert_contains "${homepage_tmp}/services.yaml" 'Homelab Docs'
 assert_contains "${homepage_tmp}/services.yaml" 'https://docs.home.feocco.com/'
 assert_contains "${homepage_tmp}/services.yaml" 'Service Catalog'
-assert_contains "${homepage_tmp}/services.yaml" 'https://github.com/feocco/homelab-config#which-command-should-i-use'
+assert_contains "${homepage_tmp}/services.yaml" 'https://docs.home.feocco.com/services/'
 assert_contains "${homepage_tmp}/services.yaml" 'AWS Console'
 assert_contains "${homepage_tmp}/services.yaml" 'Replit'
 assert_contains "${homepage_tmp}/services.yaml" 'icon: /icons/si-replit.svg'

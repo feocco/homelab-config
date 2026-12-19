@@ -56,7 +56,7 @@ links:
     icon: mdi-sitemap
   - name: Service Catalog
     group: Sources of Truth
-    href: https://github.com/feocco/homelab-config#which-command-should-i-use
+    href: https://docs.home.feocco.com/services/
     description: Generated service inventory entrypoint
     icon: mdi-view-list
   - name: Deployment Truth
