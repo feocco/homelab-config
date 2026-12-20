@@ -148,8 +148,9 @@ convention should move one service at a time:
    `api_framework`.
 5. Run config validation before deploy and live validation after deploy.
 
-The first pilots are `hello-nas` and `homelab-functions`. The remaining active
-services should be migrated separately after the convention lands.
+The generated service index reports which enabled services declare `docs_path`
+and which still need separate app-repo work. Migrate remaining services one at
+a time.
 
 See [Service Docs Migration](service-docs-migration.md) for the executable task
 flow agents should follow for one service.

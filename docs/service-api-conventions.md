@@ -44,20 +44,11 @@ docs URL. The generated `siteMonitor` still checks `health_path`.
 
 ## Current Divergence
 
-Initial local inspection found these API framework differences:
-
-| Service | Current API framework | Notes |
-| --- | --- | --- |
-| `hello-nas` | Python `http.server` | Pilot service. |
-| `homelab-functions` | `aiohttp` | Pilot service with protected APIs. |
-| `laundry-monitor` | Python `http.server` | Health/status service. |
-| `instacart-history-service` | `FastAPI` | Purchase history and recommendation API. |
-| `hass-janitor` | Python `http.server` | Protected mutation API. |
-| `bedtime` | `aiohttp` | Health endpoint only. |
-| `plant-monitor` | `aiohttp` | Health/status-style backend. |
-
-Sampled services did not already expose OpenAPI or Swagger endpoints before
-the first pilot migration.
+Services do not share one API framework. Each migrated service records the
+framework it uses in `api_framework` in `services/<service>/ops.yaml`. The
+generated service catalog and the docs service index are the current
+inventory. `scripts/validate-service-rollout` enforces the valid
+`api_framework` values.
 
 ## Migration Checklist
 
