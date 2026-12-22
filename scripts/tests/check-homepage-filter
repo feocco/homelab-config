@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""Drive the Homepage tile filter against Homepage v1.13.2 DOM structure."""
+from __future__ import annotations
+
+import argparse
+import html
+import http.server
+import json
+import pathlib
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+
+FIXTURE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Homepage filter fixture</title>
+  <link rel="stylesheet" href="/custom.css">
+</head>
+<body>
+  <div id="page_wrapper">
+    <div id="inner_wrapper" tabindex="-1">
+      <div id="information-widgets">
+        <div id="widgets-wrap">
+          <div class="grow information-widget-search">
+            <form id="ddg-search" action="https://duckduckgo.com/" method="get" target="_blank">
+              <input name="q" placeholder="Search" value="">
+              <button type="submit">DuckDuckGo</button>
+            </form>
+          </div>
+          <div id="information-widgets-right"></div>
+        </div>
+      </div>
+      <div id="layout-groups">
+        <div class="services-group">
+          <h2 class="service-group-name">Daily Ops</h2>
+          <ul class="services-list">
+            <li class="service" data-name="Mealie">
+              <div class="service-card">
+                <a href="https://mealie.example/" class="service-title-text">
+                  <div class="service-name">Mealie
+                    <p class="service-description">Recipes and meal planning</p>
+                  </div>
+                </a>
+              </div>
+            </li>
+            <li class="service" data-name="Homebox">
+              <div class="service-card">
+                <a href="https://inventory.example/" class="service-title-text">
+                  <div class="service-name">Homebox
+                    <p class="service-description">Home inventory and asset tracking</p>
+                  </div>
+                </a>
+              </div>
+            </li>
+          </ul>
+        </div>
+        <div class="services-group">
+          <h2 class="service-group-name">Runtime Services</h2>
+          <ul class="services-list">
+            <li class="service" data-name="Plant Monitor">
+              <div class="service-card">
+                <a href="https://plants.example/" class="service-title-text">
+                  <div class="service-name">Plant Monitor
+                    <p class="service-description">Home Assistant plant notifications</p>
+                  </div>
+                </a>
+              </div>
+            </li>
+          </ul>
+        </div>
+        <div class="bookmark-group">
+          <h2 class="bookmark-group-name">Repositories</h2>
+          <ul class="bookmark-list">
+            <li class="bookmark" data-name="homelab-config">
+              <a href="https://github.com/example/homelab-config" title="homelab-config">
+                <div class="bookmark-name">homelab-config</div>
+                <div class="bookmark-description">github.com</div>
+              </a>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script src="/custom.js"></script>
+  <script src="/probe.js"></script>
+</body>
+</html>
+"""
+
+PROBE = r"""
+(function () {
+  const result = { ok: false, steps: [] };
+  function visible(el) {
+    if (!el) return false;
+    let node = el;
+    while (node && node !== document.documentElement) {
+      if (node.hidden) return false;
+      const style = window.getComputedStyle(node);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+      node = node.parentElement;
+    }
+    return true;
+  }
+  function tileByName(name) {
+    return Array.from(document.querySelectorAll("li.service, li.bookmark")).find(
+      (el) => (el.getAttribute("data-name") || "") === name
+    );
+  }
+  function groupByName(name) {
+    return Array.from(document.querySelectorAll(".services-group, .bookmark-group")).find((el) => {
+      const heading = el.querySelector(".service-group-name, .bookmark-group-name");
+      return heading && heading.textContent.trim() === name;
+    });
+  }
+  function record(name, pass, detail) {
+    result.steps.push({ name, pass, detail: detail || "" });
+  }
+  function finish() {
+    result.ok = result.steps.every((step) => step.pass);
+    const pre = document.createElement("pre");
+    pre.id = "filter-probe-result";
+    pre.textContent = JSON.stringify(result);
+    document.body.appendChild(pre);
+    document.title = result.ok ? "FILTER_OK" : "FILTER_FAIL";
+  }
+  function setQuery(input, value) {
+    input.value = value;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  function run() {
+    const input = document.querySelector("#homelab-tile-filter input");
+    record("filter input exists", Boolean(input), input ? input.placeholder : "missing");
+    if (!input) {
+      finish();
+      return;
+    }
+    record(
+      "placeholder describes filtering",
+      /filter/i.test(input.placeholder) && !/duckduckgo/i.test(input.placeholder),
+      input.placeholder
+    );
+    record(
+      "duckduckgo widget is gone or inert",
+      !document.querySelector(".information-widget-search input, #ddg-search input") ||
+        document.querySelector(".information-widget-search")?.hidden === true ||
+        window.getComputedStyle(document.querySelector(".information-widget-search")).display === "none",
+      "search widget"
+    );
+
+    setQuery(input, "MeAl");
+    const mealie = tileByName("Mealie");
+    const homebox = tileByName("Homebox");
+    const plants = tileByName("Plant Monitor");
+    const bookmark = tileByName("homelab-config");
+    record("mealie stays visible for meal", visible(mealie), mealie && mealie.className);
+    record("homebox hides for meal", !visible(homebox), homebox && homebox.className);
+    record("plant monitor hides for meal", !visible(plants), plants && plants.className);
+    record("bookmark hides for meal", !visible(bookmark), bookmark && bookmark.className);
+    record("daily ops stays visible", visible(groupByName("Daily Ops")), "");
+    record("runtime services group hides", !visible(groupByName("Runtime Services")), "");
+    record("repositories group hides", !visible(groupByName("Repositories")), "");
+
+    setQuery(input, "plant notifications");
+    record("description match shows plant monitor", visible(tileByName("Plant Monitor")), "");
+    record("description match hides mealie", !visible(tileByName("Mealie")), "");
+
+    setQuery(input, "runtime");
+    record("group name match shows plant monitor", visible(tileByName("Plant Monitor")), "");
+
+    setQuery(input, "inventory.example");
+    record("href match shows homebox", visible(tileByName("Homebox")), "");
+
+    setQuery(input, "zzzz-no-match");
+    const empty = document.getElementById("homelab-filter-empty");
+    record(
+      "empty state appears",
+      Boolean(empty) && visible(empty) && /no matching items/i.test(empty.textContent),
+      empty ? empty.textContent : "missing"
+    );
+    record(
+      "zero matches hide every tile",
+      Array.from(document.querySelectorAll("li.service, li.bookmark")).every((el) => !visible(el)),
+      ""
+    );
+
+    let opened = "";
+    const originalOpen = window.open;
+    window.open = function (url) {
+      opened = String(url || "");
+      return null;
+    };
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    record("enter with zero matches stays put", opened === "", opened);
+
+    setQuery(input, "meal");
+    let clicked = "";
+    tileByName("Mealie").querySelector("a").addEventListener("click", function (event) {
+      clicked = event.currentTarget.getAttribute("href") || "";
+      event.preventDefault();
+    });
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    record("enter opens first visible match", clicked === "https://mealie.example/", clicked);
+    record("enter does not open duckduckgo", opened.indexOf("duckduckgo") === -1, opened);
+
+    const ddgForm = document.getElementById("ddg-search");
+    let blocked = true;
+    if (ddgForm) {
+      const submitEvent = new Event("submit", { bubbles: true, cancelable: true });
+      ddgForm.dispatchEvent(submitEvent);
+      blocked = submitEvent.defaultPrevented;
+    }
+    record("duckduckgo form does not submit", blocked && opened.indexOf("duckduckgo") === -1, opened);
+    window.open = originalOpen;
+
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    record("escape restores mealie", visible(tileByName("Mealie")), input.value);
+    record("escape restores homebox", visible(tileByName("Homebox")), "");
+    record("escape restores groups", visible(groupByName("Runtime Services")), "");
+    record("escape clears query", input.value === "", input.value);
+
+    setQuery(input, "homebox");
+    const clear = document.querySelector("#homelab-tile-filter [data-filter-clear]");
+    record("clear control exists", Boolean(clear), "");
+    if (clear) clear.click();
+    record("clear restores tiles", visible(tileByName("Mealie")) && input.value === "", input.value);
+
+    const host = document.getElementById("widgets-wrap");
+    host.innerHTML = '<div id="information-widgets-right"></div>';
+    setTimeout(function () {
+      const again = document.querySelector("#homelab-tile-filter input");
+      record("filter remounts after react-like replace", Boolean(again), again ? again.id : "missing");
+      finish();
+    }, 50);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", function () { setTimeout(run, 20); });
+  } else {
+    setTimeout(run, 20);
+  }
+})();
+"""
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def find_chrome() -> str:
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+        path = shutil.which(name)
+        if path:
+            return path
+    raise SystemExit("Need Chrome or Chromium to prove Homepage tile filtering")
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config-dir", type=pathlib.Path, required=True)
+    args = parser.parse_args(argv)
+    config_dir = args.config_dir.resolve()
+    custom_js = config_dir / "custom.js"
+    custom_css = config_dir / "custom.css"
+    if not custom_js.is_file() or not custom_css.is_file():
+        raise SystemExit(f"Generated Homepage config is missing custom.js or custom.css in {config_dir}")
+
+    chrome = find_chrome()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        (root / "index.html").write_text(FIXTURE)
+        (root / "probe.js").write_text(PROBE)
+        shutil.copy2(custom_js, root / "custom.js")
+        shutil.copy2(custom_css, root / "custom.css")
+        port = free_port()
+        handler = lambda *a, **k: Handler(*a, directory=str(root), **k)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{port}/index.html"
+        try:
+            for _ in range(20):
+                try:
+                    urllib.request.urlopen(url, timeout=1).read()
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            chrome_cmd = [
+                chrome,
+                "--headless=new",
+                "--disable-gpu",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                f"--user-data-dir={root / 'chrome-profile'}",
+                "--virtual-time-budget=5000",
+                "--dump-dom",
+                url,
+            ]
+            try:
+                dumped = subprocess.run(
+                    chrome_cmd,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                stdout = dumped.stdout
+                stderr = dumped.stderr
+                returncode = dumped.returncode
+            except subprocess.TimeoutExpired as exc:
+                stdout = exc.stdout.decode() if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+                stderr = exc.stderr.decode() if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+                returncode = 124
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    marker = 'id="filter-probe-result"'
+    if marker not in stdout:
+        sys.stderr.write(stderr)
+        sys.stderr.write(stdout[-4000:])
+        raise SystemExit(f"Filter probe did not write a result (chrome exit {returncode})")
+    start = stdout.index(marker)
+    snippet = stdout[start:]
+    json_start = snippet.index("{")
+    json_end = snippet.index("</pre>")
+    payload = json.loads(html.unescape(snippet[json_start:json_end]))
+    failed = [step for step in payload["steps"] if not step["pass"]]
+    print(json.dumps(payload, indent=2))
+    if failed:
+        raise SystemExit("Homepage tile filter probe failed: " + ", ".join(step["name"] for step in failed))
+    print("Homepage tile filter probe passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

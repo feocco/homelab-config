@@ -18,6 +18,10 @@ parallel catalog and do not hand-edit generated files under
   `services/homepage/manual-links.yaml`.
 - The generator is `scripts/generate-homepage-config`; inspect output in a temp
   directory.
+- The top search bar filters tiles. Source files are `services/homepage/custom.js`
+  and `services/homepage/custom.css`. Generated `widgets.yaml` must not include
+  a DuckDuckGo search provider. Quick Launch stays on with
+  `hideInternetSearch: true`.
 - Groups currently include `Daily Ops`, `Infrastructure`, `Sources of Truth`,
   `Remote Access`, `Runtime Services`, `Monitoring & Cost`,
   `Cloud & External`, and `Disabled / Legacy`.

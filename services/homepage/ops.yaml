@@ -27,5 +27,5 @@ redeploy_on:
   - ^scripts/(generate-homepage-config|generate-service-catalog|lib/homelab_catalog.py)$
   - ^services/[^/]+/ops\.yaml$
   - ^hosts/[^/]+/services\.yaml$
-  - ^services/homepage/(manual-links\.yaml|docker-compose\.yml|icons/)
+  - ^services/homepage/(manual-links\.yaml|docker-compose\.yml|custom\.js|custom\.css|icons/)
 secrets:

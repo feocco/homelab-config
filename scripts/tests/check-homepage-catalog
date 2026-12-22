@@ -125,6 +125,21 @@ homepage_tmp="$(mktemp -d)"
 "${REPO_DIR}/scripts/generate-homepage-config" --output "${homepage_tmp}"
 assert_contains "${homepage_tmp}/settings.yaml" 'title: Homelab'
 assert_contains "${homepage_tmp}/settings.yaml" 'statusStyle: dot'
+assert_contains "${homepage_tmp}/settings.yaml" 'hideInternetSearch: true'
+assert_contains "${homepage_tmp}/settings.yaml" 'searchDescriptions: true'
+if grep -qiE 'duckduckgo|provider:' "${homepage_tmp}/widgets.yaml"; then
+  echo "Generated widgets.yaml must not send queries to DuckDuckGo or any search provider:" >&2
+  cat "${homepage_tmp}/widgets.yaml" >&2
+  exit 1
+fi
+if grep -qiE 'duckduckgo' "${homepage_tmp}/settings.yaml" "${homepage_tmp}/custom.js" "${homepage_tmp}/custom.css"; then
+  echo "Generated Homepage config must not mention DuckDuckGo" >&2
+  exit 1
+fi
+test -f "${homepage_tmp}/custom.js"
+test -f "${homepage_tmp}/custom.css"
+assert_contains "${homepage_tmp}/custom.js" 'Filter services and links'
+assert_contains "${homepage_tmp}/custom.js" 'homelab-tile-filter'
 assert_contains "${homepage_tmp}/services.yaml" 'Daily Ops'
 assert_contains "${homepage_tmp}/services.yaml" 'Infrastructure'
 assert_contains "${homepage_tmp}/services.yaml" 'Sources of Truth'
@@ -225,9 +240,10 @@ for name in ["NAS SSH", "Mac mini SSH", "Mac mini Screen Sharing", "UniFi Device
         raise SystemExit(f"{name} should not have siteMonitor")
 PY
 test -f "${homepage_tmp}/service-catalog.json"
+python3 "${REPO_DIR}/scripts/tests/check-homepage-filter" --config-dir "${homepage_tmp}"
 rm -rf "${homepage_tmp}"
 
-tracked_generated="$(git -C "${REPO_DIR}" ls-files 'services/homepage/config/*.yaml' 'services/homepage/config/*.json')"
+tracked_generated="$(git -C "${REPO_DIR}" ls-files 'services/homepage/config/*.yaml' 'services/homepage/config/*.json' 'services/homepage/config/*.js' 'services/homepage/config/*.css')"
 if [[ -n "${tracked_generated}" ]]; then
   echo "Generated Homepage config must not be tracked:" >&2
   echo "${tracked_generated}" >&2

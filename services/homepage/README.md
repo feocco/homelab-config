@@ -6,6 +6,9 @@ Generated homelab front door sourced from `homelab-config`.
 - Legacy LAN aliases: `http://home.arpa` and `http://homepage.home.arpa`
   redirect through Caddy when those DNS records still exist.
 - Config files in `config/` are generated during deploy
+- The top search bar filters service and bookmark tiles. `custom.js` and
+  `custom.css` live in `services/homepage/` and are copied into `config/` at
+  generate time. Do not restore a DuckDuckGo search widget.
 - Service tiles come from `dashboard_*` fields in service `ops.yaml` files
 - External/manual links come from `manual-links.yaml`
 - Tile, bookmark, and section icons are vendored in `icons/` and mounted at
