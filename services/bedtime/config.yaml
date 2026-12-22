@@ -7,8 +7,8 @@ morning_prompt_time: "08:30"
 history_retention_days: 180
 
 pixel:
-  battery_state_entity: sensor.pixel_10_pro_xl_battery_state
-  charger_type_entity: sensor.pixel_10_pro_xl_charger_type
+  battery_state_entity: sensor.pixel_11_pro_xl_battery_state
+  charger_type_entity: sensor.pixel_11_pro_xl_charger_type
 
 action:
   script_entity: script.turn_off_all_lights
