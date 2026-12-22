@@ -11,8 +11,6 @@ import sys
 import urllib.parse
 from typing import Any
 
-import yaml
-
 
 def clean_scalar(value: str) -> Any:
     value = value.strip()
@@ -202,11 +200,17 @@ COMPOSE_IMAGE_DEFAULT = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*:-(.+)\}$")
 PINNED_SRE_IMAGES = frozenset({"postgres:16-alpine", "postgres:17-alpine"})
 
 
+def load_yaml(path: pathlib.Path) -> Any:
+    import yaml
+
+    return yaml.safe_load(path.read_text())
+
+
 def parse_sre(path: pathlib.Path) -> dict[str, dict[str, Any]]:
     services: dict[str, dict[str, Any]] = {}
     if not path.exists():
         return services
-    payload = yaml.safe_load(path.read_text()) or {}
+    payload = load_yaml(path) or {}
     raw_services = payload.get("services") or {}
     if not isinstance(raw_services, dict):
         return services
@@ -1102,7 +1106,7 @@ def sre_image_pattern(raw: str) -> str:
 
 
 def compose_sre_runtime(path: pathlib.Path) -> tuple[list[str], list[str]]:
-    payload = yaml.safe_load(path.read_text()) if path.exists() else {}
+    payload = load_yaml(path) if path.exists() else {}
     services = (payload or {}).get("services") or {}
     containers: list[str] = []
     images: list[str] = []
@@ -1120,7 +1124,7 @@ def compose_sre_runtime(path: pathlib.Path) -> tuple[list[str], list[str]]:
 
 
 def sre_services_payload(base_dir: pathlib.Path) -> dict[str, Any]:
-    policy = yaml.safe_load((base_dir / SRE_POLICY).read_text()) or {}
+    policy = load_yaml(base_dir / SRE_POLICY) or {}
     defaults = policy.get("defaults") if isinstance(policy.get("defaults"), dict) else {}
     manifests = service_manifests(base_dir)
     services: dict[str, Any] = {}
@@ -1160,6 +1164,8 @@ def sre_services_payload(base_dir: pathlib.Path) -> dict[str, Any]:
 
 def write_sre_services(base_dir: pathlib.Path, output: pathlib.Path) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
+    import yaml
+
     output.write_text(yaml.safe_dump(sre_services_payload(base_dir), sort_keys=False))
 
 
