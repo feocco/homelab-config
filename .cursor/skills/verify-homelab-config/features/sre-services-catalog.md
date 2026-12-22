@@ -20,7 +20,7 @@ This feature does not use `scripts/verify-homelab-config`. Drive it with the cat
 
 Preconditions:
 
-- Check out `feocco/homelab-config` with `services/homelab-sre-agent/config/services.yaml` present.
+- Check out `feocco/homelab-config`. If `services/homelab-sre-agent/config/services.yaml` is absent, run `scripts/generate-sre-services` first.
 - Put the repo root on the working directory.
 
 `load_catalog` contract:

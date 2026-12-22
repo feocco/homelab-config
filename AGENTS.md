@@ -88,7 +88,7 @@
   to inspect the catalog. Homepage runtime config is generated during deploy;
   do not commit generated files under `services/homepage/config/`.
 - Services whose runtime config is generated (Caddy, Homepage,
-  homelab-functions, homelab-docs) declare their extra deploy triggers as a
+  homelab-functions, homelab-docs, homelab-sre-agent) declare their extra deploy triggers as a
   flat `redeploy_on:` regex list in their own `ops.yaml`; do not hardcode new
   trigger paths in `scripts/homelab-deploy`.
 - Caddy routes are generated from flat `route_*` fields in service `ops.yaml`

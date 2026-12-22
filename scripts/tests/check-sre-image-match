@@ -4,40 +4,32 @@ from __future__ import annotations
 
 import fnmatch
 import re
+import subprocess
 import sys
 from pathlib import Path
 
+import yaml
+
 REPO = Path(__file__).resolve().parents[2]
 CATALOG = Path("services/homelab-sre-agent/config/services.yaml")
-SERVICE = re.compile(r"^  ([^:\s][^:]*):\s*$")
 IMAGE_LINE = re.compile(r"^    image:\s*(.+?)\s*$")
-ITEM = re.compile(r"^      - (.+?)\s*$")
 VAR_DEFAULT = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*:-(.+)\}$")
 
 
 def catalog_patterns(text: str) -> dict[str, list[str]]:
+    payload = yaml.safe_load(text) or {}
     services: dict[str, list[str]] = {}
-    current = ""
-    in_images = False
-    for line in text.splitlines():
-        service = SERVICE.match(line)
-        if service:
-            current = service.group(1)
-            services[current] = []
-            in_images = False
-            continue
-        if not current:
-            continue
-        if line == "    images:":
-            in_images = True
-            continue
-        if in_images:
-            item = ITEM.match(line)
-            if item:
-                services[current].append(item.group(1).strip().strip("'\""))
-                continue
-            if line.startswith("    "):
-                in_images = False
+    raw_services = payload.get("services") or {}
+    if not isinstance(raw_services, dict):
+        return services
+    for name, raw in raw_services.items():
+        images = raw.get("images") if isinstance(raw, dict) else None
+        if isinstance(images, list):
+            services[str(name)] = [str(item) for item in images]
+        elif isinstance(images, str):
+            services[str(name)] = [images]
+        else:
+            services[str(name)] = []
     return services
 
 
@@ -96,6 +88,9 @@ def problems(service: str, patterns: list[str], images: list[str | None]) -> lis
 
 def scan(root: Path) -> list[str]:
     catalog = root / CATALOG
+    generator = root / "scripts" / "generate-sre-services"
+    if not catalog.is_file() and generator.is_file():
+        subprocess.run([str(generator), "--base-dir", str(root)], check=True)
     if not catalog.is_file():
         return [f"missing {CATALOG}"]
     found: list[str] = []

@@ -501,6 +501,9 @@ copy_fixture() {
     --exclude='services/*/data/*' \
     --exclude='services/*/.env' \
     -cf - . | tar -xf - -C "${destination}"
+  if [[ -x "${destination}/scripts/generate-sre-services" ]]; then
+    "${destination}/scripts/generate-sre-services" --base-dir "${destination}" --if-missing
+  fi
 }
 
 
