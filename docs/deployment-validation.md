@@ -177,7 +177,7 @@ Monitoring or SRE failure:
 
 - Add the Prometheus blackbox target, Grafana restart alert coverage, and
   monitor-health checks when `monitoring: true`.
-- Add `services/homelab-sre-agent/config/services.yaml` metadata when `sre: true`.
+- Add the service to `services/homelab-sre-agent/config/sre-policy.yaml` and run `scripts/generate-sre-services` when `sre: true`.
 - After changing monitor or SRE config, redeploy or force-recreate
   `homelab-monitor` or `homelab-sre-agent` before live validation.
 
@@ -323,7 +323,7 @@ Monitoring/SRE:
   `GET /health`, declare `http_port` and `health_path`, use Tailnet/live
   validation, and enable monitoring unless they are explicitly documented as
   non-HTTP workers.
-- `sre: true` requires a service entry in
+- `sre: true` requires a generated service entry in
   `services/homelab-sre-agent/config/services.yaml`.
 - For NAS-only infrastructure, use the declared service outcome instead of
   forcing Mac mini monitor-health semantics.
