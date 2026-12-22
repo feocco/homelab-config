@@ -10,7 +10,6 @@ services:
       - ghcr.io/feocco/hello-nas:*
     source:
       repo: feocco/hello-nas
-    issue_repo: feocco/hello-nas
     deploy:
       path: services/hello-nas
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/hello-nas
@@ -29,7 +28,6 @@ services:
       - ghcr.io/feocco/plant-monitor:*
     source:
       repo: feocco/plant-monitor
-    issue_repo: feocco/plant-monitor
     deploy:
       path: services/plant-monitor
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/plant-monitor
@@ -48,7 +46,6 @@ services:
       - ghcr.io/feocco/homelab-functions:*
     source:
       repo: feocco/homelab-functions
-    issue_repo: feocco/homelab-functions
     deploy:
       path: services/homelab-functions
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/homelab-functions
@@ -67,7 +64,6 @@ services:
       - ghcr.io/feocco/hass-janitor:*
     source:
       repo: feocco/hass-janitor
-    issue_repo: feocco/hass-janitor
     deploy:
       path: services/hass-janitor
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/hass-janitor
@@ -86,7 +82,6 @@ services:
       - ghcr.io/feocco/homelab-log-watcher:*
     source:
       repo: feocco/homelab-log-watcher
-    issue_repo: feocco/homelab-log-watcher
     deploy:
       path: services/homelab-log-watcher
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/homelab-log-watcher
@@ -105,7 +100,6 @@ services:
       - ghcr.io/feocco/homelab-sre-agent:*
     source:
       repo: feocco/homelab-sre-agent
-    issue_repo: feocco/homelab-sre-agent
     deploy:
       path: services/homelab-sre-agent
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/homelab-sre-agent
@@ -124,7 +118,6 @@ services:
       - ghcr.io/feocco/homelab-caddy:*
     source:
       repo: feocco/homelab-config
-    issue_repo: feocco/homelab-config
     deploy:
       path: services/caddy
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/caddy
@@ -142,7 +135,6 @@ services:
       - gethomepage/homepage:*
     source:
       repo: feocco/homelab-config
-    issue_repo: feocco/homelab-config
     deploy:
       path: services/homepage
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/homepage
@@ -168,7 +160,6 @@ services:
       - python:*
     source:
       repo: feocco/homelab-config
-    issue_repo: feocco/homelab-config
     deploy:
       path: services/homelab-monitor
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/homelab-monitor
@@ -186,7 +177,6 @@ services:
       - ghcr.io/netalertx/netalertx:*
     source:
       repo: feocco/homelab-config
-    issue_repo: feocco/homelab-config
     deploy:
       path: services/netalertx
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/netalertx
@@ -223,7 +213,6 @@ services:
       - ghcr.io/sysadminsmedia/homebox:*
     source:
       repo: feocco/homelab-config
-    issue_repo: feocco/homelab-config
     deploy:
       path: services/homebox
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/homebox
@@ -245,7 +234,6 @@ services:
       - cloudflare/cloudflared:*
     source:
       repo: feocco/homelab-config
-    issue_repo: feocco/homelab-config
     deploy:
       path: services/mealie
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/mealie
@@ -263,7 +251,6 @@ services:
       - ghcr.io/feocco/mealie-planner:*
     source:
       repo: feocco/mealie-planner
-    issue_repo: feocco/mealie-planner
     deploy:
       path: services/mealie-planner
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/mealie-planner
@@ -282,7 +269,6 @@ services:
       - ghcr.io/feocco/instacart-history-service:*
     source:
       repo: feocco/instacart-history-service
-    issue_repo: feocco/instacart-history-service
     deploy:
       path: services/instacart-history-service
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/instacart-history-service
@@ -294,7 +280,6 @@ services:
       autofix: false
       repo_daily_limit: 1
 
-
   laundry-monitor:
     containers:
       - laundry-monitor
@@ -302,7 +287,6 @@ services:
       - ghcr.io/feocco/laundry-monitor:*
     source:
       repo: feocco/laundry-monitor
-    issue_repo: feocco/laundry-monitor
     deploy:
       path: services/laundry-monitor
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/laundry-monitor
@@ -323,7 +307,6 @@ services:
       - postgres:17-alpine
     source:
       repo: feocco/pirate-radio
-    issue_repo: feocco/pirate-radio
     deploy:
       path: services/pirate-radio
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/pirate-radio
@@ -345,7 +328,6 @@ services:
       - postgres:16-alpine
     source:
       repo: feocco/homelab-config
-    issue_repo: feocco/homelab-config
     deploy:
       path: services/authentik
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/authentik
@@ -364,7 +346,6 @@ services:
       - bitnami/jmx-exporter*
     source:
       repo: feocco/homelab-config
-    issue_repo: feocco/homelab-config
     deploy:
       path: services/streaming-sessions-kafka
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/streaming-sessions-kafka
@@ -382,7 +363,6 @@ services:
       - postgres:*
     source:
       repo: feocco/homelab-config
-    issue_repo: feocco/homelab-config
     deploy:
       path: services/streaming-sessions-postgres
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/streaming-sessions-postgres
@@ -402,7 +382,6 @@ services:
       - ghcr.io/feocco/streaming-sessions:*
     source:
       repo: feocco/streaming-sessions
-    issue_repo: feocco/streaming-sessions
     deploy:
       path: services/streaming-sessions
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/streaming-sessions
@@ -413,7 +392,6 @@ services:
       enabled: false
       autofix: false
 
-
   stockfish-evaluator:
     containers:
       - stockfish-evaluator
@@ -421,7 +399,6 @@ services:
       - ghcr.io/feocco/dartsnut-widgets-stockfish-evaluator:19c649ae1af9046d8c28b394ae8d7ea049e29b5a
     source:
       repo: feocco/dartsnut-widget-tools
-    issue_repo: feocco/dartsnut-widget-tools
     deploy:
       path: services/stockfish-evaluator
     runbook_url: https://github.com/feocco/homelab-config/tree/main/services/stockfish-evaluator
