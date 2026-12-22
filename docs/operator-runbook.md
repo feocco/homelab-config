@@ -369,6 +369,5 @@ The embedded outpost runs inside `authentik-server`.
 
 ## SRE Metadata
 
-When adding or renaming a repo-managed service, update
-`services/homelab-sre-agent/config/sre-policy.yaml` and run
-`scripts/generate-sre-services`. Enable `sre` / `autofix` only deliberately.
+Update `services/homelab-sre-agent/config/services.yaml` when adding or renaming a
+repo-managed service. Enable `sre` / `autofix` only deliberately.
