@@ -1,7 +1,7 @@
 links:
   - name: Home Assistant
     group: Daily Ops
-    href: http://homeassistant.local:8123/
+    href: "{{HOMEPAGE_VAR_HA_EXTERNAL_URL}}"
     description: Primary home automation UI
     icon: home-assistant.png
   - name: Synology DSM

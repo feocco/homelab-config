@@ -234,6 +234,10 @@ if items.get("Homebox", {}).get("href") != "https://inventory.home.feocco.com/":
     raise SystemExit("Homebox should link to its LAN HTTPS route")
 if items.get("Pirate Radio", {}).get("href") != "https://reader.home.feocco.com/docs":
     raise SystemExit("Pirate Radio should link to service docs while siteMonitor checks health")
+if clean(items.get("Home Assistant", {}).get("href", "")) != "{{HOMEPAGE_VAR_HA_EXTERNAL_URL}}":
+    raise SystemExit("Home Assistant should link through the HOMEPAGE_VAR_HA_EXTERNAL_URL placeholder")
+if "homeassistant.local" in pathlib.Path(sys.argv[1]).read_text():
+    raise SystemExit("Generated Homepage config must not hardcode the LAN Home Assistant URL")
 
 for name in ["NAS SSH", "Mac mini SSH", "Mac mini Screen Sharing", "UniFi Devices"]:
     if "siteMonitor" in items.get(name, {}):

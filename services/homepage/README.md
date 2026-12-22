@@ -11,6 +11,8 @@ Generated homelab front door sourced from `homelab-config`.
   generate time. Do not restore a DuckDuckGo search widget.
 - Service tiles come from `dashboard_*` fields in service `ops.yaml` files
 - External/manual links come from `manual-links.yaml`
+- The Home Assistant tile href is `{{HOMEPAGE_VAR_HA_EXTERNAL_URL}}`. Homepage
+  substitutes `HOMEPAGE_VAR_HA_EXTERNAL_URL` from the rendered `.env`.
 - Tile, bookmark, and section icons are vendored in `icons/` and mounted at
   `/app/public/icons`. Homepage would otherwise load them from the jsDelivr
   dashboard-icons CDN, which 403s because that repo is larger than jsDelivr's
