@@ -859,6 +859,9 @@ def homepage_settings() -> str:
         "title: Homelab",
         "description: Generated from homelab-config",
         "statusStyle: dot",
+        "quicklaunch:",
+        "  searchDescriptions: true",
+        "  hideInternetSearch: true",
         "layout:",
     ]
     for name, columns, icon in groups:
@@ -885,11 +888,16 @@ def homepage_bookmarks() -> str:
 
 
 def homepage_widgets() -> str:
-    return """---
-- search:
-    provider: duckduckgo
-    target: _blank
-"""
+    return "---\n"
+
+
+def copy_homepage_custom_assets(base_dir: pathlib.Path, output_dir: pathlib.Path) -> None:
+    source_dir = base_dir / "services/homepage"
+    for name in ("custom.js", "custom.css"):
+        source = source_dir / name
+        if not source.is_file():
+            raise FileNotFoundError(f"Missing Homepage custom asset: {source}")
+        (output_dir / name).write_text(source.read_text())
 
 
 def write_homepage_config(base_dir: pathlib.Path, output_dir: pathlib.Path) -> None:
@@ -901,6 +909,7 @@ def write_homepage_config(base_dir: pathlib.Path, output_dir: pathlib.Path) -> N
     (output_dir / "services.yaml").write_text(homepage_services(catalog, manual_links))
     (output_dir / "bookmarks.yaml").write_text(homepage_bookmarks())
     (output_dir / "widgets.yaml").write_text(homepage_widgets())
+    copy_homepage_custom_assets(base_dir, output_dir)
 
 
 def smoke_signal_target(name: str, url: str, service: str) -> dict[str, str]:
