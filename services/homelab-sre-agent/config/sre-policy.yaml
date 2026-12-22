@@ -1,0 +1,80 @@
+defaults:
+  issue_repo: feocco/homelab-config
+  deploy_repo: feocco/homelab-config
+
+services:
+  hello-nas:
+    sre:
+      autofix: true
+      repo_daily_limit: 5
+  plant-monitor:
+    sre:
+      autofix: true
+      repo_daily_limit: 5
+  homelab-functions:
+    sre:
+      autofix: true
+      repo_daily_limit: 5
+  hass-janitor:
+    sre:
+      autofix: true
+      repo_daily_limit: 5
+  homelab-log-watcher:
+    containers:
+      - homelab-log-watcher
+    sre:
+      autofix: true
+      repo_daily_limit: 5
+  homelab-sre-agent:
+    sre:
+      autofix: true
+      repo_daily_limit: 5
+  caddy:
+  homepage:
+  homelab-monitor:
+  netalertx:
+    source:
+      repo: feocco/homelab-config
+  bedtime:
+    issue_repo: feocco/homelab-config
+    sre:
+      repo_daily_limit: 1
+  homebox:
+    source:
+      repo: feocco/homelab-config
+  mealie:
+  mealie-planner:
+    sre:
+      repo_daily_limit: 1
+  instacart-history-service:
+    sre:
+      repo_daily_limit: 1
+  laundry-monitor:
+    sre:
+      repo_daily_limit: 1
+  pirate-radio:
+    sre:
+      repo_daily_limit: 1
+  authentik:
+    containers:
+      - authentik-server
+      - authentik-worker
+      - authentik-postgres
+    images:
+      - ghcr.io/goauthentik/server:*
+      - postgres:16-alpine
+  streaming-sessions-kafka:
+    containers:
+      - streaming-sessions-kafka
+    labels:
+      - homelab-sre
+      - streaming-sessions
+  streaming-sessions-postgres:
+    labels:
+      - homelab-sre
+      - streaming-sessions
+  streaming-sessions:
+    labels:
+      - homelab-sre
+      - streaming-sessions
+  stockfish-evaluator:

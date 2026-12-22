@@ -27,7 +27,7 @@ except ImportError:  # Python < 3.9; NAS runner image is Python 3.8
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR / "lib"))
-from homelab_catalog import monitor_proof_queries, parse_simple_yaml  # noqa: E402
+from homelab_catalog import ensure_sre_services, monitor_proof_queries, parse_simple_yaml  # noqa: E402
 
 
 REQUIRED_FIELDS = {
@@ -1255,6 +1255,7 @@ def main() -> int:
         mode=args.mode,
     )
 
+    ensure_sre_services(pathlib.Path(args.base_dir))
     if args.check in {"config", "all"}:
         validator.check_config()
     if args.check in {"live", "all"}:

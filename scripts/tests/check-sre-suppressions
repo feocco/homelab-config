@@ -70,7 +70,13 @@ def self_test() -> None:
 
 def main() -> int:
     self_test()
-    catalog = yaml.safe_load((CONFIG_DIR / "services.yaml").read_text(encoding="utf-8")) or {}
+    catalog_path = CONFIG_DIR / "services.yaml"
+    generator = REPO_DIR / "scripts" / "generate-sre-services"
+    if not catalog_path.is_file() and generator.is_file():
+        import subprocess
+
+        subprocess.run([str(generator), "--base-dir", str(REPO_DIR)], check=True)
+    catalog = yaml.safe_load(catalog_path.read_text(encoding="utf-8")) or {}
     services = set((catalog.get("services") or {}).keys())
     data = yaml.safe_load((CONFIG_DIR / "suppressions.yaml").read_text(encoding="utf-8"))
     found = problems(data, services, date.today())
