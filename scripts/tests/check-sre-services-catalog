@@ -1,0 +1,827 @@
+#!/usr/bin/env python3
+"""Strict catalog check for services/homelab-sre-agent/config/services.yaml.
+
+Resolves every service with the same semantics as
+feocco/homelab-sre-agent homelab_sre_agent/metadata.py load_catalog, then
+applies schema and invariant checks so a generator cannot silently drift.
+
+Usage:
+  scripts/tests/check-sre-services-catalog
+  scripts/tests/check-sre-services-catalog --self-test
+  scripts/tests/check-sre-services-catalog --dump-resolved [PATH]
+  scripts/tests/check-sre-services-catalog --compare-resolved BASELINE [CANDIDATE]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from fnmatch import fnmatch
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import yaml
+
+REPO = Path(__file__).resolve().parents[2]
+DEFAULT_CATALOG = Path("services/homelab-sre-agent/config/services.yaml")
+DEFAULT_ISSUE_REPO = "feocco/homelab-config"
+DEFAULT_DEPLOY_REPO = "feocco/homelab-config"
+REPO_REF = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+RUNBOOK_IN_REPO = re.compile(
+    r"^https://github\.com/feocco/homelab-config/(?:tree|blob)/main/(.+)$"
+)
+REGEX_LIKE = re.compile(r"[\\^$+?{}()|\[\]]")
+
+TOP_LEVEL_KEYS = frozenset({"defaults", "services"})
+DEFAULTS_KEYS = frozenset({"issue_repo", "deploy_repo"})
+SERVICE_KEYS = frozenset(
+    {"containers", "images", "source", "issue_repo", "deploy", "runbook_url", "labels", "sre"}
+)
+SOURCE_KEYS = frozenset({"repo", "path_hint"})
+DEPLOY_KEYS = frozenset({"repo", "path"})
+SRE_KEYS = frozenset({"enabled", "autofix", "repo_daily_limit", "routing"})
+ROUTING_KEYS = frozenset({"operational_dependencies"})
+RULE_KEYS = frozenset({"dependency", "pattern", "reason"})
+
+
+@dataclass(frozen=True)
+class OperationalDependencyRule:
+    dependency: str
+    pattern: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class ServiceMetadata:
+    name: str
+    containers: tuple[str, ...]
+    images: tuple[str, ...]
+    source_repo: str | None
+    source_path_hint: str | None
+    issue_repo: str
+    deploy_repo: str
+    deploy_path: str | None
+    runbook_url: str | None
+    labels: tuple[str, ...] = field(default_factory=tuple)
+    sre_enabled: bool = False
+    autofix: bool = False
+    repo_daily_limit: int = 1
+    operational_dependency_rules: tuple[OperationalDependencyRule, ...] = field(
+        default_factory=tuple
+    )
+
+
+@dataclass(frozen=True)
+class ServiceCatalog:
+    services: tuple[ServiceMetadata, ...]
+    default_issue_repo: str
+
+    def match(self, *, container_name: str, image: str) -> ServiceMetadata | None:
+        for service in self.services:
+            if container_name in service.containers:
+                return service
+        for service in self.services:
+            if any(fnmatch(image, pattern) for pattern in service.images):
+                return service
+        return None
+
+
+class CatalogError(ValueError):
+    """The catalog cannot be loaded with load_catalog semantics."""
+
+
+def optional_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def tuple_values(value: Any, *, default: tuple[str, ...]) -> tuple[str, ...]:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return (value,)
+    if isinstance(value, list):
+        return tuple(str(item).strip() for item in value if str(item).strip())
+    return default
+
+
+def parse_bool(value: Any, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def parse_int(value: Any, default: int) -> int:
+    if value is None or str(value).strip() == "":
+        return default
+    parsed = int(value)
+    if parsed < 0:
+        raise ValueError("integer values must be >= 0")
+    return parsed
+
+
+def parse_operational_dependency_rules(value: Any) -> tuple[OperationalDependencyRule, ...]:
+    if not isinstance(value, dict):
+        return ()
+    raw_rules = value.get("operational_dependencies") or ()
+    if not isinstance(raw_rules, list):
+        return ()
+
+    rules: list[OperationalDependencyRule] = []
+    for raw in raw_rules:
+        if not isinstance(raw, dict):
+            continue
+        dependency = optional_str(raw.get("dependency"))
+        pattern = optional_str(raw.get("pattern"))
+        if not dependency or not pattern:
+            continue
+        reason = optional_str(raw.get("reason")) or (
+            f"{dependency} matched an operational dependency routing rule."
+        )
+        rules.append(
+            OperationalDependencyRule(dependency=dependency, pattern=pattern, reason=reason)
+        )
+    return tuple(rules)
+
+
+def load_payload(path: Path) -> dict[str, Any]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CatalogError(f"service metadata unavailable at {path}: {exc.strerror or exc}") from exc
+    try:
+        payload = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise CatalogError(f"service metadata at {path} is not valid YAML") from exc
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise CatalogError(f"{path} must contain a YAML mapping")
+    return payload
+
+
+def load_catalog(path: Path, *, default_issue_repo: str = DEFAULT_ISSUE_REPO) -> ServiceCatalog:
+    payload = load_payload(path)
+
+    defaults = payload.get("defaults") or {}
+    if not isinstance(defaults, dict):
+        defaults = {}
+    fallback_issue_repo = str(defaults.get("issue_repo") or default_issue_repo)
+    fallback_deploy_repo = str(defaults.get("deploy_repo") or DEFAULT_DEPLOY_REPO)
+
+    services_payload = payload.get("services") or {}
+    if not isinstance(services_payload, dict):
+        raise CatalogError("services must be a mapping")
+
+    services: list[ServiceMetadata] = []
+    for name, raw in services_payload.items():
+        if not isinstance(raw, dict):
+            raise CatalogError(f"service {name} must be a mapping")
+        source = raw.get("source") or {}
+        deploy = raw.get("deploy") or {}
+        sre = raw.get("sre") or {}
+        if not isinstance(source, dict):
+            source = {}
+        if not isinstance(deploy, dict):
+            deploy = {}
+        if not isinstance(sre, dict):
+            sre = {}
+        source_repo = optional_str(source.get("repo"))
+        issue_repo = optional_str(raw.get("issue_repo")) or source_repo or fallback_issue_repo
+        try:
+            repo_daily_limit = parse_int(sre.get("repo_daily_limit"), 1)
+        except (TypeError, ValueError) as exc:
+            raise CatalogError(f"service {name}: repo_daily_limit is invalid ({exc})") from exc
+        services.append(
+            ServiceMetadata(
+                name=str(name),
+                containers=tuple_values(raw.get("containers"), default=(str(name),)),
+                images=tuple_values(raw.get("images"), default=()),
+                source_repo=source_repo,
+                source_path_hint=optional_str(source.get("path_hint")),
+                issue_repo=issue_repo,
+                deploy_repo=optional_str(deploy.get("repo")) or fallback_deploy_repo,
+                deploy_path=optional_str(deploy.get("path")),
+                runbook_url=optional_str(raw.get("runbook_url")),
+                labels=tuple_values(raw.get("labels"), default=("homelab-sre",)),
+                sre_enabled=parse_bool(sre.get("enabled"), False),
+                autofix=parse_bool(sre.get("autofix"), False),
+                repo_daily_limit=repo_daily_limit,
+                operational_dependency_rules=parse_operational_dependency_rules(sre.get("routing")),
+            )
+        )
+    return ServiceCatalog(services=tuple(services), default_issue_repo=fallback_issue_repo)
+
+
+def unknown_keys(mapping: dict[str, Any], allowed: frozenset[str], label: str) -> list[str]:
+    extra = sorted(str(key) for key in mapping if key not in allowed)
+    if not extra:
+        return []
+    return [f"{label}: unknown key(s) {', '.join(extra)}"]
+
+
+def require_repo_ref(value: Any, label: str) -> list[str]:
+    if not isinstance(value, str) or not REPO_REF.fullmatch(value.strip()):
+        return [f"{label}: must match owner/name ({REPO_REF.pattern})"]
+    return []
+
+
+def clean_relative_path(value: str) -> bool:
+    if not value or value.startswith("/") or value.startswith("~"):
+        return False
+    parts = Path(value).parts
+    if not parts or ".." in parts or parts[0] == "/":
+        return False
+    return True
+
+
+def require_string_list(
+    value: Any,
+    label: str,
+    *,
+    allow_missing: bool = False,
+) -> tuple[list[str], list[str]]:
+    problems: list[str] = []
+    if value is None:
+        if allow_missing:
+            return [], problems
+        return [], [f"{label}: must be a non-empty list of strings"]
+    if isinstance(value, str):
+        items = [value]
+    elif isinstance(value, list):
+        items = value
+    else:
+        return [], [f"{label}: must be a list of strings"]
+    cleaned: list[str] = []
+    for index, item in enumerate(items):
+        if not isinstance(item, str) or not item.strip():
+            problems.append(f"{label}[{index}]: must be a non-empty string")
+            continue
+        cleaned.append(item.strip())
+    if not cleaned and not problems:
+        problems.append(f"{label}: must be a non-empty list of strings")
+    if len(cleaned) != len(set(cleaned)):
+        problems.append(f"{label}: duplicate values")
+    return cleaned, problems
+
+
+def validate_routing(raw: Any, label: str) -> list[str]:
+    problems: list[str] = []
+    if not isinstance(raw, dict):
+        return [f"{label}: must be a mapping"]
+    problems.extend(unknown_keys(raw, ROUTING_KEYS, label))
+    rules = raw.get("operational_dependencies")
+    if rules is None:
+        return problems
+    if not isinstance(rules, list):
+        return problems + [f"{label}.operational_dependencies: must be a list"]
+    if not rules:
+        problems.append(f"{label}.operational_dependencies: must be a non-empty list when present")
+    for index, rule in enumerate(rules):
+        rule_label = f"{label}.operational_dependencies[{index}]"
+        if not isinstance(rule, dict):
+            problems.append(f"{rule_label}: must be a mapping")
+            continue
+        problems.extend(unknown_keys(rule, RULE_KEYS, rule_label))
+        for key in ("dependency", "pattern", "reason"):
+            value = rule.get(key)
+            if not isinstance(value, str) or not value.strip():
+                problems.append(f"{rule_label}.{key}: must be a non-empty string")
+        pattern = rule.get("pattern")
+        if isinstance(pattern, str) and pattern.strip():
+            text = pattern.strip()
+            if REGEX_LIKE.search(text):
+                try:
+                    re.compile(text)
+                except re.error as exc:
+                    problems.append(f"{rule_label}.pattern: invalid regex ({exc})")
+            try:
+                fnmatch("probe", text)
+            except Exception as exc:  # pragma: no cover - fnmatch is liberal
+                problems.append(f"{rule_label}.pattern: invalid pattern ({exc})")
+    return problems
+
+
+def validate_schema(payload: dict[str, Any], *, repo_root: Path) -> list[str]:
+    problems: list[str] = []
+    problems.extend(unknown_keys(payload, TOP_LEVEL_KEYS, "catalog"))
+
+    defaults = payload.get("defaults")
+    if defaults is None:
+        defaults = {}
+    elif not isinstance(defaults, dict):
+        problems.append("defaults: must be a mapping")
+        defaults = {}
+    else:
+        problems.extend(unknown_keys(defaults, DEFAULTS_KEYS, "defaults"))
+        for key in ("issue_repo", "deploy_repo"):
+            if key in defaults:
+                problems.extend(require_repo_ref(defaults.get(key), f"defaults.{key}"))
+
+    services = payload.get("services")
+    if not isinstance(services, dict) or not services:
+        problems.append("services: must be a non-empty mapping")
+        return problems
+
+    seen_containers: dict[str, str] = {}
+    for name, raw in services.items():
+        service = str(name)
+        label = f"services.{service}"
+        if not service.strip():
+            problems.append("services: empty service name")
+            continue
+        if not isinstance(raw, dict):
+            problems.append(f"{label}: must be a mapping")
+            continue
+        problems.extend(unknown_keys(raw, SERVICE_KEYS, label))
+
+        containers, container_problems = require_string_list(
+            raw.get("containers"), f"{label}.containers"
+        )
+        problems.extend(container_problems)
+        for container in containers:
+            owner = seen_containers.get(container)
+            if owner is None:
+                seen_containers[container] = service
+            elif owner == service:
+                problems.append(f"{label}.containers: duplicate container {container!r}")
+            else:
+                problems.append(
+                    f"{label}.containers: container {container!r} already declared by {owner}"
+                )
+
+        _images, image_problems = require_string_list(raw.get("images"), f"{label}.images")
+        problems.extend(image_problems)
+
+        labels, label_problems = require_string_list(raw.get("labels"), f"{label}.labels")
+        problems.extend(label_problems)
+        if labels and "homelab-sre" not in labels:
+            problems.append(f"{label}.labels: must include homelab-sre")
+
+        source = raw.get("source")
+        if source is None:
+            source = {}
+        elif not isinstance(source, dict):
+            problems.append(f"{label}.source: must be a mapping")
+            source = {}
+        else:
+            problems.extend(unknown_keys(source, SOURCE_KEYS, f"{label}.source"))
+            if "repo" in source:
+                problems.extend(require_repo_ref(source.get("repo"), f"{label}.source.repo"))
+            if "path_hint" in source:
+                hint = source.get("path_hint")
+                if not isinstance(hint, str) or not clean_relative_path(hint.strip()):
+                    problems.append(
+                        f"{label}.source.path_hint: must be a clean relative path "
+                        "(no leading / or ..)"
+                    )
+
+        if "issue_repo" in raw:
+            problems.extend(require_repo_ref(raw.get("issue_repo"), f"{label}.issue_repo"))
+
+        deploy = raw.get("deploy")
+        if deploy is None:
+            deploy = {}
+        elif not isinstance(deploy, dict):
+            problems.append(f"{label}.deploy: must be a mapping")
+            deploy = {}
+        else:
+            problems.extend(unknown_keys(deploy, DEPLOY_KEYS, f"{label}.deploy"))
+            if "repo" in deploy:
+                problems.extend(require_repo_ref(deploy.get("repo"), f"{label}.deploy.repo"))
+            if "path" in deploy:
+                deploy_path = deploy.get("path")
+                if not isinstance(deploy_path, str) or not deploy_path.strip():
+                    problems.append(f"{label}.deploy.path: must be a non-empty string")
+                else:
+                    relative = deploy_path.strip()
+                    target = repo_root / relative
+                    if not clean_relative_path(relative) or not target.is_dir():
+                        problems.append(
+                            f"{label}.deploy.path: {relative!r} is not a directory in the repo"
+                        )
+
+        if "runbook_url" in raw:
+            url = raw.get("runbook_url")
+            if not isinstance(url, str) or not url.startswith("https://"):
+                problems.append(f"{label}.runbook_url: must be an https:// URL")
+            else:
+                parsed = urlparse(url)
+                if parsed.scheme != "https" or not parsed.netloc:
+                    problems.append(f"{label}.runbook_url: must be an https:// URL")
+                match = RUNBOOK_IN_REPO.fullmatch(url)
+                if match:
+                    relpath = match.group(1)
+                    if not clean_relative_path(relpath) or not (repo_root / relpath).exists():
+                        problems.append(
+                            f"{label}.runbook_url: {relpath!r} does not exist in the repo"
+                        )
+
+        sre = raw.get("sre")
+        enabled = False
+        autofix = False
+        if sre is None:
+            sre = {}
+        elif not isinstance(sre, dict):
+            problems.append(f"{label}.sre: must be a mapping")
+            sre = {}
+        else:
+            problems.extend(unknown_keys(sre, SRE_KEYS, f"{label}.sre"))
+            if "enabled" in sre:
+                if not isinstance(sre.get("enabled"), bool):
+                    problems.append(f"{label}.sre.enabled: must be a YAML boolean")
+                else:
+                    enabled = sre["enabled"]
+            if "autofix" in sre:
+                if not isinstance(sre.get("autofix"), bool):
+                    problems.append(f"{label}.sre.autofix: must be a YAML boolean")
+                else:
+                    autofix = sre["autofix"]
+            if autofix and not enabled:
+                problems.append(f"{label}.sre.autofix: true requires sre.enabled: true")
+            if "repo_daily_limit" in sre:
+                limit = sre.get("repo_daily_limit")
+                if isinstance(limit, bool) or not isinstance(limit, int):
+                    problems.append(
+                        f"{label}.sre.repo_daily_limit: must be a non-negative int (not bool)"
+                    )
+                elif limit < 0:
+                    problems.append(f"{label}.sre.repo_daily_limit: must be >= 0")
+            if "routing" in sre:
+                problems.extend(validate_routing(sre.get("routing"), f"{label}.sre.routing"))
+
+        resolved_issue = optional_str(raw.get("issue_repo")) or optional_str(
+            (source or {}).get("repo") if isinstance(source, dict) else None
+        ) or optional_str(defaults.get("issue_repo")) or DEFAULT_ISSUE_REPO
+        if resolved_issue and not REPO_REF.fullmatch(resolved_issue):
+            problems.append(f"{label}: resolved issue_repo {resolved_issue!r} is not owner/name")
+
+    return problems
+
+
+def validate_match(catalog: ServiceCatalog) -> list[str]:
+    problems: list[str] = []
+    for service in catalog.services:
+        for container in service.containers:
+            matched = catalog.match(container_name=container, image="")
+            if matched is None or matched.name != service.name:
+                winner = matched.name if matched is not None else "<none>"
+                problems.append(
+                    f"services.{service.name}: container {container!r} matches {winner}, "
+                    "so ServiceCatalog.match would shadow this service"
+                )
+    return problems
+
+
+def resolved_entry(service: ServiceMetadata) -> dict[str, Any]:
+    return {
+        "autofix": service.autofix,
+        "containers": list(service.containers),
+        "deploy_path": service.deploy_path,
+        "deploy_repo": service.deploy_repo,
+        "images": list(service.images),
+        "issue_repo": service.issue_repo,
+        "labels": list(service.labels),
+        "name": service.name,
+        "operational_dependency_rules": [
+            {
+                "dependency": rule.dependency,
+                "pattern": rule.pattern,
+                "reason": rule.reason,
+            }
+            for rule in service.operational_dependency_rules
+        ],
+        "repo_daily_limit": service.repo_daily_limit,
+        "runbook_url": service.runbook_url,
+        "source_path_hint": service.source_path_hint,
+        "source_repo": service.source_repo,
+        "sre_enabled": service.sre_enabled,
+    }
+
+
+def dump_resolved(catalog: ServiceCatalog) -> dict[str, Any]:
+    return {
+        "default_issue_repo": catalog.default_issue_repo,
+        "services": [resolved_entry(service) for service in catalog.services],
+    }
+
+
+def compare_resolved(baseline: ServiceCatalog, candidate: ServiceCatalog) -> list[str]:
+    diffs: list[str] = []
+    if baseline.default_issue_repo != candidate.default_issue_repo:
+        diffs.append(
+            "default_issue_repo: "
+            f"{baseline.default_issue_repo!r} != {candidate.default_issue_repo!r}"
+        )
+    baseline_names = [service.name for service in baseline.services]
+    candidate_names = [service.name for service in candidate.services]
+    if baseline_names != candidate_names:
+        missing = [name for name in baseline_names if name not in candidate_names]
+        extra = [name for name in candidate_names if name not in baseline_names]
+        if missing:
+            diffs.append(f"missing services: {', '.join(missing)}")
+        if extra:
+            diffs.append(f"extra services: {', '.join(extra)}")
+        if not missing and not extra:
+            diffs.append(
+                "service order differs: "
+                f"{baseline_names!r} != {candidate_names!r}"
+            )
+    candidate_by_name = {service.name: service for service in candidate.services}
+    for service in baseline.services:
+        other = candidate_by_name.get(service.name)
+        if other is None:
+            continue
+        left = resolved_entry(service)
+        right = resolved_entry(other)
+        for key in sorted(left):
+            if left[key] != right[key]:
+                diffs.append(
+                    f"{service.name}.{key}: {left[key]!r} != {right[key]!r}"
+                )
+    return diffs
+
+
+def resolve_catalog_path(value: str | None) -> Path:
+    raw = Path(value) if value else DEFAULT_CATALOG
+    if raw.is_absolute():
+        return raw
+    cwd_candidate = Path.cwd() / raw
+    if cwd_candidate.exists():
+        return cwd_candidate
+    return REPO / raw
+
+
+def check_catalog(path: Path, *, repo_root: Path = REPO) -> list[str]:
+    try:
+        payload = load_payload(path)
+        catalog = load_catalog(path)
+    except CatalogError as exc:
+        return [str(exc)]
+    problems = validate_schema(payload, repo_root=repo_root)
+    problems.extend(validate_match(catalog))
+    return problems
+
+
+def print_problems(problems: list[str]) -> int:
+    for problem in problems:
+        print(f"FAIL {problem}", file=sys.stderr)
+    return 1 if problems else 0
+
+
+MINIMAL_SERVICE = """\
+    containers:
+      - {name}
+    images:
+      - ghcr.io/feocco/{name}:*
+    source:
+      repo: feocco/{name}
+    issue_repo: feocco/{name}
+    deploy:
+      path: services/{deploy}
+    runbook_url: https://github.com/feocco/homelab-config/tree/main/services/{deploy}
+    labels:
+      - homelab-sre
+      - {name}
+    sre:
+      enabled: true
+      autofix: false
+      repo_daily_limit: 1
+"""
+
+
+def fixture_catalog(*services: tuple[str, str]) -> str:
+    blocks = ["defaults:", "  issue_repo: feocco/homelab-config", "  deploy_repo: feocco/homelab-config", "", "services:"]
+    for name, deploy in services:
+        blocks.append(f"  {name}:")
+        blocks.append(MINIMAL_SERVICE.format(name=name, deploy=deploy).rstrip())
+        blocks.append("")
+    return "\n".join(blocks)
+
+
+def write_fixture(directory: Path, name: str, text: str) -> Path:
+    path = directory / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def expect_problem(problems: list[str], needle: str, label: str) -> None:
+    if not any(needle in problem for problem in problems):
+        raise AssertionError(f"self-test {label}: expected {needle!r} in {problems!r}")
+
+
+def self_test() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        good = write_fixture(root, "good.yaml", fixture_catalog(("caddy", "caddy")))
+        problems = check_catalog(good, repo_root=REPO)
+        if problems:
+            raise AssertionError(f"self-test good fixture failed: {problems}")
+
+        bad_yaml = write_fixture(root, "bad.yaml", "services: [\n")
+        expect_problem(check_catalog(bad_yaml), "not valid YAML", "bad YAML")
+
+        unknown = write_fixture(
+            root,
+            "unknown.yaml",
+            fixture_catalog(("caddy", "caddy")).replace(
+                "      repo: feocco/caddy\n",
+                "      repo: feocco/caddy\n      typo: true\n",
+            ),
+        )
+        expect_problem(check_catalog(unknown), "unknown key", "unknown key")
+
+        bool_limit = write_fixture(
+            root,
+            "bool-limit.yaml",
+            fixture_catalog(("caddy", "caddy")).replace(
+                "      repo_daily_limit: 1\n",
+                "      repo_daily_limit: true\n",
+            ),
+        )
+        expect_problem(check_catalog(bool_limit), "not bool", "bool-as-int repo_daily_limit")
+
+        negative = write_fixture(
+            root,
+            "negative.yaml",
+            fixture_catalog(("caddy", "caddy")).replace(
+                "      repo_daily_limit: 1\n",
+                "      repo_daily_limit: -1\n",
+            ),
+        )
+        expect_problem(check_catalog(negative), "repo_daily_limit", "negative limit")
+
+        autofix = write_fixture(
+            root,
+            "autofix.yaml",
+            fixture_catalog(("caddy", "caddy"))
+            .replace("      enabled: true\n", "      enabled: false\n")
+            .replace("      autofix: false\n", "      autofix: true\n"),
+        )
+        expect_problem(check_catalog(autofix), "autofix", "autofix true with enabled false")
+
+        duplicate = write_fixture(
+            root,
+            "duplicate.yaml",
+            fixture_catalog(("caddy", "caddy"), ("homepage", "homepage")).replace(
+                "      - homepage\n    images:",
+                "      - caddy\n    images:",
+                1,
+            ),
+        )
+        expect_problem(check_catalog(duplicate), "already declared", "duplicate container")
+
+        missing_deploy = write_fixture(
+            root,
+            "missing-deploy.yaml",
+            fixture_catalog(("caddy", "caddy")).replace(
+                "      path: services/caddy\n",
+                "      path: services/does-not-exist\n",
+            ),
+        )
+        expect_problem(check_catalog(missing_deploy), "deploy.path", "missing deploy.path")
+
+        broken_routing = write_fixture(
+            root,
+            "routing.yaml",
+            fixture_catalog(("caddy", "caddy")).replace(
+                "      repo_daily_limit: 1\n",
+                "      repo_daily_limit: 1\n"
+                "      routing:\n"
+                "        operational_dependencies:\n"
+                "          - dependency: homelab-functions\n"
+                "            pattern: '('\n"
+                "            reason: broken\n",
+            ),
+        )
+        expect_problem(check_catalog(broken_routing), "pattern", "broken routing rule")
+
+        baseline = write_fixture(root, "baseline.yaml", fixture_catalog(("caddy", "caddy")))
+        issue_changed = write_fixture(
+            root,
+            "issue-changed.yaml",
+            fixture_catalog(("caddy", "caddy")).replace(
+                "    issue_repo: feocco/caddy\n",
+                "    issue_repo: feocco/homelab-config\n",
+            ),
+        )
+        issue_diffs = compare_resolved(load_catalog(baseline), load_catalog(issue_changed))
+        expect_problem(issue_diffs, "issue_repo", "compare-resolved issue_repo")
+
+        limit_changed = write_fixture(
+            root,
+            "limit-changed.yaml",
+            fixture_catalog(("caddy", "caddy")).replace(
+                "      repo_daily_limit: 1\n",
+                "      repo_daily_limit: 5\n",
+            ),
+        )
+        limit_diffs = compare_resolved(load_catalog(baseline), load_catalog(limit_changed))
+        expect_problem(limit_diffs, "repo_daily_limit", "compare-resolved repo_daily_limit")
+
+        live = resolve_catalog_path(None)
+        live_problems = check_catalog(live, repo_root=REPO)
+        if live_problems:
+            raise AssertionError(f"self-test live catalog failed: {live_problems}")
+        catalog = load_catalog(live)
+        if not catalog.services:
+            raise AssertionError("self-test live catalog has no services")
+        bedtime = next(service for service in catalog.services if service.name == "bedtime")
+        if bedtime.issue_repo != "feocco/homelab-config" or bedtime.source_repo != "feocco/bedtime":
+            raise AssertionError("self-test bedtime issue_repo exception drifted")
+        homebox = next(service for service in catalog.services if service.name == "homebox")
+        if homebox.source_repo != "feocco/homelab-config":
+            raise AssertionError("self-test homebox source.repo exception drifted")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Validate the SRE services catalog and compare resolved metadata."
+    )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--self-test", action="store_true", help="run built-in negative fixtures")
+    group.add_argument(
+        "--dump-resolved",
+        nargs="?",
+        const="",
+        metavar="PATH",
+        help="print canonical resolved ServiceMetadata JSON",
+    )
+    group.add_argument(
+        "--compare-resolved",
+        nargs="+",
+        metavar="PATH",
+        help="compare BASELINE [CANDIDATE] through load_catalog",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        self_test()
+        print("check-sre-services-catalog self-test passed")
+        return 0
+
+    if args.dump_resolved is not None:
+        path = resolve_catalog_path(args.dump_resolved or None)
+        try:
+            catalog = load_catalog(path)
+        except CatalogError as exc:
+            print(f"FAIL {exc}", file=sys.stderr)
+            return 1
+        json.dump(dump_resolved(catalog), sys.stdout, indent=2, sort_keys=True)
+        sys.stdout.write("\n")
+        return 0
+
+    if args.compare_resolved is not None:
+        if len(args.compare_resolved) not in {1, 2}:
+            parser.error("--compare-resolved takes BASELINE [CANDIDATE]")
+        baseline_path = resolve_catalog_path(args.compare_resolved[0])
+        candidate_path = resolve_catalog_path(
+            args.compare_resolved[1] if len(args.compare_resolved) == 2 else None
+        )
+        try:
+            baseline = load_catalog(baseline_path)
+            candidate = load_catalog(candidate_path)
+        except CatalogError as exc:
+            print(f"FAIL {exc}", file=sys.stderr)
+            return 1
+        diffs = compare_resolved(baseline, candidate)
+        if diffs:
+            print("Resolved catalog mismatch:", file=sys.stderr)
+            for diff in diffs:
+                print(diff, file=sys.stderr)
+            return 1
+        print(
+            f"Resolved catalogs match ({len(baseline.services)} services): "
+            f"{baseline_path} == {candidate_path}"
+        )
+        return 0
+
+    self_test()
+    path = resolve_catalog_path(None)
+    problems = check_catalog(path)
+    if problems:
+        return print_problems(problems)
+    catalog = load_catalog(path)
+    print(
+        f"SRE services catalog passed ({len(catalog.services)} services, "
+        "load_catalog resolution + strict schema)."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

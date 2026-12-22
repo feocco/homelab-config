@@ -56,4 +56,6 @@ scripts/verify-homelab-config live
 scripts/verify-homelab-config self-test --evidence-dir artifacts/verify-homelab-config/manual
 ```
 
+SRE catalog generation uses a separate programmatic check. See [sre-services-catalog.md](features/sre-services-catalog.md).
+
 `doctor` prints one route per line. `self-test` exits 0 only when the fixture passes and the negative cases fail. `live` exits 1 when a required check fails.
