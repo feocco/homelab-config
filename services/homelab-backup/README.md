@@ -26,8 +26,12 @@ See `docs/storage-guide.md` for which store to use and
 Drills: SQLite must match row counts exactly and pass `integrity_check`.
 Postgres restores into a throwaway container from the same image with no
 network, deleted afterwards; counts must match within 1%. Files must match
-file count and bytes. Failures send one phone notification through
-homelab-functions; every drill and upload is recorded with a workflow report.
+file count and bytes. Every run writes a homelab-functions workflow report,
+including a successful nightly backup. A failed run also sends one phone
+notification. `GET /health` returns 503 when `last_backup_utc` is older than
+30 hours (`BACKUP_STALE_HOURS`) or the homelab-functions URL and token are
+unset, so the existing blackbox probe pages. A container that has not
+finished a backup yet, or whose stamp cannot be parsed, stays 200.
 
 ## Commands
 
@@ -83,7 +87,8 @@ All optional:
   `services/homelab-backup-nas/.env.config`.
   A recovery copy of the identity lives in the owner's password vault; without
   it the S3 archives cannot be read.
-- `HOMELAB_FUNCTIONS_TOKEN` on both for alerts.
+- `HOMELAB_FUNCTIONS_TOKEN` on both for alerts and workflow reports. Without
+  the URL and token, backups still run and `/health` returns 503.
 
 ## Security
 
