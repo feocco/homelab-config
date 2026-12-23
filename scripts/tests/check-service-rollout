@@ -233,25 +233,11 @@ rules_text = rules_text.replace(
 )
 rules.write_text(rules_text)
 
-sre = base / "services/homelab-sre-agent/config/services.yaml"
-sre.write_text(sre.read_text().rstrip() + """
+sre_policy = base / "services/homelab-sre-agent/config/sre-policy.yaml"
+sre_policy.write_text(sre_policy.read_text().rstrip() + """
 
   validator-demo:
-    containers:
-      - validator-demo
-    images:
-      - ghcr.io/feocco/validator-demo:*
-    source:
-      repo: feocco/validator-demo
-    issue_repo: feocco/validator-demo
-    deploy:
-      path: services/validator-demo
-    runbook_url: https://github.com/feocco/homelab-config/tree/main/services/validator-demo
-    labels:
-      - homelab-sre
-      - validator-demo
     sre:
-      enabled: true
       autofix: false
       repo_daily_limit: 1
 """)
@@ -807,7 +793,7 @@ assert_fails "${prom_out}" "${validator_tmp}/missing-prometheus/scripts/validate
 assert_contains "${prom_out}" 'Prometheus blackbox target is missing'
 
 cp -R "${validator_fixture}" "${validator_tmp}/missing-sre"
-python3 - "${validator_tmp}/missing-sre/services/homelab-sre-agent/config/services.yaml" <<'PY'
+python3 - "${validator_tmp}/missing-sre/services/homelab-sre-agent/config/sre-policy.yaml" <<'PY'
 import pathlib
 import re
 import sys

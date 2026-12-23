@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import re
 import sys
+import tempfile
 import urllib.parse
 from typing import Any
 
@@ -200,10 +202,98 @@ COMPOSE_IMAGE_DEFAULT = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*:-(.+)\}$")
 PINNED_SRE_IMAGES = frozenset({"postgres:16-alpine", "postgres:17-alpine"})
 
 
-def load_yaml(path: pathlib.Path) -> Any:
-    import yaml
+def _yaml_scalar(value: str) -> Any:
+    text = value.strip()
+    if not text:
+        return ""
+    if text[0] in {'"', "'"} and text[-1] == text[0] and len(text) >= 2:
+        inner = text[1:-1]
+        if text[0] == '"':
+            return json.loads(text)
+        return inner
+    if " #" in text:
+        text = text.split(" #", 1)[0].rstrip()
+    lowered = text.lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    if lowered in {"null", "~"}:
+        return None
+    if re.fullmatch(r"-?[0-9]+", text):
+        return int(text)
+    return text
 
-    return yaml.safe_load(path.read_text())
+
+def parse_sre_yaml(text: str) -> Any:
+    """Parse the nested subset used by sre-policy.yaml.
+
+    Supports mappings, nested mappings, and lists of scalars. That is all
+    parse_sre() and sre_services_payload() read from policy.
+    """
+    lines: list[tuple[int, str]] = []
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if "\t" in raw[:indent]:
+            raise ValueError("tabs are not supported in SRE YAML")
+        lines.append((indent, raw.strip()))
+
+    def parse_block(index: int, indent: int) -> tuple[Any, int]:
+        if index >= len(lines):
+            return {}, index
+        current_indent, content = lines[index]
+        if current_indent < indent:
+            return {}, index
+        if content.startswith("- "):
+            items: list[Any] = []
+            while index < len(lines):
+                item_indent, item_content = lines[index]
+                if item_indent < indent:
+                    break
+                if item_indent != indent or not item_content.startswith("- "):
+                    raise ValueError(f"Unsupported SRE YAML list line: {item_content}")
+                items.append(_yaml_scalar(item_content[2:]))
+                index += 1
+            return items, index
+
+        mapping: dict[str, Any] = {}
+        while index < len(lines):
+            item_indent, item_content = lines[index]
+            if item_indent < indent:
+                break
+            if item_indent != indent:
+                raise ValueError(f"Unsupported SRE YAML indent: {item_content}")
+            if item_content.startswith("- "):
+                raise ValueError(f"Unexpected SRE YAML list item: {item_content}")
+            match = re.match(r"^([^:]+):(.*)$", item_content)
+            if not match:
+                raise ValueError(f"Unsupported SRE YAML line: {item_content}")
+            key = match.group(1).strip()
+            rest = match.group(2).strip()
+            index += 1
+            if rest:
+                mapping[key] = _yaml_scalar(rest)
+                continue
+            if index < len(lines) and lines[index][0] > indent:
+                mapping[key], index = parse_block(index, lines[index][0])
+            else:
+                mapping[key] = {}
+        return mapping, index
+
+    if not lines:
+        return {}
+    payload, index = parse_block(0, lines[0][0])
+    if index != len(lines):
+        raise ValueError("Unsupported trailing SRE YAML content")
+    return payload
+
+
+def load_yaml(path: pathlib.Path) -> Any:
+    if not path.exists():
+        return {}
+    return parse_sre_yaml(path.read_text())
 
 
 def parse_sre(path: pathlib.Path) -> dict[str, dict[str, Any]]:
@@ -1106,20 +1196,52 @@ def sre_image_pattern(raw: str) -> str:
 
 
 def compose_sre_runtime(path: pathlib.Path) -> tuple[list[str], list[str]]:
-    payload = load_yaml(path) if path.exists() else {}
-    services = (payload or {}).get("services") or {}
+    """Read Compose container and image order without a YAML library.
+
+    parse_compose() sorts names; the SRE catalog keeps Compose file order.
+    """
     containers: list[str] = []
     images: list[str] = []
-    if not isinstance(services, dict):
+    if not path.exists():
         return containers, images
-    for key, spec in services.items():
-        spec = spec if isinstance(spec, dict) else {}
-        containers.append(str(spec.get("container_name") or key))
-        image = spec.get("image")
-        if image:
-            pattern = sre_image_pattern(str(image))
-            if pattern not in images:
-                images.append(pattern)
+    current = ""
+    pending_image = ""
+    in_services = False
+
+    def flush() -> None:
+        nonlocal pending_image
+        if current:
+            containers.append(current)
+            if pending_image:
+                pattern = sre_image_pattern(pending_image)
+                if pattern not in images:
+                    images.append(pattern)
+        pending_image = ""
+
+    for raw in path.read_text().splitlines():
+        line = raw.rstrip()
+        if line == "services:":
+            in_services = True
+            continue
+        if not in_services:
+            continue
+        if line and not line.startswith(" ") and not line.startswith("#"):
+            break
+        match = re.match(r"^  ([^:\s][^:]*):\s*$", line)
+        if match:
+            flush()
+            current = match.group(1)
+            continue
+        if not current:
+            continue
+        match = re.match(r"^    image:\s*(.+)\s*$", line)
+        if match:
+            pending_image = str(clean_scalar(match.group(1)))
+            continue
+        match = re.match(r"^    container_name:\s*(.+)\s*$", line)
+        if match:
+            current = str(clean_scalar(match.group(1)))
+    flush()
     return containers, images
 
 
@@ -1162,11 +1284,64 @@ def sre_services_payload(base_dir: pathlib.Path) -> dict[str, Any]:
     }
 
 
+def dump_sre_yaml(value: Any, indent: int = 0) -> list[str]:
+    prefix = " " * indent
+    if isinstance(value, dict):
+        lines: list[str] = []
+        for key, item in value.items():
+            if isinstance(item, (dict, list)):
+                lines.append(f"{prefix}{key}:")
+                lines.extend(dump_sre_yaml(item, indent + 2))
+            elif isinstance(item, bool):
+                lines.append(f"{prefix}{key}: {'true' if item else 'false'}")
+            elif isinstance(item, int):
+                lines.append(f"{prefix}{key}: {item}")
+            elif item is None:
+                lines.append(f"{prefix}{key}:")
+            else:
+                lines.append(f"{prefix}{key}: {yaml_scalar(item)}")
+        return lines
+    if isinstance(value, list):
+        lines = []
+        for item in value:
+            if isinstance(item, (dict, list)):
+                nested = dump_sre_yaml(item, indent + 2)
+                if nested:
+                    first = nested[0].lstrip()
+                    lines.append(f"{prefix}- {first}")
+                    lines.extend(nested[1:])
+                else:
+                    lines.append(f"{prefix}-")
+            elif isinstance(item, bool):
+                lines.append(f"{prefix}- {'true' if item else 'false'}")
+            elif isinstance(item, int):
+                lines.append(f"{prefix}- {item}")
+            else:
+                lines.append(f"{prefix}- {yaml_scalar(item)}")
+        return lines
+    if isinstance(value, bool):
+        return [f"{prefix}{'true' if value else 'false'}"]
+    if isinstance(value, int):
+        return [f"{prefix}{value}"]
+    return [f"{prefix}{yaml_scalar(value)}"]
+
+
 def write_sre_services(base_dir: pathlib.Path, output: pathlib.Path) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
-    import yaml
-
-    output.write_text(yaml.safe_dump(sre_services_payload(base_dir), sort_keys=False))
+    payload = "\n".join(dump_sre_yaml(sre_services_payload(base_dir))) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{output.name}.", suffix=".tmp", dir=str(output.parent))
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, output)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def ensure_sre_services(base_dir: pathlib.Path) -> pathlib.Path:
