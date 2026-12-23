@@ -27,7 +27,7 @@ except ImportError:  # Python < 3.9; NAS runner image is Python 3.8
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR / "lib"))
-from homelab_catalog import ensure_sre_services, monitor_proof_queries, parse_simple_yaml  # noqa: E402
+from homelab_catalog import monitor_proof_queries, parse_simple_yaml, write_sre_services  # noqa: E402
 
 
 REQUIRED_FIELDS = {
@@ -614,6 +614,7 @@ class Validator:
         self.check = check
         self.mode = mode
         self.rows: list[tuple[str, str, str]] = []
+        self.sre_catalog = self.base_dir / "services/homelab-sre-agent/config/services.yaml"
 
     def pass_(self, unit: str, message: str) -> None:
         self.rows.append((unit, "pass", message))
@@ -1063,7 +1064,7 @@ class Validator:
                 self.fail("monitoring/SRE", "Monitor-health script does not check manifest containers")
 
         if host_scoped_enabled(manifest, "sre", self.host):
-            if sre_has_service(self.base_dir / "services/homelab-sre-agent/config/services.yaml", self.service):
+            if sre_has_service(self.sre_catalog, self.service):
                 self.pass_("monitoring/SRE", "SRE metadata is configured")
             else:
                 self.fail("monitoring/SRE", "SRE metadata is missing")
@@ -1255,13 +1256,25 @@ def main() -> int:
         mode=args.mode,
     )
 
-    ensure_sre_services(pathlib.Path(args.base_dir))
-    if args.check in {"config", "all"}:
-        validator.check_config()
-    if args.check in {"live", "all"}:
-        validator.check_live()
-    validator.print_rows()
-    return 1 if validator.failed else 0
+    catalog_tmp: pathlib.Path | None = None
+    try:
+        handle = tempfile.NamedTemporaryFile(prefix="sre-services-", suffix=".yaml", delete=False)
+        handle.close()
+        catalog_tmp = pathlib.Path(handle.name)
+        write_sre_services(pathlib.Path(args.base_dir), catalog_tmp)
+        validator.sre_catalog = catalog_tmp
+        if args.check in {"config", "all"}:
+            validator.check_config()
+        if args.check in {"live", "all"}:
+            validator.check_live()
+        validator.print_rows()
+        return 1 if validator.failed else 0
+    finally:
+        if catalog_tmp is not None:
+            try:
+                catalog_tmp.unlink()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":
