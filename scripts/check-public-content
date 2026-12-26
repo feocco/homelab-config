@@ -15,7 +15,9 @@ Secrets are gitleaks' job (see .github/workflows/public-content.yml).
 
 Allow a deliberate line by ending it with the marker `public-content: allow`
 in a comment, or by putting that marker on the immediately preceding comment
-line when a trailing comment would break a strict parser. Usage:
+line when a trailing comment would break a strict parser. A previous-line
+marker covers only the next line. Consecutive marker comments still pass,
+and the last marker covers the following payload. Usage:
 
   scripts/check-public-content                  # origin/main...HEAD
   scripts/check-public-content --range A..B

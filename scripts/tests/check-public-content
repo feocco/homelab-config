@@ -1,23 +1,38 @@
 #!/usr/bin/env python3
 """Prove the public-content guard flags what it should and passes what it should."""
+from __future__ import annotations
+
 import importlib.machinery
 import importlib.util
+import os
 import pathlib
+import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-loader = importlib.machinery.SourceFileLoader("guard", str(ROOT / "scripts/check-public-content"))
+GUARD = ROOT / "scripts/check-public-content"
+loader = importlib.machinery.SourceFileLoader("guard", str(GUARD))
 spec = importlib.util.spec_from_loader("guard", loader)
 guard = importlib.util.module_from_spec(spec)
 loader.exec_module(guard)
 
 # Names are matched by hash; zzcanaryname is a synthetic entry so this test
 # does not have to spell out a real one.
+PAYLOAD = "notify Zzcanaryname when done"
+MARKER = "# public-content: allow"
+HTML_MARKER = "<!-- public-content: allow -->"
+
+# Intended chained-marker behavior: a previous-line marker covers only the
+# immediately following line. Consecutive marker comments still pass, and the
+# last marker covers the next payload. A second payload after that is flagged.
+CHAINED_MARKERS_COVER_ONE_PAYLOAD = True
+
 MUST_FAIL = {
     "public IPv4": "upstream 45.33.12.9",
     "public IPv6": "upstream 2606:4700::6810:1",
     "personal email": "owner: someone@mail-provider.net",
-    "listed name": "notify Zzcanaryname when done",
+    "listed name": PAYLOAD,
     "public feocco host": "url: https://secret.feocco.com",
     "quick tunnel": "https://abc-def.trycloudflare.com",
 }
@@ -34,26 +49,164 @@ MUST_PASS = {
     "allow marker": "upstream 45.33.12.9  # public-content: allow",
 }
 MUST_PASS_WITH_PREVIOUS = {
-    "previous comment allow": (
-        "  # public-content: allow",
-        "notify Zzcanaryname when done",
-    ),
+    "previous comment allow": (MARKER, PAYLOAD),
+    "previous indented comment allow": ("  # public-content: allow", PAYLOAD),
+    "previous html comment allow": (HTML_MARKER, PAYLOAD),
+}
+MUST_FAIL_WITH_PREVIOUS = {
+    "note prefix is not a comment": ("note: public-content: allow", PAYLOAD),
+    "same-line marker on previous": ("other: 1  # public-content: allow", PAYLOAD),
+    "slash comment is not a marker": ("// public-content: allow", PAYLOAD),
+    "blank line in between": ("", PAYLOAD),
+    "plain comment is not a marker": ("# just a comment", PAYLOAD),
 }
 
-failures = []
+failures: list[str] = []
+rejects = 0
+passes = 0
+
+
+def fail(message: str) -> None:
+    failures.append(message)
+
+
 for label, line in MUST_FAIL.items():
+    rejects += 1
     if not guard.check_line(line):
-        failures.append(f"should fail but passed: {label}")
+        fail(f"should fail but passed: {label}")
 for label, line in MUST_PASS.items():
+    passes += 1
     if found := guard.check_line(line):
-        failures.append(f"should pass but failed: {label} -> {found}")
+        fail(f"should pass but failed: {label} -> {found}")
 for label, (previous, line) in MUST_PASS_WITH_PREVIOUS.items():
+    passes += 1
     if found := guard.check_line(line, previous):
-        failures.append(f"should pass but failed: {label} -> {found}")
+        fail(f"should pass but failed: {label} -> {found}")
     if not guard.check_line(line):
-        failures.append(f"should fail without previous allow: {label}")
+        fail(f"should fail without previous allow: {label}")
+for label, (previous, line) in MUST_FAIL_WITH_PREVIOUS.items():
+    rejects += 1
+    if not guard.check_line(line, previous):
+        fail(f"should fail but passed: {label}")
+
+# A marker placed after the flagged line does not allow that earlier line.
+rejects += 1
+if not guard.check_line(PAYLOAD):
+    fail("should fail but passed: marker after the flagged line")
+passes += 1
+if found := guard.check_line(MARKER, PAYLOAD):
+    fail(f"marker line itself should pass -> {found}")
+
+
+def git(repo: pathlib.Path, *args: str) -> None:
+    subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "GIT_AUTHOR_NAME": "public-content-test", "GIT_AUTHOR_EMAIL": "test@example.com",
+             "GIT_COMMITTER_NAME": "public-content-test", "GIT_COMMITTER_EMAIL": "test@example.com"},
+    )
+
+
+def write_fixture(repo: pathlib.Path, content: str) -> None:
+    (repo / "fixture.txt").write_text(content, encoding="utf-8")
+    git(repo, "add", "fixture.txt")
+    git(repo, "commit", "-m", "fixture")
+
+
+def run_guard(repo: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(GUARD), *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+
+
+def expect_guard(repo: pathlib.Path, label: str, *, range_fail: bool, all_fail: bool, needle: str | None = None) -> None:
+    global rejects, passes
+    ranged = run_guard(repo, "--range", "HEAD~1...HEAD")
+    scanned = run_guard(repo, "--all")
+    if range_fail:
+        rejects += 1
+        if ranged.returncode == 0:
+            fail(f"range should flag but passed: {label}\n{ranged.stdout}{ranged.stderr}")
+        elif needle and needle not in ranged.stdout:
+            fail(f"range flagged the wrong line: {label}\n{ranged.stdout}")
+    else:
+        passes += 1
+        if ranged.returncode != 0:
+            fail(f"range should pass but failed: {label}\n{ranged.stdout}{ranged.stderr}")
+    if all_fail:
+        rejects += 1
+        if scanned.returncode == 0:
+            fail(f"--all should flag but passed: {label}\n{scanned.stdout}{scanned.stderr}")
+        elif needle and needle not in scanned.stdout:
+            fail(f"--all flagged the wrong line: {label}\n{scanned.stdout}")
+    else:
+        passes += 1
+        if scanned.returncode != 0:
+            fail(f"--all should pass but failed: {label}\n{scanned.stdout}{scanned.stderr}")
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    repo = pathlib.Path(tmp)
+    git(repo, "init", "-b", "main")
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    git(repo, "add", "README.md")
+    git(repo, "commit", "-m", "base")
+
+    write_fixture(repo, f"{MARKER}\n\n{PAYLOAD}\n")
+    expect_guard(
+        repo,
+        "marker, blank, payload",
+        range_fail=True,
+        all_fail=True,
+        needle="fixture.txt:3:",
+    )
+
+    write_fixture(repo, f"{MARKER}\n{PAYLOAD}\n{PAYLOAD} again\n")
+    expect_guard(
+        repo,
+        "marker, payload, payload",
+        range_fail=True,
+        all_fail=True,
+        needle="fixture.txt:3:",
+    )
+
+    write_fixture(repo, f"keep\n{MARKER}\n")
+    expect_guard(repo, "marker at EOF", range_fail=False, all_fail=False)
+
+    write_fixture(repo, f"{MARKER}\n{PAYLOAD}\n")
+    write_fixture(repo, f"{MARKER}\n{PAYLOAD} changed\n")
+    expect_guard(
+        repo,
+        "unchanged marker with modified next line",
+        range_fail=True,
+        all_fail=False,
+        needle="fixture.txt:2:",
+    )
+
+    write_fixture(repo, f"{HTML_MARKER}\n{PAYLOAD}\n")
+    expect_guard(repo, "html marker then payload", range_fail=False, all_fail=False)
+
+    write_fixture(repo, f"{MARKER}\n{MARKER}\n{PAYLOAD}\n")
+    if CHAINED_MARKERS_COVER_ONE_PAYLOAD:
+        expect_guard(repo, "chained markers cover one payload", range_fail=False, all_fail=False)
+        write_fixture(repo, f"{MARKER}\n{MARKER}\n{PAYLOAD}\n{PAYLOAD} again\n")
+        expect_guard(
+            repo,
+            "chained markers do not cover a second payload",
+            range_fail=True,
+            all_fail=True,
+            needle="fixture.txt:4:",
+        )
+    else:
+        fail("chained-marker behavior is unset")
 
 if failures:
     print("\n".join(failures))
     sys.exit(1)
-print(f"public-content guard: {len(MUST_FAIL)} rejects and {len(MUST_PASS)} passes behave as expected")
+print(f"public-content guard: {rejects} rejects and {passes} passes behave as expected")
