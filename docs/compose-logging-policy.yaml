@@ -1,0 +1,58 @@
+# Machine-readable Compose logging policy for scripts/tests/check-compose-logging.
+# Default matches the repeated checked-in logging block. Exceptions are Compose
+# service keys, each with a one-line reason.
+default:
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "1"
+    compress: "false"
+
+exceptions:
+  homelab-backup:
+    reason: Checked-in Compose already caps this backup container at 5m; this check preserves that runtime config.
+    logging:
+      driver: local
+      options:
+        max-size: "5m"
+        max-file: "1"
+        compress: "false"
+  homelab-backup-nas:
+    reason: Checked-in Compose already caps this backup container at 5m; this check preserves that runtime config.
+    logging:
+      driver: local
+      options:
+        max-size: "5m"
+        max-file: "1"
+        compress: "false"
+  homelab-smoke-signal:
+    reason: Checked-in Compose has used 5m since the public showcase commit.
+    logging:
+      driver: local
+      options:
+        max-size: "5m"
+        max-file: "1"
+        compress: "false"
+  tailnet-client-probe:
+    reason: Checked-in Compose has used 5m since the probe was added.
+    logging:
+      driver: local
+      options:
+        max-size: "5m"
+        max-file: "1"
+        compress: "false"
+  homelab-log-watcher-state-owner:
+    reason: One-shot chown helper; 1m is the checked-in cap.
+    logging:
+      driver: local
+      options:
+        max-size: "1m"
+        max-file: "1"
+        compress: "false"
+  stockfish-evaluator:
+    reason: Commit 5b76929 capped json-file logs at 5m x 2 so growth stays bounded without a cleanup job.
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
