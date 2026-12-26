@@ -19,6 +19,9 @@ fi
 
 cd "${REPO_DIR}"
 export LC_ALL=C
+if [[ -x "${REPO_DIR}/scripts/generate-sre-services" ]]; then
+  "${REPO_DIR}/scripts/generate-sre-services" --if-missing
+fi
 
 SCOPE="all"
 JSON="false"

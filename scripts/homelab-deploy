@@ -749,6 +749,20 @@ prepare_service() {
     return 0
   fi
 
+  if [[ "${service}" == "homelab-sre-agent" ]]; then
+    if [[ "${DRY_RUN}" == "true" ]]; then
+      echo "Would generate SRE services catalog in ${service_dir}/config/services.yaml"
+      return 0
+    fi
+
+    echo "Generating SRE services catalog in ${service_dir}/config/services.yaml"
+    mkdir -p "${service_dir}/config"
+    "${DEPLOY_BASE_DIR}/scripts/generate-sre-services" \
+      --base-dir "${DEPLOY_BASE_DIR}" \
+      --output "${service_dir}/config/services.yaml"
+    return 0
+  fi
+
   if [[ "${service}" != "homepage" ]]; then
     return 0
   fi

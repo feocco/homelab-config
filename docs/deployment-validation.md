@@ -177,7 +177,7 @@ Monitoring or SRE failure:
 
 - Add the Prometheus blackbox target, Grafana restart alert coverage, and
   monitor-health checks when `monitoring: true`.
-- Add `services/homelab-sre-agent/config/services.yaml` metadata when `sre: true`.
+- Add the service to `services/homelab-sre-agent/config/sre-policy.yaml` when `sre: true`.
 - After changing monitor or SRE config, redeploy or force-recreate
   `homelab-monitor` or `homelab-sre-agent` before live validation.
 
@@ -324,7 +324,7 @@ Monitoring/SRE:
   validation, and enable monitoring unless they are explicitly documented as
   non-HTTP workers.
 - `sre: true` requires a service entry in
-  `services/homelab-sre-agent/config/services.yaml`.
+  `services/homelab-sre-agent/config/sre-policy.yaml`.
 - For NAS-only infrastructure, use the declared service outcome instead of
   forcing Mac mini monitor-health semantics.
 - If Prometheus, alerting, monitor-health, or SRE config changed, redeploy or
@@ -364,6 +364,8 @@ runtime config is generated during deploy and files under
 `services/homepage/config/` should not be committed.
 `scripts/generate-caddy-config` builds Caddy runtime config from route
 manifests during deploy and `services/caddy/Caddyfile` should not be committed.
+`scripts/generate-sre-services` builds `services/homelab-sre-agent/config/services.yaml`
+during deploy and that generated file should not be committed.
 
 Service rollout intake must be manifest-driven. `scripts/tests/check-service-rollout`
 discovers `services/*/ops.yaml`, validates each manifest, and uses a generated

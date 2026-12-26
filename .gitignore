@@ -16,5 +16,6 @@ docs/generated/*
 !docs/generated/.gitkeep
 .site/
 services/caddy/Caddyfile
+services/homelab-sre-agent/config/services.yaml
 .homelab-deploy-state/
 artifacts/
