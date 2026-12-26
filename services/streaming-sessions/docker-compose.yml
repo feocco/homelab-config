@@ -28,7 +28,7 @@ services:
       - .env
     volumes:
       - ./data:/app/data
-      - ${CODEX_HOST_DIR:-${HOME}/.codex}:/host-codex:ro
+      - ${CODEX_HOST_DIR:?CODEX_HOST_DIR must name the host Codex directory}:/host-codex:ro
     logging:
       <<: *logging
 

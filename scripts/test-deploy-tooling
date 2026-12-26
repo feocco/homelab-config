@@ -172,6 +172,7 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-backup-verify offline
   run_check check-nas-bind-dirs offline
   run_check check-no-file-binds offline
+  run_check check-compose-home-binds offline
   run_check check-sre-suppressions offline
   run_check check-sre-services-catalog offline
   run_check check-compose-logging offline
