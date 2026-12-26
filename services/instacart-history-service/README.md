@@ -12,4 +12,26 @@ The service stores imported Instacart order-history exports, maps Mealie
 ingredients to historically purchased Instacart products, and can call
 `mealie-planner` through `MEALIE_PLANNER_BASE_URL`.
 
-Required secrets are tracked in `service-secrets.yaml`: `OPENAI_API_KEY`.
+Required secrets are tracked in `service-secrets.yaml`: `OPENAI_API_KEY` and
+`INSTACART_HISTORY_API_TOKEN`. Optional secret: `INSTACART_HISTORY_READ_TOKEN`.
+
+Primary ingest is chef `POST /v1/import/order`. There is no Gmail ingest
+sidecar.
+
+`INSTACART_HISTORY_INGEST_TOKEN` is not an Actions secret. The tracked
+`.env.config` declares the key empty so a missing overlay fails closed.
+Engineer Bot provisions the value on the Mac mini in the host private overlay:
+
+```text
+${HOME}/homelab-private-config/macmini/instacart-history-service.env
+```
+
+Add one line, `INSTACART_HISTORY_INGEST_TOKEN=`, with a generated value that
+is not written to git, chat, or this README. Mode 600. Then redeploy
+`instacart-history-service` so `scripts/render-service-env` copies the overlay
+into the service `.env`. Confirm the key is present by name and length only.
+The ingest token may `POST /v1/import/order` and nothing else.
+
+Before a live backfill or first web import, copy
+`data/instacart_history.sqlite3` to
+`data/instacart_history.sqlite3.pre-ingest-backfill`.
