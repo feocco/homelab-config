@@ -3,7 +3,7 @@
 
 Discovers Compose files from hosts/*/services.yaml paths, including
 enabled: false, plus github-runner/docker-compose.yml. Loads each file with
-yaml.safe_load so anchors, aliases, and merge keys resolve.
+a YAML loader so anchors, aliases, and merge keys resolve.
 
 Usage:
   scripts/tests/check-compose-logging
@@ -34,6 +34,22 @@ OVERRIDE_NAMES = (
     "compose.override.yml",
     "compose.override.yaml",
 )
+ALTERNATE_COMPOSE_NAMES = (
+    "compose.yml",
+    "compose.yaml",
+    "docker-compose.yaml",
+)
+
+
+class ComposeLoader(yaml.SafeLoader):
+    """SafeLoader that keeps YAML 1.1 bool tokens such as no/off as written."""
+
+
+def _construct_bool_token(loader: yaml.SafeLoader, node: yaml.Node) -> str:
+    return str(node.value)
+
+
+ComposeLoader.add_constructor("tag:yaml.org,2002:bool", _construct_bool_token)
 
 
 class CheckError(ValueError):
@@ -50,6 +66,19 @@ def reject_compose_overrides(service_dir: Path, repo_root: Path) -> None:
             )
 
 
+def reject_alternate_compose_files(service_dir: Path, repo_root: Path, primary: Path) -> None:
+    if primary.name != "docker-compose.yml":
+        return
+    for name in ALTERNATE_COMPOSE_NAMES:
+        alternate = service_dir / name
+        if alternate.is_file():
+            rel = alternate.relative_to(repo_root).as_posix()
+            raise CheckError(
+                f"{rel}: alternate Compose file beside docker-compose.yml; "
+                "docker compose may load this file instead"
+            )
+
+
 def compose_file_for_service_dir(service_dir: Path) -> Path | None:
     docker_compose = service_dir / "docker-compose.yml"
     if docker_compose.is_file():
@@ -60,13 +89,13 @@ def compose_file_for_service_dir(service_dir: Path) -> Path | None:
     return None
 
 
-def load_yaml(path: Path) -> Any:
+def load_yaml(path: Path, loader: type[yaml.SafeLoader] = yaml.SafeLoader) -> Any:
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
         raise CheckError(f"{path}: {exc.strerror or exc}") from exc
     try:
-        return yaml.safe_load(text)
+        return yaml.load(text, Loader=loader)
     except yaml.YAMLError as exc:
         raise CheckError(f"{path}: not valid YAML ({exc})") from exc
 
@@ -166,11 +195,13 @@ def discover_compose_files(repo_root: Path) -> list[Path]:
                 )
             found[compose.resolve()] = compose
             reject_compose_overrides(service_dir, repo_root)
+            reject_alternate_compose_files(service_dir, repo_root, compose)
     runner = repo_root / RUNNER_COMPOSE
     if not runner.is_file():
         raise CheckError(f"{RUNNER_COMPOSE}: missing")
     found[runner.resolve()] = runner
     reject_compose_overrides(runner.parent, repo_root)
+    reject_alternate_compose_files(runner.parent, repo_root, runner)
     files = sorted(found.values(), key=lambda path: path.relative_to(repo_root).as_posix())
     skill_asset = (repo_root / SKILL_ASSET).resolve()
     return [path for path in files if path.resolve() != skill_asset]
@@ -178,7 +209,7 @@ def discover_compose_files(repo_root: Path) -> list[Path]:
 
 def load_compose(path: Path, repo_root: Path) -> dict[str, Any]:
     rel = path.relative_to(repo_root).as_posix()
-    payload = load_yaml(path)
+    payload = load_yaml(path, ComposeLoader)
     if not isinstance(payload, dict):
         raise CheckError(f"{rel}: must contain a YAML mapping")
     if "include" in payload:
@@ -430,6 +461,43 @@ def self_test() -> None:
         )
         expect_problem(check_repo(override)[0], "override", "compose override")
 
+        alternate = root / "alternate-compose"
+        write_mini_repo(alternate)
+        write_text(
+            alternate / "services/app/compose.yml",
+            "services:\n"
+            "  app:\n"
+            "    image: example/app\n"
+            "    logging:\n"
+            "      driver: local\n"
+            "      options:\n"
+            '        max-size: "20m"\n'
+            '        max-file: "1"\n'
+            '        compress: "false"\n',
+        )
+        expect_problem(check_repo(alternate)[0], "alternate Compose file", "alternate compose")
+
+        compress_no = root / "compress-no"
+        write_mini_repo(
+            compress_no,
+            app_compose=(
+                "services:\n"
+                "  app:\n"
+                "    image: example/app\n"
+                "    container_name: app\n"
+                "    logging:\n"
+                "      driver: local\n"
+                "      options:\n"
+                '        max-size: "10m"\n'
+                '        max-file: "1"\n'
+                "        compress: no\n"
+            ),
+        )
+        expect_problem(check_repo(compress_no)[0], "not the policy default", "compress no")
+        compress_no_diffs = compare_resolved(good, compress_no)
+        if not compress_no_diffs:
+            raise AssertionError("self-test compress: no compared equal to quoted false")
+
         missing = root / "missing-logging"
         write_mini_repo(
             missing,
@@ -641,6 +709,43 @@ def self_test() -> None:
         merge_diffs = compare_resolved(baseline, merged)
         if merge_diffs:
             raise AssertionError(f"self-test x-/<< rewrite drifted: {merge_diffs}")
+
+        logging_alias = root / "logging-alias"
+        write_mini_repo(
+            logging_alias,
+            extra_host_services=(
+                "  other:\n"
+                "    path: services/other\n"
+                "    enabled: true\n"
+            ),
+            app_compose=(
+                "services:\n"
+                "  app:\n"
+                "    image: example/app\n"
+                "    container_name: app\n"
+                "    logging: &logging\n"
+                "      driver: local\n"
+                "      options:\n"
+                '        max-size: "10m"\n'
+                '        max-file: "1"\n'
+                '        compress: "false"\n'
+                "  app-sidecar:\n"
+                "    image: example/sidecar\n"
+                "    container_name: app-sidecar\n"
+                "    logging: *logging\n"
+            ),
+        )
+        write_text(
+            logging_alias / "services/other/docker-compose.yml",
+            "services:\n"
+            "  other:\n"
+            "    image: example/other\n"
+            "    container_name: other\n"
+            f"{DEFAULT_LOGGING}",
+        )
+        alias_diffs = compare_resolved(baseline, logging_alias)
+        if alias_diffs:
+            raise AssertionError(f"self-test logging alias rewrite drifted: {alias_diffs}")
 
 
 def build_parser() -> argparse.ArgumentParser:

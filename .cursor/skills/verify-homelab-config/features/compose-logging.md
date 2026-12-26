@@ -31,7 +31,7 @@ Discovery and resolve contract:
 - Each file is loaded with `yaml.safe_load`. Anchors, aliases, and `<<` merge keys resolve. Broken aliases and broken merges fail.
 - Top-level `include` or a service `extends` fails.
 - A Compose override file next to a discovered Compose file fails. `compose up` would merge it.
-- Logging scalars normalize the way Compose does: bool to `"true"` / `"false"`, int to a decimal string, str unchanged. Missing keys stay missing. Missing `compress` is not treated as `"false"`. `${...}` is not interpolated.
+- Logging scalars normalize the way Compose does: YAML 1.1 bool tokens stay as written (`false` and `no` stay distinct), int to a decimal string, str unchanged. Missing keys stay missing. Missing `compress` is not treated as `"false"`. `${...}` is not interpolated.
 - Unquoted `max-file: 1` matches quoted `"1"`.
 - Dump identity is `"<compose_relpath>:<service>"`. The value includes `container_name` when present and the normalized logging. Dump omits policy.
 - `--compare-resolved` reloads both repo roots. It does not trust printed dump JSON.
@@ -58,4 +58,5 @@ scripts/tests/check-compose-logging --compare-resolved /tmp/compose-logging-base
 - Service keys must stay unique across discovered files. An exception that matches no container, or whose container now uses default logging, fails.
 - `include` and `extends` fail because Compose 1.29.2 cannot deploy `include`, and `extends` can hide logging in another file.
 - Override files fail because `homelab-deploy` runs `compose up` in the service directory with no `-f`, and Compose merges those files.
+- `compose.yml`, `compose.yaml`, and `docker-compose.yaml` beside `docker-compose.yml` fail because `docker compose` may load the alternate file instead.
 - Do not modify Compose files as part of running this check. The check is read-only.
