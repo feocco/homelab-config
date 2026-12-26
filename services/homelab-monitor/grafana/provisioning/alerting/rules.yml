@@ -96,6 +96,50 @@ groups:
           investigate: availability
           rule_uid: homelab_http_probe_down
 
+      - uid: nest_web_snapshot_signed_out
+        title: Google session expired for nest-web-snapshot
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: probe_http_status_code{job="blackbox-ready",service="nest-web-snapshot"} == 503
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: __expr__
+            model:
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              reducer: last
+              refId: C
+              type: reduce
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        annotations:
+          summary: Google session expired for nest-web-snapshot. POST /signin, then open the sign-in link.
+          description: nest-web-snapshot answers 503 on /ready because its Chrome profile is signed out of Google. Vision checks fall back to Home Assistant at 640x360 until it is fixed. Fix, which needs Joe to sign in because Google blocks scripted sign-in - POST /signin on nest-web-snapshot with the bearer token, open the url it returns on the tailnet (the password is in the response), sign in to Google, and the window closes itself. The container is fine; do not restart it.
+        labels:
+          severity: warning
+          rule_uid: nest_web_snapshot_signed_out
+
       - uid: homelab_cpu_pressure
         title: Mac mini CPU pressure
         condition: C
@@ -377,7 +421,7 @@ groups:
               # The exporter labels the start time with the container id, so a compose
               # recreate is a new series. Compare the start times of one name instead
               # of counting changes inside one series (check-container-restart-rule).
-              expr: max by (name) (max_over_time(homelab_docker_container_start_time_seconds{name=~"plant-monitor|homelab-functions|hass-janitor|homelab-log-watcher|homelab-sre-agent|hello-nas|homepage|mealie-planner|instacart-history-service|pirate-radio|pirate-radio-postgres|authentik-server|authentik-worker|authentik-postgres|laundry-monitor|bedtime|homebox|homelab-monitor-(prometheus|grafana|blackbox-exporter|openai-cost-exporter|docker-stats-exporter|api-credit-exporter)"}[15m])) > min by (name) (min_over_time(homelab_docker_container_start_time_seconds{name=~"plant-monitor|homelab-functions|hass-janitor|homelab-log-watcher|homelab-sre-agent|hello-nas|homepage|mealie-planner|instacart-history-service|pirate-radio|pirate-radio-postgres|authentik-server|authentik-worker|authentik-postgres|laundry-monitor|bedtime|homebox|homelab-monitor-(prometheus|grafana|blackbox-exporter|openai-cost-exporter|docker-stats-exporter|api-credit-exporter)"}[15m]))
+              expr: max by (name) (max_over_time(homelab_docker_container_start_time_seconds{name=~"plant-monitor|nest-web-snapshot|homelab-functions|hass-janitor|homelab-log-watcher|homelab-sre-agent|hello-nas|homepage|mealie-planner|instacart-history-service|pirate-radio|pirate-radio-postgres|authentik-server|authentik-worker|authentik-postgres|laundry-monitor|bedtime|homebox|homelab-monitor-(prometheus|grafana|blackbox-exporter|openai-cost-exporter|docker-stats-exporter|api-credit-exporter)"}[15m])) > min by (name) (min_over_time(homelab_docker_container_start_time_seconds{name=~"plant-monitor|nest-web-snapshot|homelab-functions|hass-janitor|homelab-log-watcher|homelab-sre-agent|hello-nas|homepage|mealie-planner|instacart-history-service|pirate-radio|pirate-radio-postgres|authentik-server|authentik-worker|authentik-postgres|laundry-monitor|bedtime|homebox|homelab-monitor-(prometheus|grafana|blackbox-exporter|openai-cost-exporter|docker-stats-exporter|api-credit-exporter)"}[15m]))
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -424,7 +468,11 @@ groups:
               editorMode: code
               expr: |
                 (
-                  homelab_docker_container_memory_usage_bytes{name!="",name!="streaming-sessions-kafka"} > 700 * 1024 * 1024
+                  homelab_docker_container_memory_usage_bytes{name!="",name!~"streaming-sessions-kafka|nest-web-snapshot"} > 700 * 1024 * 1024
+                )
+                or
+                (
+                  homelab_docker_container_memory_usage_bytes{name="nest-web-snapshot"} > 1500 * 1024 * 1024
                 )
                 or
                 (

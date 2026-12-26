@@ -64,6 +64,16 @@ services:
     enabled: true
     http_port: 8108
     target: http://127.0.0.1:8108
+  nest-web-snapshot:
+    enabled: true
+    http_port: 8114
+    target: http://127.0.0.1:8114
+  # The temporary Google sign-in view (noVNC). Nothing answers here unless a
+  # sign-in window is open; it closes itself once signed in or in 15 minutes.
+  nest-web-snapshot-signin:
+    enabled: true
+    http_port: 8115
+    target: http://127.0.0.1:8115
 
 named_services:
   authentik:

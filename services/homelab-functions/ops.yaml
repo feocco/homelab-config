@@ -45,6 +45,7 @@ secrets:
   - GROK_PEBBLE_WEBHOOK_KEY
   - GROK_PEBBLE_WEBHOOK_URL
   - XAI_API_KEY
+  - NEST_WEB_SNAPSHOT_TOKEN
 # Stores backed up nightly by homelab-backup. Format: sqlite:<path in service dir>
 # or postgres:<container>:<database>:<user>. See docs/storage-guide.md.
 storage:

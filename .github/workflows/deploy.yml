@@ -42,6 +42,7 @@ on:
           - laundry-monitor
           - mealie
           - mealie-planner
+          - nest-web-snapshot
           - netalertx
           - pirate-radio
           - plant-monitor
@@ -317,6 +318,7 @@ jobs:
           HOMELAB_FUNCTIONS__HA_LONG_LIVED_TOKEN: ${{ secrets.HOMELAB_FUNCTIONS__HA_LONG_LIVED_TOKEN }}
           HOMELAB_FUNCTIONS__HA_URL: ${{ secrets.HOMELAB_FUNCTIONS__HA_URL }}
           HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN: ${{ secrets.HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN }}
+          HOMELAB_FUNCTIONS__NEST_WEB_SNAPSHOT_TOKEN: ${{ secrets.HOMELAB_FUNCTIONS__NEST_WEB_SNAPSHOT_TOKEN }}
           HOMELAB_FUNCTIONS__PEBBLE_RING_TOKEN: ${{ secrets.HOMELAB_FUNCTIONS__PEBBLE_RING_TOKEN }}
           HOMELAB_FUNCTIONS__XAI_API_KEY: ${{ secrets.HOMELAB_FUNCTIONS__XAI_API_KEY }}
           HOMELAB_INCIDENT_WORKER__CURSOR_API_KEY: ${{ secrets.HOMELAB_INCIDENT_WORKER__CURSOR_API_KEY }}
@@ -353,6 +355,7 @@ jobs:
           MEALIE__SMTP_FROM_EMAIL: ${{ secrets.MEALIE__SMTP_FROM_EMAIL }}
           MEALIE__SMTP_PASSWORD: ${{ secrets.MEALIE__SMTP_PASSWORD }}
           MEALIE__SMTP_USER: ${{ secrets.MEALIE__SMTP_USER }}
+          NEST_WEB_SNAPSHOT__NEST_WEB_SNAPSHOT_TOKEN: ${{ secrets.NEST_WEB_SNAPSHOT__NEST_WEB_SNAPSHOT_TOKEN }}
           PIRATE_RADIO__CURSOR_API_KEY: ${{ secrets.PIRATE_RADIO__CURSOR_API_KEY }}
           PIRATE_RADIO__HA_LONG_LIVED_TOKEN: ${{ secrets.PIRATE_RADIO__HA_LONG_LIVED_TOKEN }}
           PIRATE_RADIO__HA_URL: ${{ secrets.PIRATE_RADIO__HA_URL }}
