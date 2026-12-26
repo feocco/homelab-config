@@ -42,3 +42,4 @@ Each feature file starts with an H1 and one paragraph. It then uses four H2 sect
 - [Authentik redirect](./authentik-redirect.md) covers the unauthenticated redirect for `authentik_forward_auth` and `authentik_oidc` routes.
 - [Route inventory](./route-inventory.md) covers the doctor listing before a live probe.
 - [SRE services catalog](./sre-services-catalog.md) covers the strict `services.yaml` schema, `load_catalog` resolution, and `--compare-resolved` drift proof.
+- [Compose logging](./compose-logging.md) covers the checked-in Compose logging policy, YAML resolve, and `--compare-resolved` drift proof.

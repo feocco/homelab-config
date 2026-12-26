@@ -1,0 +1,730 @@
+#!/usr/bin/env python3
+"""Verify checked-in Compose logging against docs/compose-logging-policy.yaml.
+
+Discovers Compose files from hosts/*/services.yaml paths, including
+enabled: false, plus github-runner/docker-compose.yml. Loads each file with
+yaml.safe_load so anchors, aliases, and merge keys resolve.
+
+Usage:
+  scripts/tests/check-compose-logging
+  scripts/tests/check-compose-logging --self-test
+  scripts/tests/check-compose-logging --dump-resolved [REPO]
+  scripts/tests/check-compose-logging --compare-resolved BASELINE CANDIDATE
+  scripts/tests/check-compose-logging --repo-root REPO
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+REPO = Path(__file__).resolve().parents[2]
+POLICY_REL = Path("docs/compose-logging-policy.yaml")
+RUNNER_COMPOSE = Path("github-runner/docker-compose.yml")
+SKILL_ASSET = Path(".agents/skills/homelab-docker-deploy/assets/docker-compose.service.yml")
+OVERRIDE_NAMES = (
+    "docker-compose.override.yml",
+    "docker-compose.override.yaml",
+    "compose.override.yml",
+    "compose.override.yaml",
+)
+
+
+class CheckError(ValueError):
+    """Compose logging cannot be loaded or checked."""
+
+
+def reject_compose_overrides(service_dir: Path, repo_root: Path) -> None:
+    for name in OVERRIDE_NAMES:
+        override = service_dir / name
+        if override.is_file():
+            rel = override.relative_to(repo_root).as_posix()
+            raise CheckError(
+                f"{rel}: Compose override files change deployed logging; this check reads the primary Compose file only"
+            )
+
+
+def compose_file_for_service_dir(service_dir: Path) -> Path | None:
+    docker_compose = service_dir / "docker-compose.yml"
+    if docker_compose.is_file():
+        return docker_compose
+    compose = service_dir / "compose.yml"
+    if compose.is_file():
+        return compose
+    return None
+
+
+def load_yaml(path: Path) -> Any:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CheckError(f"{path}: {exc.strerror or exc}") from exc
+    try:
+        return yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise CheckError(f"{path}: not valid YAML ({exc})") from exc
+
+
+def normalize_scalar(value: Any, label: str) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        return value
+    raise CheckError(f"{label}: must be a string, int, or bool")
+
+
+def normalize_logging(raw: Any, label: str) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise CheckError(f"{label}: logging must be a mapping")
+    unknown = sorted(set(raw) - {"driver", "options"})
+    if unknown:
+        raise CheckError(f"{label}: unknown logging keys {unknown}")
+    if "driver" not in raw:
+        raise CheckError(f"{label}: logging.driver is required")
+    if "options" not in raw:
+        raise CheckError(f"{label}: logging.options is required")
+    options = raw.get("options")
+    if not isinstance(options, dict):
+        raise CheckError(f"{label}: logging.options must be a mapping")
+    normalized_options = {
+        str(key): normalize_scalar(value, f"{label}.options.{key}")
+        for key, value in options.items()
+    }
+    return {
+        "driver": normalize_scalar(raw.get("driver"), f"{label}.driver"),
+        "options": normalized_options,
+    }
+
+
+def load_policy(repo_root: Path) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    path = repo_root / POLICY_REL
+    payload = load_yaml(path)
+    if not isinstance(payload, dict):
+        raise CheckError(f"{POLICY_REL}: must contain a YAML mapping")
+    unknown = sorted(set(payload) - {"default", "exceptions"})
+    if unknown:
+        raise CheckError(f"{POLICY_REL}: unknown keys {unknown}")
+    default = normalize_logging(payload.get("default"), f"{POLICY_REL} default")
+    raw_exceptions = payload.get("exceptions") or {}
+    if not isinstance(raw_exceptions, dict):
+        raise CheckError(f"{POLICY_REL}: exceptions must be a mapping")
+    exceptions: dict[str, dict[str, Any]] = {}
+    for name, raw in raw_exceptions.items():
+        service = str(name)
+        label = f"{POLICY_REL} exceptions.{service}"
+        if not isinstance(raw, dict):
+            raise CheckError(f"{label}: must be a mapping")
+        extra = sorted(set(raw) - {"reason", "logging"})
+        if extra:
+            raise CheckError(f"{label}: unknown keys {extra}")
+        reason = raw.get("reason")
+        if not isinstance(reason, str) or not reason.strip() or "\n" in reason.strip():
+            raise CheckError(f"{label}: reason must be a one-line string")
+        exceptions[service] = {
+            "reason": reason.strip(),
+            "logging": normalize_logging(raw.get("logging"), label),
+        }
+    return default, exceptions
+
+
+def discover_compose_files(repo_root: Path) -> list[Path]:
+    manifests = sorted(repo_root.glob("hosts/*/services.yaml"))
+    if not manifests:
+        raise CheckError("no hosts/*/services.yaml manifests found")
+    found: dict[Path, Path] = {}
+    for manifest in manifests:
+        payload = load_yaml(manifest)
+        if not isinstance(payload, dict):
+            raise CheckError(f"{manifest.relative_to(repo_root)}: must contain a YAML mapping")
+        services = payload.get("services")
+        if not isinstance(services, dict):
+            raise CheckError(f"{manifest.relative_to(repo_root)}: services must be a mapping")
+        for name, raw in services.items():
+            if not isinstance(raw, dict):
+                raise CheckError(
+                    f"{manifest.relative_to(repo_root)}: service {name} must be a mapping"
+                )
+            rel = raw.get("path")
+            if not isinstance(rel, str) or not rel.strip():
+                raise CheckError(
+                    f"{manifest.relative_to(repo_root)}: service {name} is missing path"
+                )
+            service_dir = repo_root / rel.strip()
+            compose = compose_file_for_service_dir(service_dir)
+            if compose is None:
+                raise CheckError(
+                    f"{manifest.relative_to(repo_root)}: service {name} has no "
+                    "docker-compose.yml or compose.yml"
+                )
+            found[compose.resolve()] = compose
+            reject_compose_overrides(service_dir, repo_root)
+    runner = repo_root / RUNNER_COMPOSE
+    if not runner.is_file():
+        raise CheckError(f"{RUNNER_COMPOSE}: missing")
+    found[runner.resolve()] = runner
+    reject_compose_overrides(runner.parent, repo_root)
+    files = sorted(found.values(), key=lambda path: path.relative_to(repo_root).as_posix())
+    skill_asset = (repo_root / SKILL_ASSET).resolve()
+    return [path for path in files if path.resolve() != skill_asset]
+
+
+def load_compose(path: Path, repo_root: Path) -> dict[str, Any]:
+    rel = path.relative_to(repo_root).as_posix()
+    payload = load_yaml(path)
+    if not isinstance(payload, dict):
+        raise CheckError(f"{rel}: must contain a YAML mapping")
+    if "include" in payload:
+        raise CheckError(f"{rel}: top-level include is not supported")
+    services = payload.get("services")
+    if not isinstance(services, dict):
+        raise CheckError(f"{rel}: services must be a mapping")
+    for name, raw in services.items():
+        if isinstance(raw, dict) and "extends" in raw:
+            raise CheckError(f"{rel}: service {name} uses extends")
+    return payload
+
+
+def resolve_repo(repo_root: Path) -> dict[str, dict[str, Any]]:
+    resolved: dict[str, dict[str, Any]] = {}
+    seen_keys: dict[str, str] = {}
+    for path in discover_compose_files(repo_root):
+        rel = path.relative_to(repo_root).as_posix()
+        payload = load_compose(path, repo_root)
+        for name, raw in payload["services"].items():
+            service = str(name)
+            identity = f"{rel}:{service}"
+            if not isinstance(raw, dict):
+                raise CheckError(f"{identity}: service must be a mapping")
+            previous = seen_keys.get(service)
+            if previous is not None:
+                raise CheckError(
+                    f"duplicate Compose service key {service!r}: {previous} and {identity}"
+                )
+            seen_keys[service] = identity
+            if "logging" not in raw:
+                raise CheckError(f"{identity}: missing logging block")
+            entry: dict[str, Any] = {
+                "logging": normalize_logging(raw.get("logging"), identity),
+            }
+            if "container_name" in raw and raw.get("container_name") is not None:
+                entry["container_name"] = normalize_scalar(
+                    raw.get("container_name"), f"{identity}.container_name"
+                )
+            resolved[identity] = entry
+    return resolved
+
+
+def dump_resolved(repo_root: Path) -> dict[str, dict[str, Any]]:
+    return resolve_repo(repo_root)
+
+
+def compare_resolved(baseline_root: Path, candidate_root: Path) -> list[str]:
+    baseline = resolve_repo(baseline_root)
+    candidate = resolve_repo(candidate_root)
+    diffs: list[str] = []
+    baseline_keys = set(baseline)
+    candidate_keys = set(candidate)
+    for key in sorted(baseline_keys - candidate_keys):
+        diffs.append(f"missing container {key}")
+    for key in sorted(candidate_keys - baseline_keys):
+        diffs.append(f"extra container {key}")
+    for key in sorted(baseline_keys & candidate_keys):
+        left = baseline[key]
+        right = candidate[key]
+        if left.get("container_name") != right.get("container_name"):
+            diffs.append(
+                f"{key} container_name: {left.get('container_name')!r} != "
+                f"{right.get('container_name')!r}"
+            )
+        if left.get("logging") != right.get("logging"):
+            diffs.append(f"{key} logging: {left.get('logging')!r} != {right.get('logging')!r}")
+    return diffs
+
+
+def check_repo(repo_root: Path) -> tuple[list[str], int, int]:
+    problems: list[str] = []
+    try:
+        files = discover_compose_files(repo_root)
+        default, exceptions = load_policy(repo_root)
+        resolved = resolve_repo(repo_root)
+    except CheckError as exc:
+        return [str(exc)], 0, 0
+
+    matched: dict[str, str] = {}
+    for identity, entry in resolved.items():
+        service = identity.split(":", 1)[1]
+        logging = entry["logging"]
+        matching = [name for name in exceptions if name == service]
+        if logging == default:
+            if matching:
+                matched[matching[0]] = identity
+            continue
+        if len(matching) != 1:
+            problems.append(
+                f"{identity}: logging {logging!r} is not the policy default"
+            )
+            continue
+        exception = exceptions[matching[0]]
+        matched[matching[0]] = identity
+        if logging != exception["logging"]:
+            problems.append(
+                f"{identity}: logging {logging!r} != exception {exception['logging']!r}"
+            )
+
+    for name, exception in exceptions.items():
+        identity = matched.get(name)
+        if identity is None:
+            problems.append(f"stale exception {name}: matches no discovered container")
+            continue
+        if resolved[identity]["logging"] == default:
+            problems.append(
+                f"stale exception {name}: {identity} now uses default logging"
+            )
+    return problems, len(files), len(resolved)
+
+
+def resolve_repo_root(value: str | None) -> Path:
+    if not value:
+        return REPO
+    raw = Path(value)
+    if raw.is_absolute():
+        return raw
+    cwd_candidate = Path.cwd() / raw
+    if cwd_candidate.exists():
+        return cwd_candidate
+    return REPO / raw
+
+
+def print_problems(problems: list[str]) -> int:
+    for problem in problems:
+        print(f"FAIL {problem}", file=sys.stderr)
+    return 1 if problems else 0
+
+
+DEFAULT_LOGGING = """\
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "1"
+        compress: "false"
+"""
+
+DEFAULT_POLICY = """\
+default:
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "1"
+    compress: "false"
+exceptions: {}
+"""
+
+
+def write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def write_mini_repo(
+    root: Path,
+    *,
+    app_compose: str | None = None,
+    policy: str | None = None,
+    extra_host_services: str = "",
+) -> None:
+    write_text(
+        root / "hosts/macmini/services.yaml",
+        "services:\n"
+        "  app:\n"
+        "    path: services/app\n"
+        "    enabled: true\n"
+        f"{extra_host_services}",
+    )
+    write_text(
+        root / "hosts/nasfeo/services.yaml",
+        "services:\n"
+        "  disabled-app:\n"
+        "    path: services/disabled-app\n"
+        "    enabled: false\n",
+    )
+    write_text(
+        root / "services/app/docker-compose.yml",
+        app_compose
+        or (
+            "services:\n"
+            "  app:\n"
+            "    image: example/app\n"
+            "    container_name: app\n"
+            f"{DEFAULT_LOGGING}"
+        ),
+    )
+    write_text(
+        root / "services/disabled-app/docker-compose.yml",
+        "services:\n"
+        "  disabled-app:\n"
+        "    image: example/disabled\n"
+        "    container_name: disabled-app\n"
+        f"{DEFAULT_LOGGING}",
+    )
+    write_text(
+        root / "github-runner/docker-compose.yml",
+        "services:\n"
+        "  github-runner-homelab:\n"
+        "    image: example/runner\n"
+        "    container_name: github-runner-homelab\n"
+        f"{DEFAULT_LOGGING}",
+    )
+    write_text(root / POLICY_REL, policy or DEFAULT_POLICY)
+    write_text(
+        root / SKILL_ASSET,
+        "services:\n"
+        "  __SERVICE_NAME__:\n"
+        "    image: example/skill\n",
+    )
+
+
+def expect_problem(problems: list[str], needle: str, label: str) -> None:
+    if not any(needle in problem for problem in problems):
+        raise AssertionError(f"self-test {label}: expected {needle!r} in {problems!r}")
+
+
+def self_test() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        good = root / "good"
+        write_mini_repo(good)
+        problems, files, containers = check_repo(good)
+        if problems:
+            raise AssertionError(f"self-test good fixture failed: {problems}")
+        if files != 3 or containers != 3:
+            raise AssertionError(
+                f"self-test good fixture counts: {files} files, {containers} containers"
+            )
+        discovered = [path.relative_to(good).as_posix() for path in discover_compose_files(good)]
+        if "services/disabled-app/docker-compose.yml" not in discovered:
+            raise AssertionError("self-test disabled manifest service was not discovered")
+        if SKILL_ASSET.as_posix() in discovered:
+            raise AssertionError("self-test skill-asset path was discovered")
+
+        override = root / "override"
+        write_mini_repo(override)
+        write_text(
+            override / "services/app/docker-compose.override.yml",
+            "services:\n"
+            "  app:\n"
+            "    logging:\n"
+            "      driver: local\n"
+            "      options:\n"
+            '        max-size: "20m"\n'
+            '        max-file: "1"\n'
+            '        compress: "false"\n',
+        )
+        expect_problem(check_repo(override)[0], "override", "compose override")
+
+        missing = root / "missing-logging"
+        write_mini_repo(
+            missing,
+            app_compose=(
+                "services:\n"
+                "  app:\n"
+                "    image: example/app\n"
+                "    container_name: app\n"
+            ),
+        )
+        expect_problem(check_repo(missing)[0], "missing logging", "missing logging")
+
+        changed = root / "changed-max-size"
+        write_mini_repo(
+            changed,
+            app_compose=(
+                "services:\n"
+                "  app:\n"
+                "    image: example/app\n"
+                "    container_name: app\n"
+                "    logging:\n"
+                "      driver: local\n"
+                "      options:\n"
+                '        max-size: "20m"\n'
+                '        max-file: "1"\n'
+                '        compress: "false"\n'
+            ),
+        )
+        expect_problem(check_repo(changed)[0], "not the policy default", "changed max-size")
+
+        broken_anchor = root / "broken-anchor"
+        write_mini_repo(
+            broken_anchor,
+            app_compose=(
+                "services:\n"
+                "  app:\n"
+                "    image: example/app\n"
+                "    logging:\n"
+                "      driver: local\n"
+                "      options: *missing\n"
+            ),
+        )
+        expect_problem(check_repo(broken_anchor)[0], "not valid YAML", "broken anchor")
+
+        broken_merge = root / "broken-merge"
+        write_mini_repo(
+            broken_merge,
+            app_compose=(
+                "services:\n"
+                "  app:\n"
+                "    image: example/app\n"
+                "    <<: not-a-map\n"
+                f"{DEFAULT_LOGGING}"
+            ),
+        )
+        expect_problem(check_repo(broken_merge)[0], "not valid YAML", "broken merge")
+
+        stale = root / "stale-exception"
+        write_mini_repo(
+            stale,
+            policy=(
+                "default:\n"
+                "  driver: local\n"
+                "  options:\n"
+                '    max-size: "10m"\n'
+                '    max-file: "1"\n'
+                '    compress: "false"\n'
+                "exceptions:\n"
+                "  gone-service:\n"
+                "    reason: fixture exception with no matching container\n"
+                "    logging:\n"
+                "      driver: local\n"
+                "      options:\n"
+                '        max-size: "5m"\n'
+                '        max-file: "1"\n'
+                '        compress: "false"\n'
+            ),
+        )
+        expect_problem(check_repo(stale)[0], "stale exception", "stale exception")
+
+        unquoted = root / "unquoted"
+        write_mini_repo(
+            unquoted,
+            app_compose=(
+                "services:\n"
+                "  app:\n"
+                "    image: example/app\n"
+                "    container_name: app\n"
+                "    logging:\n"
+                "      driver: local\n"
+                "      options:\n"
+                '        max-size: "10m"\n'
+                "        max-file: 1\n"
+                "        compress: false\n"
+            ),
+        )
+        unquoted_problems, _, _ = check_repo(unquoted)
+        if unquoted_problems:
+            raise AssertionError(
+                f"self-test unquoted max-file: 1 failed: {unquoted_problems}"
+            )
+
+        baseline = root / "baseline"
+        write_mini_repo(
+            baseline,
+            extra_host_services=(
+                "  other:\n"
+                "    path: services/other\n"
+                "    enabled: true\n"
+            ),
+        )
+        write_text(
+            baseline / "services/other/docker-compose.yml",
+            "services:\n"
+            "  other:\n"
+            "    image: example/other\n"
+            "    container_name: other\n"
+            f"{DEFAULT_LOGGING}",
+        )
+
+        sidecar_compose = (
+            "services:\n"
+            "  app:\n"
+            "    image: example/app\n"
+            "    container_name: app\n"
+            f"{DEFAULT_LOGGING}"
+            "  app-sidecar:\n"
+            "    image: example/sidecar\n"
+            "    container_name: app-sidecar\n"
+            f"{DEFAULT_LOGGING}"
+        )
+        write_text(baseline / "services/app/docker-compose.yml", sidecar_compose)
+
+        anchored = root / "anchored"
+        write_mini_repo(
+            anchored,
+            extra_host_services=(
+                "  other:\n"
+                "    path: services/other\n"
+                "    enabled: true\n"
+            ),
+            app_compose=(
+                "services:\n"
+                "  app:\n"
+                "    image: example/app\n"
+                "    container_name: app\n"
+                "    logging:\n"
+                "      driver: local\n"
+                "      options: &logging\n"
+                '        max-size: "10m"\n'
+                '        max-file: "1"\n'
+                '        compress: "false"\n'
+                "  app-sidecar:\n"
+                "    image: example/sidecar\n"
+                "    container_name: app-sidecar\n"
+                "    logging:\n"
+                "      driver: local\n"
+                "      options: *logging\n"
+            ),
+        )
+        write_text(
+            anchored / "services/other/docker-compose.yml",
+            "services:\n"
+            "  other:\n"
+            "    image: example/other\n"
+            "    container_name: other\n"
+            f"{DEFAULT_LOGGING}",
+        )
+        anchor_diffs = compare_resolved(baseline, anchored)
+        if anchor_diffs:
+            raise AssertionError(f"self-test anchor rewrite drifted: {anchor_diffs}")
+
+        merged = root / "merged"
+        write_mini_repo(
+            merged,
+            extra_host_services=(
+                "  other:\n"
+                "    path: services/other\n"
+                "    enabled: true\n"
+            ),
+            app_compose=(
+                "x-default-logging: &default-logging\n"
+                "  driver: local\n"
+                "  options:\n"
+                '    max-size: "10m"\n'
+                '    max-file: "1"\n'
+                '    compress: "false"\n'
+                "services:\n"
+                "  app:\n"
+                "    image: example/app\n"
+                "    container_name: app\n"
+                "    logging:\n"
+                "      <<: *default-logging\n"
+                "  app-sidecar:\n"
+                "    image: example/sidecar\n"
+                "    container_name: app-sidecar\n"
+                "    logging:\n"
+                "      <<: *default-logging\n"
+            ),
+        )
+        write_text(
+            merged / "services/other/docker-compose.yml",
+            "services:\n"
+            "  other:\n"
+            "    image: example/other\n"
+            "    container_name: other\n"
+            f"{DEFAULT_LOGGING}",
+        )
+        merge_diffs = compare_resolved(baseline, merged)
+        if merge_diffs:
+            raise AssertionError(f"self-test x-/<< rewrite drifted: {merge_diffs}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Validate Compose logging against docs/compose-logging-policy.yaml."
+    )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--self-test", action="store_true", help="run built-in fixtures only")
+    group.add_argument(
+        "--dump-resolved",
+        nargs="?",
+        const="",
+        metavar="REPO",
+        help="print canonical resolved Compose logging JSON",
+    )
+    group.add_argument(
+        "--compare-resolved",
+        nargs=2,
+        metavar=("BASELINE", "CANDIDATE"),
+        help="compare two repo roots through resolve, not dump JSON",
+    )
+    parser.add_argument(
+        "--repo-root",
+        metavar="REPO",
+        help="policy-check another repository root",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        if args.repo_root:
+            parser.error("--repo-root cannot be combined with --self-test")
+        self_test()
+        print("check-compose-logging self-test passed")
+        return 0
+
+    if args.dump_resolved is not None:
+        if args.repo_root:
+            parser.error("--repo-root cannot be combined with --dump-resolved")
+        repo_root = resolve_repo_root(args.dump_resolved or None)
+        try:
+            payload = dump_resolved(repo_root)
+        except CheckError as exc:
+            print(f"FAIL {exc}", file=sys.stderr)
+            return 1
+        json.dump(payload, sys.stdout, indent=2, sort_keys=True)
+        sys.stdout.write("\n")
+        return 0
+
+    if args.compare_resolved is not None:
+        if args.repo_root:
+            parser.error("--repo-root cannot be combined with --compare-resolved")
+        baseline_root = resolve_repo_root(args.compare_resolved[0])
+        candidate_root = resolve_repo_root(args.compare_resolved[1])
+        try:
+            diffs = compare_resolved(baseline_root, candidate_root)
+        except CheckError as exc:
+            print(f"FAIL {exc}", file=sys.stderr)
+            return 1
+        if diffs:
+            print("Resolved Compose logging mismatch:", file=sys.stderr)
+            for diff in diffs:
+                print(diff, file=sys.stderr)
+            return 1
+        baseline = resolve_repo(baseline_root)
+        print(
+            f"Resolved Compose logging matches ({len(baseline)} containers): "
+            f"{baseline_root} == {candidate_root}"
+        )
+        return 0
+
+    if not args.repo_root:
+        self_test()
+    repo_root = resolve_repo_root(args.repo_root)
+    problems, files, containers = check_repo(repo_root)
+    if problems:
+        return print_problems(problems)
+    print(f"Compose logging check passed ({files} files, {containers} containers).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
