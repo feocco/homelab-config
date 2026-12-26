@@ -29,7 +29,7 @@ def prometheus_targets(text: str) -> list[tuple[str, str, str]]:
         raise SystemExit("prometheus.yml has no blackbox-http job")
     body = job[1].split("\n  - job_name:", 1)[0]
     found = re.findall(
-        r"- targets:\n\s+- (\S+)\n\s+labels:\n\s+service: (\S+)\n\s+host: (\S+)",
+        r"- targets:\n\s+- (\S+)\n\s+labels:\n(?:[ \t]*#.*\n)*\s+service: (\S+)\n(?:[ \t]*#.*\n)*\s+host: (\S+)",
         body,
     )
     return [(service, host, url) for url, service, host in found]

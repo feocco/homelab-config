@@ -33,6 +33,12 @@ MUST_PASS = {
     "times and C++": "12:30:00 std::vector",
     "allow marker": "upstream 45.33.12.9  # public-content: allow",
 }
+MUST_PASS_WITH_PREVIOUS = {
+    "previous comment allow": (
+        "  # public-content: allow",
+        "notify Zzcanaryname when done",
+    ),
+}
 
 failures = []
 for label, line in MUST_FAIL.items():
@@ -41,6 +47,11 @@ for label, line in MUST_FAIL.items():
 for label, line in MUST_PASS.items():
     if found := guard.check_line(line):
         failures.append(f"should pass but failed: {label} -> {found}")
+for label, (previous, line) in MUST_PASS_WITH_PREVIOUS.items():
+    if found := guard.check_line(line, previous):
+        failures.append(f"should pass but failed: {label} -> {found}")
+    if not guard.check_line(line):
+        failures.append(f"should fail without previous allow: {label}")
 
 if failures:
     print("\n".join(failures))

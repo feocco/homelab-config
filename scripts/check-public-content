@@ -14,7 +14,8 @@ Checks lines added in a git range (default) or every tracked file (--all) for:
 Secrets are gitleaks' job (see .github/workflows/public-content.yml).
 
 Allow a deliberate line by ending it with the marker `public-content: allow`
-in a comment. Usage:
+in a comment, or by putting that marker on the immediately preceding comment
+line when a trailing comment would break a strict parser. Usage:
 
   scripts/check-public-content                  # origin/main...HEAD
   scripts/check-public-content --range A..B
@@ -78,8 +79,15 @@ def public_ip(text: str) -> bool:
     return not any(ip in net for net in SAFE_NETS if net.version == ip.version)
 
 
-def check_line(line: str) -> list[tuple[str, str]]:
-    if ALLOW_MARKER in line:
+def previous_line_allows(previous: str | None) -> bool:
+    if not previous or ALLOW_MARKER not in previous:
+        return False
+    stripped = previous.lstrip()
+    return stripped.startswith("#") or stripped.startswith("<!--")
+
+
+def check_line(line: str, previous: str | None = None) -> list[tuple[str, str]]:
+    if ALLOW_MARKER in line or previous_line_allows(previous):
         return []
     found = []
     for m in IPV4.finditer(line):
@@ -110,13 +118,18 @@ def added_lines(rng: str):
         check=True, capture_output=True, text=True, errors="replace",
     ).stdout
     path, lineno = None, 0
+    previous = None
     for raw in diff.splitlines():
         if raw.startswith("+++ "):
             path = raw[6:] if raw.startswith("+++ b/") else None
+            previous = None
         elif raw.startswith("@@"):
             lineno = int(re.search(r"\+(\d+)", raw).group(1))
+            previous = None
         elif raw.startswith("+") and path:
-            yield path, lineno, raw[1:]
+            line = raw[1:]
+            yield path, lineno, line, previous
+            previous = line
             lineno += 1
 
 
@@ -126,8 +139,10 @@ def tracked_lines():
         path = f.decode()
         try:
             with open(path, encoding="utf-8", errors="replace") as fh:
+                previous = None
                 for n, line in enumerate(fh, 1):
-                    yield path, n, line
+                    yield path, n, line, previous
+                    previous = line
         except (IsADirectoryError, FileNotFoundError):
             continue
 
@@ -139,10 +154,10 @@ def main() -> int:
     args = ap.parse_args()
     lines = tracked_lines() if args.all else added_lines(args.range)
     findings = []
-    for path, n, line in lines:
+    for path, n, line, previous in lines:
         if path in {"scripts/check-public-content", "scripts/tests/check-public-content"} or SKIP_PATHS.match(path):
             continue
-        for kind, value in check_line(line):
+        for kind, value in check_line(line, previous):
             findings.append(f"{path}:{n}: {kind}: {redact(value)}")
     if findings:
         print("Public-content guard failed. This repo is public; keep these out of it:")
@@ -151,7 +166,8 @@ def main() -> int:
             "\nFix: move the value to the host's private overlay "
             "($HOME/homelab-private-config/<host>/<service>.env, see scripts/install-private-config) "
             "and track replace_me, or use an example.com/RFC 5737 placeholder. "
-            f"If the line is deliberately public, end it with a '{ALLOW_MARKER}' comment."
+            f"If the line is deliberately public, end it with a '{ALLOW_MARKER}' comment "
+            "or put that marker on the immediately preceding comment line."
         )
         return 1
     print("Public-content guard passed.")
