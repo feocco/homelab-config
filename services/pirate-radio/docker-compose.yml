@@ -19,7 +19,7 @@ services:
     depends_on:
       pirate-radio-postgres:
         condition: service_healthy
-    logging:
+    logging: &logging
       driver: local
       options:
         max-size: "10m"
@@ -42,8 +42,4 @@ services:
       timeout: 5s
       retries: 10
     logging:
-      driver: local
-      options:
-        max-size: "10m"
-        max-file: "1"
-        compress: "false"
+      <<: *logging

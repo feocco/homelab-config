@@ -36,7 +36,7 @@ services:
     depends_on:
       mealie-postgres:
         condition: service_healthy
-    logging:
+    logging: &logging
       driver: local
       options:
         max-size: "10m"
@@ -60,11 +60,7 @@ services:
       timeout: 20s
       retries: 3
     logging:
-      driver: local
-      options:
-        max-size: "10m"
-        max-file: "1"
-        compress: "false"
+      <<: *logging
 
   mealie-cloudflared:
     image: cloudflare/cloudflared:2026.10.4
@@ -81,8 +77,4 @@ services:
     depends_on:
       - mealie
     logging:
-      driver: local
-      options:
-        max-size: "10m"
-        max-file: "1"
-        compress: "false"
+      <<: *logging
