@@ -21,8 +21,7 @@ on:
         default: plant-monitor
         options:
           - all
-          # public-content: allow
-          - auburn-citizen-alerts
+          - auburn-citizen-alerts  # public-content: allow
           - authentik
           - bedtime
           - caddy

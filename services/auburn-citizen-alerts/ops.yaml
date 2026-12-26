@@ -1,25 +1,18 @@
-# public-content: allow
-service: auburn-citizen-alerts
+service: auburn-citizen-alerts  # public-content: allow
 kind: app
 host: macmini
-# public-content: allow
-source_repo: feocco/auburn-citizen-alerts
-# public-content: allow
-image: ghcr.io/feocco/auburn-citizen-alerts:latest
+source_repo: feocco/auburn-citizen-alerts  # public-content: allow
+image: ghcr.io/feocco/auburn-citizen-alerts:latest  # public-content: allow
 public_image: false
-# public-content: allow
-container: auburn-citizen-alerts
+container: auburn-citizen-alerts  # public-content: allow
 tailnet: false
 monitoring: true
 sre: true
 route_exempt_reason: poller has no HTTP UI or health endpoint
-# public-content: allow
-dashboard_name: Auburn Citizen Alerts
+dashboard_name: Auburn Citizen Alerts  # public-content: allow
 dashboard_group: Infrastructure
-# public-content: allow
-dashboard_description: Phone alerts for new locally written Auburn Citizen articles
+dashboard_description: Phone alerts for new locally written Auburn Citizen articles  # public-content: allow
 dashboard_icon: mdi-bell-ring
-# public-content: allow
-dashboard_url: https://github.com/feocco/auburn-citizen-alerts
+dashboard_url: https://github.com/feocco/auburn-citizen-alerts  # public-content: allow
 secrets:
   - HOMELAB_FUNCTIONS_TOKEN
