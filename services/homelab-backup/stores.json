@@ -122,21 +122,6 @@
       "kind": "files",
       "path": "/stores/pirate-radio/data/state.json",
       "source": "data/state.json"
-    },
-    {
-      "service": "streaming-sessions",
-      "name": "collector-state",
-      "kind": "sqlite",
-      "path": "/stores/streaming-sessions/data/collector_state.sqlite",
-      "source": "data/collector_state.sqlite"
-    },
-    {
-      "service": "streaming-sessions-postgres",
-      "name": "streaming-sessions",
-      "kind": "postgres",
-      "container": "streaming-sessions-postgres",
-      "database": "streaming_sessions",
-      "user": "streaming_sessions"
     }
   ]
 }

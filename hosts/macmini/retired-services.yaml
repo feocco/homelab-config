@@ -7,3 +7,6 @@ services:
   - homarr
   - waiting
   - fleet-catchup
+  - streaming-sessions
+  - streaming-sessions-kafka
+  - streaming-sessions-postgres

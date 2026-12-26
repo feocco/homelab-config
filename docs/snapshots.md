@@ -25,8 +25,8 @@ and prunes nothing from 03:00 to 05:59, so it never overlaps that window.
 `hl-mac-snapshot` deletes local snapshots, oldest first, whenever free space on
 the Data volume is below 30 GB, until it is at least 35 GB, and takes no new
 snapshot until then. It covers every `com.apple.TimeMachine.*` local snapshot,
-including ones Time Machine makes. The OrbStack VM disk and the live Postgres and
-Kafka data directories are excluded from Time Machine copies (the databases are
+including ones Time Machine makes. The OrbStack VM disk and the live Postgres
+data directories are excluded from Time Machine copies (the databases are
 dumped nightly by homelab-backup); snapshots still contain them, which is why the
 guard exists.
 

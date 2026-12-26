@@ -37,7 +37,8 @@ HOME_SOURCE = re.compile(
 )
 SHORT_ITEM = re.compile(r"^(\s*)-\s+(.*\S)\s*$")
 LONG_SOURCE = re.compile(r"^\s*source:\s*(.+?)\s*$")
-STREAMING_COMPOSE = Path("services/streaming-sessions/docker-compose.yml")
+CODEX_COMPOSE = Path("scripts/tests/fixtures/compose-home-binds/docker-compose.yml")
+CODEX_ENV_EXAMPLE = Path("scripts/tests/fixtures/compose-home-binds/.env.example")
 
 
 def strip_quotes(value: str) -> str:
@@ -118,16 +119,18 @@ def scan(root: Path) -> list[str]:
     found: list[str] = []
     for path in compose_files(root):
         found.extend(findings_in_compose(path, root))
-    streaming = root / STREAMING_COMPOSE
-    if streaming.is_file():
-        text = streaming.read_text(encoding="utf-8")
+    fixture = root / CODEX_COMPOSE
+    if root == REPO and not fixture.is_file():
+        found.append(f"{CODEX_COMPOSE.as_posix()}: fail-closed CODEX_HOST_DIR fixture is missing")
+    elif fixture.is_file():
+        text = fixture.read_text(encoding="utf-8")
         if "CODEX_HOST_DIR" not in text:
             found.append(
-                f"{STREAMING_COMPOSE.as_posix()}: collector bind must use CODEX_HOST_DIR"
+                f"{CODEX_COMPOSE.as_posix()}: collector bind must use CODEX_HOST_DIR"
             )
         if HOME_SOURCE.search(text):
             found.append(
-                f"{STREAMING_COMPOSE.as_posix()}: collector compose still mentions $HOME or ~"
+                f"{CODEX_COMPOSE.as_posix()}: collector compose still mentions $HOME or ~"
             )
     return found
 
@@ -185,10 +188,10 @@ def interpolation_proof(root: Path) -> None:
     if version.returncode != 0:
         return
 
-    compose_src = root / STREAMING_COMPOSE
-    example = root / "services/streaming-sessions/.env.example"
+    compose_src = root / CODEX_COMPOSE
+    example = root / CODEX_ENV_EXAMPLE
     if not compose_src.is_file() or not example.is_file():
-        raise SystemExit("streaming-sessions compose or .env.example is missing")
+        raise SystemExit("CODEX_HOST_DIR fixture compose or .env.example is missing")
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -211,7 +214,7 @@ def interpolation_proof(root: Path) -> None:
         )
         if missing.returncode == 0:
             raise SystemExit(
-                "streaming-sessions compose succeeded with empty CODEX_HOST_DIR; "
+                "CODEX_HOST_DIR fixture compose succeeded with empty CODEX_HOST_DIR; "
                 "it must fail closed instead of falling back to $HOME"
             )
 
@@ -235,10 +238,10 @@ def interpolation_proof(root: Path) -> None:
         )
         if rendered.returncode != 0:
             raise SystemExit(
-                "streaming-sessions compose config failed with CODEX_HOST_DIR set:\n"
+                "CODEX_HOST_DIR fixture compose config failed with CODEX_HOST_DIR set:\n"
                 + rendered.stderr
             )
-        volumes = json.loads(rendered.stdout)["services"]["streaming-sessions-collector"][
+        volumes = json.loads(rendered.stdout)["services"]["collector"][
             "volumes"
         ]
         sources = [item.get("source") for item in volumes if item.get("target") == "/host-codex"]

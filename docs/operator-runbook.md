@@ -62,7 +62,9 @@ docs/
 catalog but may still have a leftover runtime checkout or container. The
 catalog SHA diff only sees services removed in the current deploy, so leftovers
 from earlier commits stay here. `--stop-removed` (and the regular `--all` /
-`--changed` deploys) compose-down those leftovers. Leftover runtime files
+`--changed` deploys) compose-down those leftovers, including after runtime
+sync has already pruned the compose file. In that case deploy runs
+`compose -p <service> down --remove-orphans`. Leftover runtime files
 (including `.env`, `user-data/`, and `data/`) are left in place until the
 runtime sync protect list is widened; #138 showed those paths can otherwise
 be deleted. A name that is still enabled in `services.yaml` is ignored. This

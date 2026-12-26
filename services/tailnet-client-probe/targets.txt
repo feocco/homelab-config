@@ -18,4 +18,3 @@ mealie.home.feocco.com
 pirate-radio.home.feocco.com
 plant-monitor.home.feocco.com
 reader.home.feocco.com
-streaming-sessions.home.feocco.com
