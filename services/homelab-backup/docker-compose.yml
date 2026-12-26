@@ -30,7 +30,6 @@ services:
       - ../homelab-sre-agent/data:/stores/homelab-sre-agent/data
       - ../instacart-history-service/data:/stores/instacart-history-service/data
       - ../mealie-planner/data:/stores/mealie-planner/data
-      - ../streaming-sessions/data:/stores/streaming-sessions/data
       # files: stores, archived weekly (BACKUP_FILES_WEEKDAY).
       - ../authentik/data/media:/stores/authentik/data/media:ro
       - ../mealie/data/app/recipes:/stores/mealie/data/app/recipes:ro

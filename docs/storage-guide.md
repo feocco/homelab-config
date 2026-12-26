@@ -11,8 +11,8 @@ charter and in `.github/risk-paths.yml`; this page says where data goes.
 | --- | --- | --- |
 | One service's own state: settings, queues, small history | Service-owned SQLite file in `services/<service>/data/` | mealie-planner, instacart-history-service, homebox |
 | Records several bots read or audit: notifications, actions, workflow reports, feedback, alert state | A table in the homelab-functions ledger (`data/notifications.sqlite3`), reached only through the homelab-functions API | `notifications`, `notification_actions`, `workflow_reports` |
-| Relational data with several writers, large volume or an upstream app that requires it | A Postgres database and role for that service | Authentik, Mealie, Pirate Radio, streaming-sessions |
-| Events with more than one consumer, or that need replay | A Kafka topic on the existing broker | `ai-sessions.snapshots.v1` |
+| Relational data with several writers, large volume or an upstream app that requires it | A Postgres database and role for that service | Authentik, Mealie, Pirate Radio |
+| Events with more than one consumer, or that need replay | A Kafka topic | none currently |
 | Numeric metrics over time | Prometheus (exporter or `/metrics`), charts in Grafana | homelab-monitor |
 | Logs | Container stdout. homelab-log-watcher reads them; do not copy logs into a database | all services |
 | Files and blobs | `services/<service>/data/` on the host; off-host copies in S3 | Pirate Radio audio, Mealie images |
@@ -93,15 +93,13 @@ the Docker network only; never publish them on the tailnet.
 | homelab-functions `pebble-events.sqlite3` | Mac mini | SQLite | Nightly | Monthly drill |
 | homelab-functions `pebble-audio/` (Pebble ring recordings and JSON sidecars, kept permanently, about 11 to 15 MB per hour of speech) | Mac mini | Files | Nightly (`BACKUP_NIGHTLY_FILES`), weekly in the encrypted S3 archive (irreplaceable) | Monthly drill (file count and bytes) |
 | homelab-sre-agent `sre-agent.sqlite3` | Mac mini | SQLite | Nightly | Monthly drill |
-| mealie-planner, instacart-history-service, homebox, streaming-sessions collector | Mac mini | SQLite | Nightly | Monthly drill |
+| mealie-planner, instacart-history-service, homebox | Mac mini | SQLite | Nightly | Monthly drill |
 | authentik-postgres (16) | Mac mini | Postgres | Nightly | Monthly drill |
 | mealie-postgres (17) | Mac mini | Postgres | Nightly | Monthly drill |
 | pirate-radio-postgres (17) | Mac mini | Postgres | Nightly | Monthly drill |
-| streaming-sessions-postgres (18) | Mac mini | Postgres | Nightly | Monthly drill |
 | Mealie recipe images and users, Authentik media, Pirate Radio `state.json` | Mac mini | Files | Weekly | Monthly drill (file count and bytes) |
 | Pirate Radio audio library | Mac mini | Files | Weekly, NAS only (regenerable, mp3 does not compress) | Monthly drill |
 | Pirate Radio `playwright-profile` | Mac mini | Browser cache | Not backed up (re-login with `pirate-radio-reauth-browser`) | n/a |
-| streaming-sessions-kafka (KRaft, auto-create off) | Mac mini | Kafka | Not needed (rebuildable stream) | n/a |
 | Prometheus (30d) and Grafana | Mac mini | TSDB and Grafana DB | Dashboards are provisioned from this repo | n/a |
 | Smoke signal and tailnet probe `data/` | NAS | Files | Nightly on the NAS (homelab-backup-nas) | Monthly drill |
 | Portainer volume | NAS | Docker volume | Not backed up (Portainer config is not the source of truth; deploys come from this repo) | n/a |
