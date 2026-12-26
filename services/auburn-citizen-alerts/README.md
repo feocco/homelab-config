@@ -5,8 +5,9 @@ Companion app PR: https://github.com/feocco/auburn-citizen-alerts/pull/1 <!-- pu
 
 The service runs on `macmini` (`maclabs-mac-mini`) because the article source
 returns HTTP 429 to datacenter IPs. The companion repo publishes
-`ghcr.io/feocco/auburn-citizen-alerts`. This folder owns the runtime <!-- public-content: allow -->
-environment contract and the persistent `data/` volume.
+`ghcr.io/feocco/auburn-citizen-alerts:6faced6759ae5f531336dd0a08a6f5aaa03c8a45`. <!-- public-content: allow -->
+This folder owns the runtime environment contract and the persistent `data/`
+volume.
 
 The poller notifies Joe through the existing homelab-functions broker, the
 same `HOMELAB_FUNCTIONS_URL` / `HOMELAB_FUNCTIONS_TOKEN` names plant-monitor
@@ -26,7 +27,7 @@ Flip it to `false` only after merge, when live alerts should start.
 
 The companion image contract:
 
-- image `ghcr.io/feocco/auburn-citizen-alerts` <!-- public-content: allow -->
+- image `ghcr.io/feocco/auburn-citizen-alerts:6faced6759ae5f531336dd0a08a6f5aaa03c8a45` <!-- public-content: allow -->
 - volume `/data`, `STATE_PATH=/data/state.json`
 - env `FEED_URL`, `STATE_PATH`, `POLL_INTERVAL_SECONDS`,
   `HOMELAB_FUNCTIONS_URL`, `HOMELAB_FUNCTIONS_TOKEN`, `DRY_RUN`, `LOG_LEVEL`,

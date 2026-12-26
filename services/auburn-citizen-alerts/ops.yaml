@@ -2,7 +2,7 @@ service: auburn-citizen-alerts  # public-content: allow
 kind: app
 host: macmini
 source_repo: feocco/auburn-citizen-alerts  # public-content: allow
-image: ghcr.io/feocco/auburn-citizen-alerts:latest  # public-content: allow
+image: ghcr.io/feocco/auburn-citizen-alerts:6faced6759ae5f531336dd0a08a6f5aaa03c8a45  # public-content: allow
 public_image: false
 container: auburn-citizen-alerts  # public-content: allow
 tailnet: false
