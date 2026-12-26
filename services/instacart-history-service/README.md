@@ -13,21 +13,14 @@ ingredients to historically purchased Instacart products, and can call
 `mealie-planner` through `MEALIE_PLANNER_BASE_URL`.
 
 Required secrets are tracked in `service-secrets.yaml`: `OPENAI_API_KEY` and
-`INSTACART_HISTORY_API_TOKEN`. Optional secrets: `INSTACART_HISTORY_READ_TOKEN`,
-`GMAIL_ADDRESS`, and `GMAIL_APP_PASSWORD`.
+`INSTACART_HISTORY_API_TOKEN`. Optional secret: `INSTACART_HISTORY_READ_TOKEN`.
 
-`instacart-history-ingest` runs the same image with
-`instacart-history-ingest --loop --interval-hours 24` and shares `./data`.
-It writes through the idempotent receipt ingest path. `/health` reports
-`newest_order_date`, `age_days`, and `stale`. A stale database or a failed
-ingest logs `ERROR`, which `homelab-log-watcher` already turns into an
-incident.
+Primary ingest is chef `POST /v1/import/order`. There is no Gmail ingest
+sidecar.
 
-Before a live backfill, copy `data/instacart_history.sqlite3` to
-`data/instacart_history.sqlite3.pre-ingest-backfill`.
-
-`INSTACART_HISTORY_INGEST_TOKEN` is not an Actions secret. Engineer Bot
-provisions it on the Mac mini in the host private overlay:
+`INSTACART_HISTORY_INGEST_TOKEN` is not an Actions secret. The tracked
+`.env.config` declares the key empty so a missing overlay fails closed.
+Engineer Bot provisions the value on the Mac mini in the host private overlay:
 
 ```text
 ${HOME}/homelab-private-config/macmini/instacart-history-service.env
@@ -38,3 +31,7 @@ is not written to git, chat, or this README. Mode 600. Then redeploy
 `instacart-history-service` so `scripts/render-service-env` copies the overlay
 into the service `.env`. Confirm the key is present by name and length only.
 The ingest token may `POST /v1/import/order` and nothing else.
+
+Before a live backfill or first web import, copy
+`data/instacart_history.sqlite3` to
+`data/instacart_history.sqlite3.pre-ingest-backfill`.

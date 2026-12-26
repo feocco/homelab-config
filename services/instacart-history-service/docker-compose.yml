@@ -16,22 +16,3 @@ services:
         max-size: "10m"
         max-file: "1"
         compress: "false"
-
-  instacart-history-ingest:
-    image: ghcr.io/feocco/instacart-history-service:latest
-    platform: ${SERVICE_PLATFORM:-linux/amd64}
-    container_name: instacart-history-ingest
-    restart: unless-stopped
-    env_file:
-      - .env
-    command: ["instacart-history-ingest", "--loop", "--interval-hours", "24"]
-    volumes:
-      - ./data:/app/data
-    depends_on:
-      - instacart-history-service
-    logging:
-      driver: local
-      options:
-        max-size: "10m"
-        max-file: "1"
-        compress: "false"
