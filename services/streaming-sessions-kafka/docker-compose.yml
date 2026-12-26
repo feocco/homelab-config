@@ -35,7 +35,7 @@ services:
       KAFKA_JMX_HOSTNAME: "streaming-sessions-kafka"
     volumes:
       - ./data:/tmp/kraft-combined-logs
-    logging:
+    logging: &logging
       driver: local
       options:
         max-size: "10m"
@@ -56,8 +56,4 @@ services:
     depends_on:
       - streaming-sessions-kafka
     logging:
-      driver: local
-      options:
-        max-size: "10m"
-        max-file: "1"
-        compress: "false"
+      <<: *logging

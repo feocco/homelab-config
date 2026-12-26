@@ -14,9 +14,9 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
-    logging:
+    logging: &logging
       driver: local
-      options: &logging
+      options:
         max-size: "10m"
         max-file: "1"
         compress: "false"
@@ -48,8 +48,7 @@ services:
       timeout: 10s
       retries: 5
     logging:
-      driver: local
-      options: *logging
+      <<: *logging
 
   authentik-worker:
     image: ghcr.io/goauthentik/server:2026.5.9@sha256:1b666c92d20546db0a32ce20f6c37276bae50687c35e96fc6fd8c3a0d4599308
@@ -72,5 +71,4 @@ services:
       timeout: 10s
       retries: 5
     logging:
-      driver: local
-      options: *logging
+      <<: *logging
