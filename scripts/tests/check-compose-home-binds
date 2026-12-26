@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Fail when a Compose bind source depends on $HOME or ~.
+
+The Mac mini deploy runner overrides HOME to a temporary docker-home
+directory before `compose up`. A bind source derived from $HOME or ~
+then mounts that empty directory instead of the host path the service
+needs. Host paths belong in an explicit variable from tracked config or
+the host private overlay.
+
+Usage:
+  scripts/tests/check-compose-home-binds
+  scripts/tests/check-compose-home-binds --root DIR
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+COMPOSE_GLOBS = (
+    "services/*/docker-compose.yml",
+    "services/*/docker-compose.yaml",
+    "services/*/compose.yml",
+    "services/*/compose.yaml",
+    "github-runner/docker-compose.yml",
+    ".agents/skills/homelab-docker-deploy/assets/docker-compose.service.yml",
+)
+HOME_SOURCE = re.compile(
+    r"(?:\$HOME(?![A-Za-z0-9_])|\$\{HOME(?:[:?}])|(?:^|[^A-Za-z0-9_])~(?:/|$))"
+)
+SHORT_ITEM = re.compile(r"^(\s*)-\s+(.*\S)\s*$")
+LONG_SOURCE = re.compile(r"^\s*source:\s*(.+?)\s*$")
+STREAMING_COMPOSE = Path("services/streaming-sessions/docker-compose.yml")
+
+
+def strip_quotes(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        return value[1:-1]
+    return value
+
+
+def split_short_volume(entry: str) -> str | None:
+    """Return the bind source from a short `source:target[:mode]` volume."""
+    text = strip_quotes(entry.split(" #", 1)[0].strip())
+    if not text or text.startswith("type:"):
+        return None
+    depth = 0
+    for index, char in enumerate(text):
+        if char == "{":
+            depth += 1
+        elif char == "}" and depth:
+            depth -= 1
+        elif char == ":" and depth == 0:
+            source = text[:index]
+            return source or None
+    return None
+
+
+def compose_files(root: Path) -> list[Path]:
+    found: list[Path] = []
+    for pattern in COMPOSE_GLOBS:
+        found.extend(sorted(root.glob(pattern)))
+    return found
+
+
+def bind_sources(path: Path) -> list[tuple[int, str]]:
+    sources: list[tuple[int, str]] = []
+    in_volumes = False
+    volumes_indent = 0
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        if stripped == "volumes:":
+            in_volumes = True
+            volumes_indent = indent
+            continue
+        if in_volumes and indent <= volumes_indent and stripped.endswith(":"):
+            in_volumes = False
+        if not in_volumes:
+            continue
+        long_match = LONG_SOURCE.match(line)
+        if long_match:
+            sources.append((number, strip_quotes(long_match.group(1))))
+            continue
+        item = SHORT_ITEM.match(line)
+        if not item:
+            continue
+        source = split_short_volume(item.group(2))
+        if source:
+            sources.append((number, source))
+    return sources
+
+
+def findings_in_compose(path: Path, root: Path) -> list[str]:
+    found: list[str] = []
+    rel = path.relative_to(root).as_posix()
+    for number, source in bind_sources(path):
+        if HOME_SOURCE.search(source):
+            found.append(
+                f"{rel}:{number}: bind source {source!r} depends on $HOME or ~. "
+                "Use an explicit host path variable from config or the private overlay."
+            )
+    return found
+
+
+def scan(root: Path) -> list[str]:
+    found: list[str] = []
+    for path in compose_files(root):
+        found.extend(findings_in_compose(path, root))
+    streaming = root / STREAMING_COMPOSE
+    if streaming.is_file():
+        text = streaming.read_text(encoding="utf-8")
+        if "CODEX_HOST_DIR" not in text:
+            found.append(
+                f"{STREAMING_COMPOSE.as_posix()}: collector bind must use CODEX_HOST_DIR"
+            )
+        if HOME_SOURCE.search(text):
+            found.append(
+                f"{STREAMING_COMPOSE.as_posix()}: collector compose still mentions $HOME or ~"
+            )
+    return found
+
+
+def write_compose(path: Path, source: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "services:\n"
+        "  demo:\n"
+        "    image: example.invalid/demo:1\n"
+        "    volumes:\n"
+        f"      - {source}:/data:ro\n",
+        encoding="utf-8",
+    )
+
+
+def self_test() -> None:
+    assert split_short_volume("${CODEX_HOST_DIR:?required}:/host-codex:ro") == (
+        "${CODEX_HOST_DIR:?required}"
+    )
+    assert split_short_volume("${HOME}/.codex:/host-codex:ro") == "${HOME}/.codex"
+    assert HOME_SOURCE.search("${HOME}/.codex")
+    assert HOME_SOURCE.search("$HOME/.codex")
+    assert HOME_SOURCE.search("~/.codex")
+    assert HOME_SOURCE.search("${CODEX_HOST_DIR:-${HOME}/.codex}")
+    assert not HOME_SOURCE.search("${CODEX_HOST_DIR:?required}")
+    assert not HOME_SOURCE.search("$HOSTNAME/data")
+    assert not HOME_SOURCE.search("./data")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        write_compose(root / "services/demo/docker-compose.yml", "${HOME}/.codex")
+        planted = scan(root)
+        assert planted, "expected $HOME bind source to fail"
+        write_compose(root / "services/demo/docker-compose.yml", "~/.codex")
+        planted = scan(root)
+        assert planted, "expected ~ bind source to fail"
+        write_compose(
+            root / "services/demo/docker-compose.yml",
+            "${CODEX_HOST_DIR:?required}",
+        )
+        clean = scan(root)
+        assert not clean, clean
+
+
+def interpolation_proof(root: Path) -> None:
+    """Prove compose uses CODEX_HOST_DIR even when HOME is the runner temp dir."""
+    if shutil.which("docker") is None:
+        return
+    version = subprocess.run(
+        ["docker", "compose", "version"],
+        capture_output=True,
+        text=True,
+    )
+    if version.returncode != 0:
+        return
+
+    compose_src = root / STREAMING_COMPOSE
+    example = root / "services/streaming-sessions/.env.example"
+    if not compose_src.is_file() or not example.is_file():
+        raise SystemExit("streaming-sessions compose or .env.example is missing")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        project = work / "svc"
+        fake_home = work / "docker-home"
+        real_codex = work / "real-codex"
+        project.mkdir()
+        fake_home.mkdir()
+        real_codex.mkdir()
+        shutil.copy(compose_src, project / "docker-compose.yml")
+        env_text = example.read_text(encoding="utf-8")
+        (project / ".env").write_text(env_text, encoding="utf-8")
+
+        missing = subprocess.run(
+            ["docker", "compose", "config"],
+            cwd=project,
+            env={**os.environ, "HOME": str(fake_home)},
+            capture_output=True,
+            text=True,
+        )
+        if missing.returncode == 0:
+            raise SystemExit(
+                "streaming-sessions compose succeeded with empty CODEX_HOST_DIR; "
+                "it must fail closed instead of falling back to $HOME"
+            )
+
+        filled = []
+        replaced = False
+        for line in env_text.splitlines():
+            if line.startswith("CODEX_HOST_DIR="):
+                filled.append(f"CODEX_HOST_DIR={real_codex}")
+                replaced = True
+            else:
+                filled.append(line)
+        if not replaced:
+            filled.append(f"CODEX_HOST_DIR={real_codex}")
+        (project / ".env").write_text("\n".join(filled) + "\n", encoding="utf-8")
+        rendered = subprocess.run(
+            ["docker", "compose", "config", "--format", "json"],
+            cwd=project,
+            env={**os.environ, "HOME": str(fake_home)},
+            capture_output=True,
+            text=True,
+        )
+        if rendered.returncode != 0:
+            raise SystemExit(
+                "streaming-sessions compose config failed with CODEX_HOST_DIR set:\n"
+                + rendered.stderr
+            )
+        volumes = json.loads(rendered.stdout)["services"]["streaming-sessions-collector"][
+            "volumes"
+        ]
+        sources = [item.get("source") for item in volumes if item.get("target") == "/host-codex"]
+        if sources != [str(real_codex)]:
+            raise SystemExit(
+                "collector /host-codex bind resolved to "
+                f"{sources!r}, expected {[str(real_codex)]!r} even with HOME={fake_home}"
+            )
+        if any(str(fake_home) in str(item.get("source")) for item in volumes):
+            raise SystemExit("collector bind still resolved under the deploy runner HOME")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=REPO)
+    args = parser.parse_args()
+    root = args.root.resolve()
+    self_test()
+    found = scan(root)
+    if found:
+        print("Compose bind sources must not depend on $HOME or ~.", file=sys.stderr)
+        print("\n".join(found), file=sys.stderr)
+        return 1
+    interpolation_proof(root)
+    print("Compose bind sources do not depend on $HOME or ~.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

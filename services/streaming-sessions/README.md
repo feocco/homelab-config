@@ -8,8 +8,11 @@ Private Codex session snapshot search service.
 - Image: `ghcr.io/feocco/streaming-sessions:latest`
 
 The service runs API, collector, and materializer containers. The collector
-mounts the host Codex directory read-only (`$HOME/.codex` of the deploy user,
-or `CODEX_HOST_DIR` when the host private overlay sets it) and publishes compacted session snapshot JSON records to Kafka.
+mounts the host Codex directory read-only from `CODEX_HOST_DIR` and publishes
+compacted session snapshot JSON records to Kafka. The real host path lives in
+the macmini private overlay (`streaming-sessions.env`); tracked config leaves
+`CODEX_HOST_DIR` empty so a missing overlay fails closed. The deploy runner
+overrides `$HOME`, so the mount must not be derived from `$HOME` or `~`.
 The materializer projects snapshots into Postgres for the API and CLI.
 
 Secrets:
