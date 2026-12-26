@@ -27,7 +27,8 @@ repositories. Secrets and host-private identity overlays stay off this tree.
    catalog. Generated output is not hand-edited and is not the source of truth.
 4. **Secrets stay secret.** `service-secrets.yaml` lists required secret
    *names*. Values live in GitHub Actions secrets and are rendered onto hosts
-   at deploy time. Additional identity fingerprints can live in private host
+   at deploy time. A service key may set `secret_from` to reuse an existing
+   Actions secret. Additional identity fingerprints can live in private host
    overlays outside git.
 5. **Identity and trust are explicit.** LAN HTTPS under `home.feocco.com`,
    Authentik for app login, and Tailscale Services for friend-facing HTTPS.

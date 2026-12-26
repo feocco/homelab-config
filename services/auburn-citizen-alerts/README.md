@@ -14,8 +14,9 @@ same `HOMELAB_FUNCTIONS_URL` / `HOMELAB_FUNCTIONS_TOKEN` names plant-monitor
 uses, calling `homelab.notify_joe`:
 
 - `HOMELAB_FUNCTIONS_URL=http://host.docker.internal:8091`
-- `HOMELAB_FUNCTIONS_TOKEN` from the deploy-injected Actions secret
-  `AUBURN_CITIZEN_ALERTS__HOMELAB_FUNCTIONS_TOKEN` <!-- public-content: allow -->
+- `HOMELAB_FUNCTIONS_TOKEN` from the deploy job env
+  `AUBURN_CITIZEN_ALERTS__HOMELAB_FUNCTIONS_TOKEN`, filled from the existing <!-- public-content: allow -->
+  Actions secret `HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN`
 
 Seen-article state lives in `/data/state.json` on the mounted volume
 (`./data:/data`) so a restart does not re-notify. Poll interval is
@@ -42,5 +43,6 @@ LC_ALL=C ./scripts/validate-service-rollout --service auburn-citizen-alerts --ho
 ./scripts/homelab-deploy --host macmini auburn-citizen-alerts --dry-run <!-- public-content: allow -->
 ```
 
-Before the first real deploy, set the Actions secret named above. This
-config PR does not merge or deploy the service.
+Before the first real deploy, confirm the existing Actions secret
+`HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN` is set. This session cannot list
+Actions secret names. This config PR does not merge or deploy the service.
