@@ -25,3 +25,16 @@ incident.
 
 Before a live backfill, copy `data/instacart_history.sqlite3` to
 `data/instacart_history.sqlite3.pre-ingest-backfill`.
+
+`INSTACART_HISTORY_INGEST_TOKEN` is not an Actions secret. Engineer Bot
+provisions it on the Mac mini in the host private overlay:
+
+```text
+${HOME}/homelab-private-config/macmini/instacart-history-service.env
+```
+
+Add one line, `INSTACART_HISTORY_INGEST_TOKEN=`, with a generated value that
+is not written to git, chat, or this README. Mode 600. Then redeploy
+`instacart-history-service` so `scripts/render-service-env` copies the overlay
+into the service `.env`. Confirm the key is present by name and length only.
+The ingest token may `POST /v1/import/order` and nothing else.
