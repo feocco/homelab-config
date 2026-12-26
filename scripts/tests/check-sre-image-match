@@ -32,6 +32,9 @@ def catalog_patterns(text: str) -> dict[str, list[str]]:
             in_images = True
             continue
         if in_images:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
             item = ITEM.match(line)
             if item:
                 services[current].append(item.group(1).strip().strip("'\""))

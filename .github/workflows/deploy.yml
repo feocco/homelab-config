@@ -21,6 +21,7 @@ on:
         default: plant-monitor
         options:
           - all
+          - auburn-citizen-alerts  # public-content: allow
           - authentik
           - bedtime
           - caddy
@@ -283,6 +284,7 @@ jobs:
         if: steps.guard.outputs.deploy == 'true'
         env:
           # BEGIN GENERATED SERVICE SECRETS
+          AUBURN_CITIZEN_ALERTS__HOMELAB_FUNCTIONS_TOKEN: ${{ secrets.HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN }}  # public-content: allow
           AUTHENTIK__AUTHENTIK_BOOTSTRAP_PASSWORD_HASH: ${{ secrets.AUTHENTIK__AUTHENTIK_BOOTSTRAP_PASSWORD_HASH }}
           AUTHENTIK__AUTHENTIK_EMAIL__FROM: ${{ secrets.AUTHENTIK__AUTHENTIK_EMAIL__FROM }}
           AUTHENTIK__AUTHENTIK_EMAIL__PASSWORD: ${{ secrets.AUTHENTIK__AUTHENTIK_EMAIL__PASSWORD }}

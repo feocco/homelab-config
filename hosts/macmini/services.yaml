@@ -15,6 +15,12 @@ services:
     path: services/plant-monitor
     enabled: true
 
+  # public-content: allow
+  auburn-citizen-alerts:
+    # public-content: allow
+    path: services/auburn-citizen-alerts
+    enabled: true
+
   homepage:
     path: services/homepage
     enabled: true

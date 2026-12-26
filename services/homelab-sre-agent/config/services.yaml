@@ -298,6 +298,31 @@ services:
       autofix: false
       repo_daily_limit: 1
 
+  # public-content: allow
+  auburn-citizen-alerts:
+    containers:
+      # public-content: allow
+      - auburn-citizen-alerts
+    images:
+      # public-content: allow
+      - ghcr.io/feocco/auburn-citizen-alerts:*
+    source:
+      # public-content: allow
+      repo: feocco/auburn-citizen-alerts
+    deploy:
+      # public-content: allow
+      path: services/auburn-citizen-alerts
+    # public-content: allow
+    runbook_url: https://github.com/feocco/homelab-config/tree/main/services/auburn-citizen-alerts
+    labels:
+      - homelab-sre
+      # public-content: allow
+      - auburn-citizen-alerts
+    sre:
+      enabled: true
+      autofix: false
+      repo_daily_limit: 1
+
   pirate-radio:
     containers:
       - pirate-radio
