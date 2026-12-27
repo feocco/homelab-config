@@ -19,6 +19,14 @@ if grep -q 'feedback-routes.json' "${REPO_DIR}/services/homelab-functions/docker
   fail "compose must keep the existing ./config mount and must not add a feedback-routes bind"
 fi
 
+if grep -q 'previous_key' "${REPO_DIR}/services/homelab-functions/README.md"; then
+  fail "public README format example must not document previous_key"
+fi
+
+if grep -Eq '^[[:space:]]*user:' "${REPO_DIR}/services/homelab-functions/docker-compose.yml"; then
+  fail "compose must leave the container user as the image default (root) so a mode 600 copy is readable"
+fi
+
 runtime="${tmp_dir}/homelab-config-runtime"
 private_root="${tmp_dir}/homelab-private-config"
 source_dir="${private_root}/macmini/homelab-functions"
@@ -55,6 +63,16 @@ mode="$(stat -c %a "${dest}" 2>/dev/null || stat -f %OLp "${dest}")"
 cmp -s "${source_dir}/feedback-routes.json" "${dest}" || fail "runtime copy must match the private overlay"
 if grep -q 'replace_me' <<<"${install_out}"; then
   fail "successful install must not print registry contents"
+fi
+
+# The image has no USER and Compose has no user:, so the process is root and
+# can read a host-owned mode 600 file through ./config:/app/config:ro.
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  read_out="$(docker run --rm -v "${runtime}/services/homelab-functions/config:/app/config:ro" python:3.13-slim python -c 'import os; p="/app/config/feedback-routes.json"; assert os.getuid()==0; open(p).close(); print("readable")')"
+  [[ "${read_out}" == "readable" ]] || fail "container root must read the mode 600 runtime copy"
+  if grep -q 'replace_me' <<<"${read_out}"; then
+    fail "container read proof must not print registry contents"
+  fi
 fi
 
 # Removing the overlay on a later deploy drops the runtime copy.

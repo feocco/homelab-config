@@ -11,7 +11,9 @@ set -euo pipefail
 #
 # The source file must be a regular file with mode 600. A missing source
 # removes any stale runtime copy and leaves deploy going. File contents are
-# never printed.
+# never printed. The runtime copy stays mode 600. The homelab-functions image
+# and Compose file leave the process as root, which can read that copy through
+# the existing ./config:/app/config:ro mount.
 
 usage() {
   cat <<'EOF'

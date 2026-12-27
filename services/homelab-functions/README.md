@@ -11,8 +11,10 @@ Runtime-only files stay outside the public app repo:
 - `config/feedback-routes.json` is copied at deploy from the Mac mini private
   overlay `~/homelab-private-config/macmini/homelab-functions/feedback-routes.json`
   (mode 600). The existing `./config:/app/config:ro` mount makes that file
-  readable at `/app/config/feedback-routes.json`. Do not commit the private
-  file. Deploy does not set `FEEDBACK_SOURCE_BOT_REQUIRED`.
+  readable at `/app/config/feedback-routes.json`. The image and Compose file
+  leave the process as root, so a mode 600 runtime copy is readable without
+  widening the private overlay. Do not commit the private file. Deploy does
+  not set `FEEDBACK_SOURCE_BOT_REQUIRED`.
 
 The registry is a JSON object keyed by bot or service id. Webhook `url` values
 must be `https://` URLs. Placeholders only:
@@ -22,8 +24,7 @@ must be `https://` URLs. Placeholders only:
   "example-bot": {
     "owner": "Example Bot",
     "url": "https://hooks.example.test/feedback",
-    "key": "replace_me",
-    "previous_key": "replace_me"
+    "key": "replace_me"
   },
   "example-service": {
     "owner": "Example Service"
