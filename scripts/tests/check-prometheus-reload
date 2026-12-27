@@ -1,11 +1,4 @@
 #!/usr/bin/env python3
-"""A deploy of homelab-monitor reloads Prometheus when scrape config changed.
-
-Prometheus keeps the process config until POST /-/reload. The file is a bind
-mount, so a target change does not recreate the container. This runs the real
-scripts/homelab-deploy against stub docker and curl tools.
-"""
-
 from __future__ import annotations
 
 import json

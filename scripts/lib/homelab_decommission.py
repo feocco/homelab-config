@@ -121,8 +121,6 @@ def related_names(repo: Path, service: str) -> list[str]:
         for child in services_dir.iterdir():
             if child.is_dir() and (child.name == service or child.name.startswith(prefix)):
                 names.add(child.name)
-    runtime_services = repo  # placeholder to keep signature stable
-    del runtime_services
     return sorted(names)
 
 
@@ -1056,7 +1054,6 @@ def strip_named_blocks(text: str, names: list[str]) -> str:
 
 
 def refresh_generated_docs(ctx: Context) -> None:
-    """Call the docs generator. PR 211 already deletes stale generated pages."""
     for base in (ctx.repo, ctx.runtime):
         generator = base / "scripts" / "generate-docs-service-index"
         if generator.is_file():
@@ -1129,51 +1126,55 @@ def apply_catalog(ctx: Context) -> None:
     )
 
 
+def apply_fixture_live(ctx: Context) -> None:
+    if not ctx.live_dir:
+        return
+    for name in ("prometheus-loaded.yml",):
+        path = ctx.live_dir / name
+        if path.is_file():
+            text = path.read_text(encoding="utf-8")
+            for needle in needles(ctx):
+                text = "\n".join(line for line in text.splitlines() if needle not in line) + "\n"
+            path.write_text(text, encoding="utf-8")
+    rules_path = ctx.live_dir / "grafana-rules.json"
+    if rules_path.is_file():
+        rules = json.loads(rules_path.read_text(encoding="utf-8"))
+        if isinstance(rules, list):
+            rules = [
+                rule
+                for rule in rules
+                if rule.get("uid") != "homelab_kafka_gc_pressure"
+                and not any(name in json.dumps(rule) for name in ctx.related)
+            ]
+            rules_path.write_text(json.dumps(rules, indent=2) + "\n", encoding="utf-8")
+    docker_path = ctx.live_dir / "docker.json"
+    if docker_path.is_file():
+        payload = json.loads(docker_path.read_text(encoding="utf-8"))
+        for key in ("containers", "volumes", "images"):
+            payload[key] = [item for item in payload.get(key) or [] if not any(name in item for name in ctx.related)]
+        docker_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    dns_path = ctx.live_dir / "dns.json"
+    if dns_path.is_file():
+        payload = json.loads(dns_path.read_text(encoding="utf-8"))
+        for name in ctx.related:
+            payload.pop(f"{name}.home.feocco.com", None)
+        dns_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    authentik_path = ctx.live_dir / "authentik.json"
+    if authentik_path.is_file():
+        authentik_path.write_text("{}\n", encoding="utf-8")
+    secrets_path = ctx.live_dir / "actions-secrets.txt"
+    if secrets_path.is_file():
+        kept = [
+            line
+            for line in secrets_path.read_text(encoding="utf-8").splitlines()
+            if not any(name.replace("-", "_").upper() in line for name in ctx.related)
+        ]
+        secrets_path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+
+
 def apply_live(ctx: Context) -> None:
     if ctx.offline or ctx.live_dir:
-        # Fixture apply mutates the live dir so a second run is a no-op.
-        if ctx.live_dir:
-            for name in ("prometheus-loaded.yml",):
-                path = ctx.live_dir / name
-                if path.is_file():
-                    text = path.read_text(encoding="utf-8")
-                    for needle in needles(ctx):
-                        text = "\n".join(line for line in text.splitlines() if needle not in line) + "\n"
-                    path.write_text(text, encoding="utf-8")
-            rules_path = ctx.live_dir / "grafana-rules.json"
-            if rules_path.is_file():
-                rules = json.loads(rules_path.read_text(encoding="utf-8"))
-                if isinstance(rules, list):
-                    rules = [
-                        rule
-                        for rule in rules
-                        if rule.get("uid") != "homelab_kafka_gc_pressure"
-                        and not any(name in json.dumps(rule) for name in ctx.related)
-                    ]
-                    rules_path.write_text(json.dumps(rules, indent=2) + "\n", encoding="utf-8")
-            docker_path = ctx.live_dir / "docker.json"
-            if docker_path.is_file():
-                payload = json.loads(docker_path.read_text(encoding="utf-8"))
-                for key in ("containers", "volumes", "images"):
-                    payload[key] = [item for item in payload.get(key) or [] if not any(name in item for name in ctx.related)]
-                docker_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-            dns_path = ctx.live_dir / "dns.json"
-            if dns_path.is_file():
-                payload = json.loads(dns_path.read_text(encoding="utf-8"))
-                for name in ctx.related:
-                    payload.pop(f"{name}.home.feocco.com", None)
-                dns_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-            authentik_path = ctx.live_dir / "authentik.json"
-            if authentik_path.is_file():
-                authentik_path.write_text("{}\n", encoding="utf-8")
-            secrets_path = ctx.live_dir / "actions-secrets.txt"
-            if secrets_path.is_file():
-                kept = [
-                    line
-                    for line in secrets_path.read_text(encoding="utf-8").splitlines()
-                    if not any(name.replace("-", "_").upper() in line for name in ctx.related)
-                ]
-                secrets_path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+        apply_fixture_live(ctx)
         for name in ctx.related:
             overlay = ctx.overlay_root / ctx.host / f"{name}.env"
             if overlay.is_file():

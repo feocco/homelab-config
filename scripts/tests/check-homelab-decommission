@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Fixture checks for scripts/homelab-decommission.
-
-Each surface can leave a leftover. --verify must fail on a seeded leftover,
-including a stale Prometheus probe target and a DB-only Grafana rule.
-"""
-
 from __future__ import annotations
 
 import json
@@ -157,7 +151,6 @@ def main() -> int:
         expect(record.get("restore_smoke") == "ok" and record.get("sha256") and record.get("size"),
                "backup records size, checksum, and restore smoke")
 
-        # Seed leftovers the post-check must catch: stale loaded probe and DB-only rule.
         write(paths["live"] / "prometheus-loaded.yml",
               "scrape_configs:\n  - job_name: blackbox-http\n    static_configs:\n      - targets:\n          - http://host.docker.internal:8110/health\n        labels:\n          service: demo-svc\n")
         write(paths["live"] / "grafana-rules.json", json.dumps([
@@ -168,7 +161,6 @@ def main() -> int:
         expect("prometheus-loaded" in seeded.stderr, "seeded stale probe is named", seeded)
         expect("grafana-db" in seeded.stderr, "seeded DB-only Grafana rule is named", seeded)
 
-        # Clear the seeded leftovers and confirm a second apply is idempotent.
         write(paths["live"] / "prometheus-loaded.yml", "scrape_configs: []\n")
         write(paths["live"] / "grafana-rules.json", "[]\n")
         write(
