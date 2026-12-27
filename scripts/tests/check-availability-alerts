@@ -9,6 +9,7 @@ REPO = Path(__file__).resolve().parents[2]
 MONITOR = REPO / "services" / "homelab-monitor"
 RULES = MONITOR / "grafana" / "provisioning" / "alerting" / "rules.yml"
 POLICIES = MONITOR / "grafana" / "provisioning" / "alerting" / "policies.yml"
+MUTES = MONITOR / "grafana" / "provisioning" / "alerting" / "mute-timings.yml"
 CONTACTS = MONITOR / "grafana" / "provisioning" / "alerting" / "contact-points.yml"
 TEMPLATES = MONITOR / "grafana" / "provisioning" / "alerting" / "templates.yml"
 COMPOSE = MONITOR / "docker-compose.yml"
@@ -20,13 +21,13 @@ AVAILABILITY = (
     "homelab_target_down",
     "homelab_container_oom",
     "homelab_container_restart",
-    "homelab_root_disk_warn",
     "homelab_root_disk_full",
     "homelab_ssd_disk_full",
     "homelab_ssd_missing",
     "homelab_ssd_readonly",
 )
 LEFT_ALONE = ("homelab_cpu_pressure",)
+QUIET = ("homelab_root_disk_warn",)
 
 
 def rule_body(text: str, uid: str) -> str:
@@ -48,11 +49,22 @@ def main() -> int:
     for uid in LEFT_ALONE:
         if "investigate: availability" in rule_body(rules, uid):
             errors.append(f"{uid} must keep paging immediately")
+    for uid in QUIET:
+        if "investigate: availability" in rule_body(rules, uid):
+            errors.append(f"{uid} must stay off the availability page path")
 
     policies = POLICIES.read_text(encoding="utf-8")
     root, _, routes = policies.partition("routes:")
     if "receiver: homelab-phone" not in root:
         errors.append("default receiver must stay homelab-phone")
+    warn_route, _, _ = routes.partition("receiver: homelab-investigate")
+    if "rule_uid = homelab_root_disk_warn" not in warn_route:
+        errors.append("root disk warn must match its own route before availability paging")
+    if "homelab-root-disk-warn-quiet" not in warn_route:
+        errors.append("root disk warn route must use the quiet mute interval")
+    mutes = MUTES.read_text(encoding="utf-8")
+    if "name: homelab-root-disk-warn-quiet" not in mutes:
+        errors.append("root disk warn mute interval is missing")
     investigate, _, fallback = routes.partition("receiver: homelab-phone-fallback")
     if "receiver: homelab-investigate" not in investigate:
         errors.append("availability alerts need the investigate route")

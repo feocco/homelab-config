@@ -355,7 +355,6 @@ groups:
           description: Joe asked not to run the internal disk at 80 percent or more. This uses the same avail/size formula as the 85 percent rule. Live Prometheus already reads about 81.5 percent, so this warning is expected to fire until backups move off the internal disk.
         labels:
           severity: warning
-          investigate: availability
           rule_uid: homelab_root_disk_warn
 
       - uid: homelab_ssd_disk_full
