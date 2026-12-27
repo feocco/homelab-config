@@ -232,10 +232,14 @@ class PullToNas(Fixture):
         self.nas = load(self.nas_data, nas_stores, role="nas", name="backup_nas_under_test")
         os.environ["BACKUP_PULL_TOKEN"] = "test-token"
         os.environ["BACKUP_PULL_URL"] = self.url
+        os.environ["HOMELAB_FUNCTIONS_URL"] = "http://functions.invalid"
+        os.environ["HOMELAB_FUNCTIONS_TOKEN"] = "test-token"
 
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
+        os.environ.pop("HOMELAB_FUNCTIONS_URL", None)
+        os.environ.pop("HOMELAB_FUNCTIONS_TOKEN", None)
         super().tearDown()
 
     def test_pull_requires_the_token(self):
@@ -257,6 +261,20 @@ class PullToNas(Fixture):
         with self.assertRaises(urllib.error.HTTPError) as caught:
             urllib.request.urlopen(request)
         self.assertEqual(caught.exception.code, 404)
+
+    def test_stale_backup_fails_the_health_probe(self):
+        import urllib.error
+        import urllib.request
+        state = self.backup.load_state()
+        state["last_backup_utc"] = "20261206T083000Z"
+        self.backup.save_state(state)
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(self.url + "/health")
+        self.assertEqual(caught.exception.code, 503)
+        body = json.loads(caught.exception.read())
+        self.assertTrue(body["stale"])
+        self.assertEqual(body["last_backup_utc"], "20261206T083000Z")
+        self.assertTrue(body["reporting"])
 
     def test_pull_copies_verifies_and_skips_repeats(self):
         first = self.nas.pull()
@@ -371,12 +389,18 @@ class PullToNas(Fixture):
 
 class Helpers(unittest.TestCase):
     def setUp(self):
+        import urllib.request
+        self._real_urlopen = urllib.request.urlopen
         self.tmp = tempfile.TemporaryDirectory()
         stores = Path(self.tmp.name) / "stores.json"
         stores.write_text('{"stores": []}')
         self.backup = load(Path(self.tmp.name), stores)
 
     def tearDown(self):
+        import urllib.request
+        urllib.request.urlopen = self._real_urlopen
+        os.environ.pop("HOMELAB_FUNCTIONS_URL", None)
+        os.environ.pop("HOMELAB_FUNCTIONS_TOKEN", None)
         self.tmp.cleanup()
 
     def test_gfs_keeps_daily_weekly_monthly(self):
@@ -420,6 +444,87 @@ class Helpers(unittest.TestCase):
         tz = dt.timezone.utc
         self.assertEqual(self.backup.next_run(dt.datetime(2026, 11, 29, 1, 0, tzinfo=tz), "03:30").day, 29)
         self.assertEqual(self.backup.next_run(dt.datetime(2026, 11, 29, 4, 0, tzinfo=tz), "03:30").day, 30)
+
+    def test_success_is_recorded_and_does_not_notify(self):
+        posts = self._capture_reports()
+        os.environ["HOMELAB_FUNCTIONS_URL"] = "http://functions.invalid"
+        os.environ["HOMELAB_FUNCTIONS_TOKEN"] = "t"
+        self.backup.report("backup", {"svc/live": {"ok": True}})
+        self.assertEqual([url for url, _ in posts], ["http://functions.invalid/v1/workflow-reports"])
+        self.assertIn("1/1 ok", posts[0][1]["summary"])
+        self.assertNotIn("failed", posts[0][1]["summary"])
+
+    def test_failure_still_notifies_once(self):
+        posts = self._capture_reports()
+        os.environ["HOMELAB_FUNCTIONS_URL"] = "http://functions.invalid"
+        os.environ["HOMELAB_FUNCTIONS_TOKEN"] = "t"
+        self.backup.report("files", {"pirate-radio/state": {"ok": False, "error": "missing"}})
+        self.assertEqual(
+            [url for url, _ in posts],
+            ["http://functions.invalid/v1/workflow-reports", "http://functions.invalid/v1/notify/joe"],
+        )
+        self.assertEqual(posts[1][1]["tag"], "homelab-backup-files")
+        self.assertIn("pirate-radio/state", posts[0][1]["summary"])
+
+    def test_skipped_result_is_recorded_without_a_phone_alert(self):
+        posts = self._capture_reports()
+        os.environ["HOMELAB_FUNCTIONS_URL"] = "http://functions.invalid"
+        os.environ["HOMELAB_FUNCTIONS_TOKEN"] = "t"
+        self.backup.report("offsite", {"offsite": {"ok": False, "skipped": "not configured"}})
+        self.assertEqual([url for url, _ in posts], ["http://functions.invalid/v1/workflow-reports"])
+
+    def test_unset_credentials_do_not_post(self):
+        posts = self._capture_reports()
+        os.environ.pop("HOMELAB_FUNCTIONS_URL", None)
+        os.environ.pop("HOMELAB_FUNCTIONS_TOKEN", None)
+        self.backup.report("backup", {"svc/live": {"ok": True}})
+        self.assertEqual(posts, [])
+
+    def test_fresh_backup_is_healthy_and_a_stale_one_is_not(self):
+        os.environ["HOMELAB_FUNCTIONS_URL"] = "http://functions.invalid"
+        os.environ["HOMELAB_FUNCTIONS_TOKEN"] = "t"
+        now = dt.datetime(2026, 12, 13, 16, 0, tzinfo=dt.timezone.utc)
+        self.backup.save_state({"stores": {}, "last_backup_utc": "20261213T083000Z"})
+        status, body = self.backup.health_payload(now)
+        self.assertEqual(status, 200, body)
+        self.assertNotIn("stale", body)
+        self.backup.save_state({"stores": {}, "last_backup_utc": "20261212T033000Z"})
+        status, body = self.backup.health_payload(now)
+        self.assertEqual(status, 503, body)
+        self.assertTrue(body["stale"])
+        self.assertGreater(body["age_hours"], 30)
+
+    def test_missing_or_unreadable_stamp_stays_healthy(self):
+        os.environ["HOMELAB_FUNCTIONS_URL"] = "http://functions.invalid"
+        os.environ["HOMELAB_FUNCTIONS_TOKEN"] = "t"
+        now = dt.datetime(2026, 12, 13, 16, 0, tzinfo=dt.timezone.utc)
+        self.backup.save_state({"stores": {}})
+        status, body = self.backup.health_payload(now)
+        self.assertEqual(status, 200, body)
+        self.assertNotIn("last_backup_utc", body)
+        self.backup.save_state({"stores": {}, "last_backup_utc": "not-a-stamp"})
+        status, body = self.backup.health_payload(now)
+        self.assertEqual(status, 200, body)
+        self.assertNotIn("stale", body)
+
+    def test_unset_reporting_fails_health_even_when_the_backup_is_fresh(self):
+        os.environ.pop("HOMELAB_FUNCTIONS_URL", None)
+        os.environ.pop("HOMELAB_FUNCTIONS_TOKEN", None)
+        self.backup.save_state({"stores": {}, "last_backup_utc": "20261213T083000Z"})
+        status, body = self.backup.health_payload(dt.datetime(2026, 12, 13, 12, 0, tzinfo=dt.timezone.utc))
+        self.assertEqual(status, 503, body)
+        self.assertFalse(body["reporting"])
+        self.assertNotIn("stale", body)
+
+    def _capture_reports(self):
+        posts = []
+
+        def fake_urlopen(request, timeout=0):
+            posts.append((request.full_url, json.loads(request.data)))
+            return io.BytesIO(b"{}")
+
+        self.backup.urllib.request.urlopen = fake_urlopen
+        return posts
 
     def test_s3_is_off_without_all_three_settings(self):
         os.environ["BACKUP_S3_BUCKET"] = "b"

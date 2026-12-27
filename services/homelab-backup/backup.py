@@ -454,7 +454,8 @@ class PullHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         path = urllib.parse.urlparse(self.path).path
         if path == "/health":
-            return self._json(200, {"ok": True, "role": ROLE, "stores": len(load_stores())})
+            status, payload = health_payload()
+            return self._json(status, payload)
         if not self._authorized():
             return self._json(401, {"error": "unauthorized"})
         if path == "/v1/inventory":
@@ -787,13 +788,47 @@ def restore(store_name: str, destination: Path) -> None:
 # --- Reporting and the nightly loop ----------------------------------------
 
 
+def reporting_configured() -> bool:
+    return bool(os.environ.get("HOMELAB_FUNCTIONS_URL", "") and os.environ.get("HOMELAB_FUNCTIONS_TOKEN", ""))
+
+
+def health_payload(now: dt.datetime | None = None) -> tuple[int, dict]:
+    """200 while the Mac nightly backup is fresh and can report. 503 otherwise.
+
+    The blackbox probe only checks HTTP status. A stopped scheduler used to
+    keep returning 200, so a week of missed runs never paged. A missing stamp
+    (a container that has not finished a backup yet) stays 200. An unreadable
+    stamp stays 200 too: a parse bug must not page.
+    """
+    now = now or dt.datetime.now(dt.timezone.utc)
+    reporting = reporting_configured()
+    body: dict = {"ok": True, "role": ROLE, "stores": len(load_stores()), "reporting": reporting}
+    stamp = load_state().get("last_backup_utc")
+    if isinstance(stamp, str) and stamp:
+        body["last_backup_utc"] = stamp
+        try:
+            age = now - stamp_time(stamp)
+        except ValueError:
+            log(f"health: unreadable last_backup_utc {stamp!r}")
+        else:
+            limit = dt.timedelta(hours=float(os.environ.get("BACKUP_STALE_HOURS", "30")))
+            if age > limit:
+                body["ok"] = False
+                body["stale"] = True
+                body["age_hours"] = round(age.total_seconds() / 3600, 1)
+    if not reporting:
+        body["ok"] = False
+    return (200 if body["ok"] else 503, body)
+
+
 def report(kind: str, summary: dict) -> None:
     failed = sorted(sid for sid, r in summary.items() if not r.get("ok") and not r.get("skipped"))
     url = os.environ.get("HOMELAB_FUNCTIONS_URL", "")
     token = os.environ.get("HOMELAB_FUNCTIONS_TOKEN", "")
-    if not (url and token):
-        return
     text = f"{ROLE} {kind}: {len(summary) - len(failed)}/{len(summary)} ok" + (f"; failed: {', '.join(failed)}" if failed else "")
+    if not (url and token):
+        log(f"report skipped, homelab-functions URL or token unset: {text}")
+        return
 
     def post(path: str, payload: dict) -> None:
         request = urllib.request.Request(url.rstrip("/") + path, data=json.dumps(payload).encode(), method="POST", headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
@@ -802,8 +837,9 @@ def report(kind: str, summary: dict) -> None:
         except Exception as exc:
             log(f"report to homelab-functions failed: {exc}")
 
-    if kind.startswith("drill") or kind == "offsite" or failed:
-        post("/v1/workflow-reports", {"workflow_slug": f"homelab-backup-{kind}", "summary": text, "source": f"homelab-backup-{ROLE}", "event": {"results": summary}})
+    # Successes are recorded too. A quiet ledger used to mean either "ran fine"
+    # or "never ran", and nothing could tell those apart.
+    post("/v1/workflow-reports", {"workflow_slug": f"homelab-backup-{kind}", "summary": text, "source": f"homelab-backup-{ROLE}", "event": {"results": summary}})
     if failed:
         post("/v1/notify/joe", {"title": f"Homelab backup {kind} failed", "message": text, "tag": f"homelab-backup-{kind}"})
 
