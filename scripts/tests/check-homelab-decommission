@@ -193,6 +193,97 @@ def main() -> int:
         blocked = run([*common(enabled), "--apply", "--backup-dir", str(enabled["backup"])])
         expect(blocked.returncode != 0, "apply refuses a service that is still enabled", blocked)
 
+        extra = seed(Path(raw) / "extra")
+        write(extra["runtime"] / "services" / f"{SERVICE}-kafka" / "data.txt", "kafka\n")
+        write(extra["runtime"] / ".homelab-deploy-state" / "macmini" / f"{SERVICE}.json", "{}\n")
+        write(extra["runtime"] / ".homelab-deploy-state" / "macmini" / "image-history" / f"{SERVICE}.json", "{}\n")
+        write(extra["runtime"] / "services" / "homelab-backup" / "data" / f"{SERVICE}-db" / "dump", "x\n")
+        write(extra["runtime"] / "services" / "homelab-backup" / "data" / "state.json",
+              json.dumps({f"{SERVICE}-db": {"ok": True}, "other": {}}) + "\n")
+        write(extra["runtime"] / "services" / "homelab-sre-agent" / "config" / "services.yaml",
+              "services:\n  demo-svc:\n    sre:\n      enabled: true\n")
+        write(extra["repo"] / "services" / "homelab-sre-agent" / "config" / "services.yaml",
+              "services:\n  other:\n    sre:\n      enabled: true\n")
+        write(extra["live"] / "docker.json", json.dumps({
+            "containers": ["demo-svc-api"],
+            "volumes": ["demo-svc_data"],
+            "images": ["ghcr.io/feocco/demo-svc:latest"],
+            "dangling": ["sha256:demo-svc-dangling"],
+        }))
+        write(extra["live"] / "dev-checkouts.json", json.dumps([str(Path(raw) / "Documents" / SERVICE)]))
+        write(Path(raw) / "Documents" / SERVICE / "README.md", "dev\n")
+        extra_plan = run([*common(extra), "--home", str(Path(raw)), "--plan"])
+        expect(extra_plan.returncode == 0, "extended plan exits 0", extra_plan)
+        for surface in (
+            "deploy-state", "image-history", "dangling-images", "backup-copies",
+            "sre-runtime", "developer-checkouts",
+        ):
+            expect(surface in extra_plan.stdout, f"plan names surface {surface}", extra_plan)
+        expect("retired-services.yaml" in extra_plan.stdout and "keep" in extra_plan.stdout,
+               "plan keeps the retired-services deploy control", extra_plan)
+        extra_verify = run([*common(extra), "--home", str(Path(raw)), "--verify"])
+        expect(extra_verify.returncode != 0, "extended verify fails on leftovers", extra_verify)
+        expect("retired-manifest" not in extra_verify.stderr, "verify does not treat retired-services.yaml as leftover", extra_verify)
+        extra_apply = run([*common(extra), "--home", str(Path(raw)), "--apply", "--backup-dir", str(extra["backup"])])
+        expect(extra_apply.returncode == 0, "extended apply succeeds", extra_apply)
+        expect((extra["repo"] / "hosts" / "macmini" / "retired-services.yaml").is_file(),
+               "apply leaves hosts retired-services.yaml")
+        expect(SERVICE in (extra["repo"] / "hosts" / "macmini" / "retired-services.yaml").read_text(),
+               "apply keeps retired stack names")
+        expect(not (extra["runtime"] / "services" / f"{SERVICE}-kafka").exists(), "apply removes related runtime dir")
+        expect(not (extra["runtime"] / ".homelab-deploy-state" / "macmini" / f"{SERVICE}.json").exists(),
+               "apply removes deploy state")
+        expect((Path(raw) / "Documents" / SERVICE).is_dir(), "apply leaves developer checkout without the flag")
+
+        live_refuse = run([SERVICE, "--repo", str(extra["repo"]), "--runtime-dir", str(extra["runtime"]), "--apply",
+                           "--backup-dir", str(extra["backup"])])
+        expect(live_refuse.returncode != 0, "live apply refuses off the Docker host", live_refuse)
+
+        real_prom = (REPO / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml").read_text()
+        injected = real_prom.replace(
+            "          service: plant-monitor\n",
+            "          service: plant-monitor\n      - targets:\n          - http://host.docker.internal:8999/health\n        labels:\n          service: streaming-sessions\n          host: macmini\n",
+            1,
+        )
+        sys.path.insert(0, str(REPO / "scripts" / "lib"))
+        from homelab_decommission import edit_prometheus_yml, edit_grafana_rules, ensure_delete_rules, Context
+        edited = edit_prometheus_yml(injected, ["streaming-sessions"])
+        expect("streaming-sessions" not in edited, "prometheus edit drops the retired target")
+        expect("service: plant-monitor" in edited, "prometheus edit keeps neighboring targets")
+        expect("scrape_configs:" in edited, "prometheus edit leaves scrape_configs")
+        real_rules = (REPO / "services" / "homelab-monitor" / "grafana" / "provisioning" / "alerting" / "rules.yml").read_text()
+        ctx = Context(
+            service="demo-svc", repo=REPO, runtime=REPO, host="macmini", mode="apply",
+            keep_data=False, backup_dir=None, archive_to=None, offline=True, live_dir=None,
+            overlay_root=REPO, secrets_root=REPO, home=REPO, related=["demo-svc"],
+        )
+        injected_rules = real_rules.replace(
+            "      - uid: homelab_target_down\n",
+            "      - uid: demo_svc_down\n        title: demo-svc down\n      - uid: homelab_target_down\n",
+            1,
+        )
+        stripped, removed = edit_grafana_rules(injected_rules, ctx)
+        stripped = ensure_delete_rules(stripped, removed)
+        expect("demo_svc_down" in stripped.split("groups:", 1)[0], "grafana edit provisions deleteRules for the retired uid")
+        expect("uid: homelab_kafka_gc_pressure" in stripped, "grafana edit keeps the Kafka GC deleteRules entry")
+        expect("uid: homelab_target_down" in stripped.split("groups:", 1)[-1], "grafana edit keeps unrelated rules")
+
+        ghcr_root = Path(raw) / "ghcr"
+        ghcr_paths = seed(ghcr_root)
+        fake_bin = ghcr_root / "bin"
+        fake_bin.mkdir()
+        gh = fake_bin / "gh"
+        gh.write_text("#!/usr/bin/env bash\necho 'HTTP 403' >&2\nexit 1\n")
+        gh.chmod(0o755)
+        ghcr_plan = run(
+            [SERVICE, "--repo", str(ghcr_paths["repo"]), "--runtime-dir", str(ghcr_paths["runtime"]),
+             "--overlay-root", str(ghcr_paths["overlay"]), "--secrets-root", str(ghcr_paths["secrets"]),
+             "--plan"],
+            env={"PATH": f"{fake_bin}:{os.environ['PATH']}"},
+        )
+        expect("ghcr-package" in ghcr_plan.stdout and "manual" in ghcr_plan.stdout,
+               "plan reports GHCR as a manual or packages-token step", ghcr_plan)
+
     rules = (REPO / "services" / "homelab-monitor" / "grafana" / "provisioning" / "alerting" / "rules.yml").read_text()
     expect("deleteRules:" in rules and "uid: homelab_kafka_gc_pressure" in rules,
            "tracked Grafana provisioning deletes homelab_kafka_gc_pressure")

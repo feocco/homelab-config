@@ -9,7 +9,8 @@
 --remove is the default end state. --keep-data archives runtime data, records
 the backup in hosts/retired-services.yaml, then removes every other trace.
 Every destructive step needs a verified backup (exists, size, checksum, restore
-smoke test). Git edits stay in the working tree for a normal pull request.
+smoke test). Git edits go through a draft pull request. This tool never pushes
+to main. Live --apply runs only on the Docker host.
 """
 from __future__ import annotations
 

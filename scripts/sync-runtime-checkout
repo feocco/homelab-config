@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -94,12 +95,19 @@ def posix_rel(path: Path) -> str:
     return path.as_posix()
 
 
-def is_protected(rel: str) -> bool:
+def is_git_owned_config(rel: str) -> bool:
+    parts = Path(rel).parts
+    return len(parts) >= 4 and parts[0] == "services" and parts[2] == "config"
+
+
+def is_protected(rel: str, git_owned: bool = False) -> bool:
     if rel.startswith("./"):
         rel = rel[2:]
     name = rel.rsplit("/", 1)[-1]
     if name.startswith(".env.") and name not in ENV_TEMPLATE_NAMES:
         return True
+    if git_owned and is_git_owned_config(rel):
+        return False
     for pattern in PROTECTED_PATTERNS:
         if fnmatch.fnmatch(rel, pattern):
             return True
@@ -207,6 +215,22 @@ def copy_checkout(repo: Path, dest: Path) -> None:
         (dest / rel_dir).mkdir(parents=True, exist_ok=True)
 
 
+def copy_tracked_config(repo: Path, dest: Path, sha: str) -> None:
+    """Copy git-owned services/*/config files that tar skipped.
+
+    Host-generated files in those directories stay because they are not in git.
+    """
+    for rel in tracked_paths(repo, sha):
+        if not is_git_owned_config(rel):
+            continue
+        src = repo / rel
+        dst = dest / rel
+        if not src.is_file():
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+
 def stale_files(
     repo: Path, dest: Path, since: str, sha: str
 ) -> tuple[list[str], list[tuple[str, str]]]:
@@ -219,7 +243,7 @@ def stale_files(
         path = dest / rel
         if not path.exists() and not path.is_symlink():
             continue
-        if is_protected(rel):
+        if is_protected(rel, git_owned=True):
             kept.append((rel, "protected"))
             continue
         if resolve_inside(dest, path.parent) is None:
@@ -328,6 +352,7 @@ def main(argv: list[str] | None = None) -> int:
             return usage_error(f"dest does not exist: {dest}")
     else:
         copy_checkout(repo, dest)
+        copy_tracked_config(repo, dest, sha)
 
     since, reason = read_since(Path(args.since_marker) if args.since_marker else None, repo)
     if since is None:

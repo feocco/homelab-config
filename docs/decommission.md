@@ -31,6 +31,8 @@ you pass `--apply`.
 `--remove` is the default end state: zero traces. `--keep-data` archives
 runtime data to `--archive-to`, records the backup in
 `hosts/retired-services.yaml`, then removes everything else.
+`hosts/<host>/retired-services.yaml` stays. Deploy uses that list to
+compose-down leftover stacks.
 
 4. Verify. `--verify` exits non-zero and names each leftover.
 
@@ -38,8 +40,8 @@ runtime data to `--archive-to`, records the backup in
 ./scripts/homelab-decommission <service> --verify
 ```
 
-Git edits stay in the working tree. Open a normal pull request. The tool
-does not push.
+Git edits go through a draft pull request the tool opens. The tool never
+pushes to `main`. Live `--apply` runs only on the Docker host.
 
 ## What the plan inventories
 
@@ -56,8 +58,13 @@ it:
 - generated and hand-written docs pages
 - deploy workflow choices and Actions secret names
 - host overlay key names (never values) and box secret files
-- runtime dirs, named volumes, containers, local images, GHCR package
-- app repo state, open PRs, other-repo code search, Home Assistant entities
+- runtime dirs, deploy state, image history, named volumes, containers,
+  local images, dangling images, and homelab-backup copies
+- GHCR package. A token without packages scope is reported as a manual step
+- app repo state, open PRs, other-repo hits owned by those repos, Home
+  Assistant entities, and developer checkouts under `~/Documents` and
+  `~/.cursor/projects`
+- runtime SRE catalog drift and Homepage catalog leftovers
 
 `--apply` runs in this order: stop and back up, catalog, live objects,
 packages, archive the app repo last. Each step reads current state, so a
@@ -66,18 +73,32 @@ second run is a no-op.
 `--apply` refuses while the service is still enabled on a host. Running this
 tool against a service that is still in use is a major change.
 
+`--remove-dev-checkouts` deletes developer checkouts. Without that flag,
+`--plan` only reports them.
+
+`docs/verification-gaps.md` keeps the Streaming Sessions retirement row as
+verification history. Regression tests that assert the retired hostname is
+gone stay. `hosts/macmini/retired-services.yaml` keeps the stack names so
+deploy can still compose-down leftovers.
+
 ## Why deploy reloads Prometheus and deletes Grafana rules
 
 A scrape-target change used to leave Prometheus running the old config until
 someone posted `/-/reload`. Grafana kept a provisioned rule in its DB after
 the file dropped it, unless provisioning included `deleteRules`.
 
-A `homelab-monitor` deploy now reloads Prometheus when `prometheus.yml` or
-`blackbox.yml` changes, then checks that the loaded config matches the
-runtime file. Grafana provisioning includes `deleteRules` for
-`homelab_kafka_gc_pressure`. After this change merges, deploy
-`homelab-monitor` from `main` so the reload path and the `deleteRules` entry
-take effect.
+Deploy now reloads Prometheus when `prometheus.yml` or `blackbox.yml`
+changes, even if the deploy did not name `homelab-monitor`. It then checks
+that the loaded config matches the runtime file. Grafana restarts on the
+same path when provisioning changes, including `deleteRules`. The Kafka GC
+uid stays. The next retirement adds that service's rule uids to
+`deleteRules`. After this change merges, deploy from `main` so reload,
+restart, and Homepage recreate take effect.
+
+`scripts/sync-runtime-checkout` copies git-owned files under
+`services/*/config`. That is how the runtime SRE catalog stops staying a
+stale copy. Homepage is force-recreated on deploy so a catalog change does
+not leave a cached tile.
 
 Generated docs pages for retired services are deleted by
 `scripts/generate-docs-service-index` (PR 211). Decommission inventories

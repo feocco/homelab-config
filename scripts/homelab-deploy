@@ -460,6 +460,25 @@ reload_prometheus_if_config_changed() {
   printf '%s\n' "${current}" > "${stamp}"
 }
 
+reload_prometheus_after_runtime_sync() {
+  [[ "${DRY_RUN}" == "true" ]] && return 0
+  enabled_service_names | grep -qx homelab-monitor || return 0
+  local service_dir="${DEPLOY_BASE_DIR}/services/homelab-monitor"
+  reload_prometheus_if_config_changed "${service_dir}" || exit 1
+}
+
+reload_grafana_after_runtime_sync() {
+  [[ "${DRY_RUN}" == "true" ]] && return 0
+  enabled_service_names | grep -qx homelab-monitor || return 0
+  local service_dir="${DEPLOY_BASE_DIR}/services/homelab-monitor"
+  reload_grafana_if_provisioning_changed "${service_dir}" || exit 1
+}
+
+reload_monitor_after_runtime_sync() {
+  reload_prometheus_after_runtime_sync
+  reload_grafana_after_runtime_sync
+}
+
 write_deploy_state() {
   local service="$1"
   local state_dir="${DEPLOY_BASE_DIR}/.homelab-deploy-state/${HOST}"
@@ -793,6 +812,23 @@ caddy_config_changed() {
   return "${rc}"
 }
 
+homepage_config_changed() {
+  local path current candidate rc
+  enabled_service_names | grep -qx homepage || return 1
+  path="$(service_entries | awk -F'|' '$1 == "homepage" { print $2 }')"
+  [[ -n "${path}" ]] || return 1
+  current="${DEPLOY_BASE_DIR}/${path}/config/services.yaml"
+  candidate="$(mktemp -d)"
+  if ! "${DEPLOY_BASE_DIR}/scripts/generate-homepage-config" \
+    --base-dir "${DEPLOY_BASE_DIR}" --output "${candidate}" >/dev/null 2>&1; then
+    rm -rf "${candidate}"
+    return 0
+  fi
+  if [[ -f "${current}" ]] && cmp -s "${candidate}/services.yaml" "${current}"; then rc=1; else rc=0; fi
+  rm -rf "${candidate}"
+  return "${rc}"
+}
+
 prepare_service() {
   local service="$1"
   local service_dir="$2"
@@ -978,7 +1014,7 @@ deploy_service() {
       echo "Docker socket group for ${service}: ${DOCKER_SOCKET_GID}"
     fi
     up_args=(up -d --remove-orphans)
-    if [[ "${FORCE_RECREATE}" == "true" ]]; then
+    if [[ "${FORCE_RECREATE}" == "true" || "${service}" == "homepage" ]]; then
       up_args=(up -d --force-recreate --remove-orphans)
     fi
     if ! compose "${up_args[@]}"; then
@@ -1067,6 +1103,7 @@ case "${MODE}" in
       require_deploy_allowed
     fi
     stop_removed_services
+    reload_monitor_after_runtime_sync
     ;;
   all)
     require_deploy_allowed
@@ -1074,6 +1111,7 @@ case "${MODE}" in
     while read -r service; do
       [[ -n "${service}" ]] && deploy_service "${service}"
     done < <(enabled_service_names)
+    reload_monitor_after_runtime_sync
     ;;
   changed)
     require_deploy_allowed
@@ -1086,17 +1124,24 @@ case "${MODE}" in
       echo "Generated Caddyfile differs from the deployed one; adding caddy."
       targets="$(printf '%s\ncaddy\n' "${targets}" | sed '/^$/d')"
     fi
+    if homepage_config_changed && ! grep -qx homepage <<< "${targets}"; then
+      echo "Generated Homepage catalog differs from the deployed one; adding homepage."
+      targets="$(printf '%s\nhomepage\n' "${targets}" | sed '/^$/d')"
+    fi
     if [[ -z "${targets}" ]]; then
+      reload_monitor_after_runtime_sync
       echo "No enabled services to deploy on ${HOST}."
       exit 0
     fi
     while read -r service; do
       [[ -n "${service}" ]] && deploy_service "${service}"
     done <<< "${targets}"
+    reload_monitor_after_runtime_sync
     ;;
   service)
     require_deploy_allowed
     deploy_service "${SERVICE}"
+    reload_monitor_after_runtime_sync
     ;;
   *)
     usage >&2
