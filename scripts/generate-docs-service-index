@@ -193,9 +193,13 @@ def write_docs(catalog: dict[str, Any], output: pathlib.Path, services_dir: path
     output.parent.mkdir(parents=True, exist_ok=True)
     services_dir.mkdir(parents=True, exist_ok=True)
     output.write_text(overview_page(groups, statuses), encoding="utf-8")
+    keep = {service_filename(service) for service in groups}
     for service, rows in groups.items():
         row = canonical_row(rows)
         (services_dir / service_filename(service)).write_text(service_page(row, rows, statuses[service]), encoding="utf-8")
+    for stale in services_dir.glob("*.md"):
+        if stale.name not in keep:
+            stale.unlink()
     nav_output.parent.mkdir(parents=True, exist_ok=True)
     nav_output.write_text(nav_fragment(groups), encoding="utf-8")
 
