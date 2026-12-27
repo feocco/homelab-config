@@ -1,5 +1,12 @@
 apiVersion: 1
 
+# Provisioned rules stay in the Grafana DB after the file drops them unless a
+# deleteRules entry names the uid. Keep this entry so a restored DB cannot
+# resurrect the retired Kafka GC rule.
+deleteRules:
+  - orgId: 1
+    uid: homelab_kafka_gc_pressure
+
 groups:
   - orgId: 1
     name: Homelab critical
