@@ -419,97 +419,17 @@ check_prometheus_loaded_matches_runtime() {
 import json, sys
 from pathlib import Path
 
-def parse_yaml(text):
-    rows = []
-    for raw in text.splitlines():
-        if not raw.strip() or raw.lstrip().startswith("#"):
-            continue
-        rows.append((len(raw) - len(raw.lstrip(" ")), raw.strip()))
+try:
+    import yaml
+except ImportError:
+    print(
+        "PyYAML is required: python -m pip install --require-hashes -r scripts/requirements-workflow-policy.txt",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
 
-    def scalar(value):
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            return value[1:-1]
-        return value
-
-    def parse_value(value):
-        value = value.strip()
-        if value.startswith("[") and value.endswith("]"):
-            inner = value[1:-1].strip()
-            return [scalar(item) for item in inner.split(",") if item.strip()] if inner else []
-        return scalar(value)
-
-    def child_indent(index, indent):
-        if index >= len(rows):
-            return None
-        next_indent, nxt = rows[index]
-        if next_indent > indent or (next_indent == indent and nxt.startswith("- ")):
-            return next_indent
-        return None
-
-    def parse_block(index, indent):
-        if index >= len(rows):
-            return None, index
-        if rows[index][1].startswith("- "):
-            items = []
-            while index < len(rows) and rows[index][0] == indent and rows[index][1].startswith("- "):
-                rest = rows[index][1][2:]
-                index += 1
-                if ": " in rest or rest.endswith(":"):
-                    mapping = {}
-                    if rest.endswith(":") and ": " not in rest:
-                        nested = child_indent(index, indent)
-                        if nested is None:
-                            mapping[rest[:-1]] = None
-                        else:
-                            mapping[rest[:-1]], index = parse_block(index, nested)
-                    else:
-                        key, value = rest.split(":", 1)
-                        mapping[key.strip()] = parse_value(value) if value.strip() else None
-                    item_indent = indent + 2
-                    while index < len(rows) and rows[index][0] >= item_indent:
-                        if rows[index][0] > item_indent:
-                            last = next(reversed(mapping))
-                            nested = rows[index][0]
-                            mapping[last], index = parse_block(index, nested)
-                            continue
-                        line = rows[index][1]
-                        index += 1
-                        if line.endswith(":") and ": " not in line:
-                            nested = child_indent(index, item_indent)
-                            if nested is None:
-                                mapping[line[:-1]] = None
-                            else:
-                                mapping[line[:-1]], index = parse_block(index, nested)
-                        elif ": " in line:
-                            key, value = line.split(":", 1)
-                            mapping[key.strip()] = parse_value(value)
-                        else:
-                            break
-                    items.append(mapping)
-                else:
-                    items.append(parse_value(rest))
-            return items, index
-        mapping = {}
-        while index < len(rows) and rows[index][0] == indent and not rows[index][1].startswith("- "):
-            line = rows[index][1]
-            index += 1
-            if line.endswith(":") and ": " not in line:
-                nested = child_indent(index, indent)
-                if nested is None:
-                    mapping[line[:-1]] = None
-                else:
-                    mapping[line[:-1]], index = parse_block(index, nested)
-            elif ": " in line:
-                key, value = line.split(":", 1)
-                mapping[key.strip()] = parse_value(value)
-            else:
-                break
-        return mapping, index
-
-    if not rows:
-        return {}
-    doc, _ = parse_block(0, rows[0][0])
+def load_cfg(text):
+    doc = yaml.safe_load(text) or {}
     return doc if isinstance(doc, dict) else {}
 
 def scrape_jobs(cfg):
@@ -518,7 +438,7 @@ def scrape_jobs(cfg):
         groups = []
         for static in job.get("static_configs") or []:
             labels = tuple(sorted((str(key), str(value)) for key, value in (static.get("labels") or {}).items()))
-            groups.append((tuple(static.get("targets") or []), labels))
+            groups.append((tuple(str(target) for target in (static.get("targets") or [])), labels))
         jobs.append((job.get("job_name"), tuple(groups)))
     return jobs
 
@@ -526,16 +446,16 @@ def alerting_targets(cfg):
     targets = []
     for manager in ((cfg.get("alerting") or {}).get("alertmanagers") or []):
         for static in manager.get("static_configs") or []:
-            targets.extend(static.get("targets") or [])
+            targets.extend(str(target) for target in (static.get("targets") or []))
     return targets
 
-runtime_cfg = parse_yaml(Path(sys.argv[1]).read_text(encoding="utf-8"))
+runtime_cfg = load_cfg(Path(sys.argv[1]).read_text(encoding="utf-8"))
 raw = sys.argv[2]
 try:
     loaded_text = str(json.loads(raw).get("data", {}).get("yaml") or "")
 except json.JSONDecodeError:
     loaded_text = raw
-loaded_cfg = parse_yaml(loaded_text)
+loaded_cfg = load_cfg(loaded_text)
 matched = scrape_jobs(runtime_cfg) == scrape_jobs(loaded_cfg)
 if "rule_files" in runtime_cfg:
     matched = matched and list(runtime_cfg.get("rule_files") or []) == list(loaded_cfg.get("rule_files") or [])
