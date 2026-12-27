@@ -10,7 +10,6 @@ truth lives, and which gaps are intentional.
 ## Start Here
 
 - [Overview](docs/overview.md) gives the operating model.
-- [Source Of Truth](docs/source-of-truth.md) maps current truth by engineering domain.
 - [Services](services/index.md) is generated from the existing service catalog
   with one wrapper page per running service.
 - [Authentication And Identity](docs/authentication.md) explains the shared

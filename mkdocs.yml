@@ -33,7 +33,6 @@ nav:
   - Start Here:
       - Home: index.md
       - Overview: docs/overview.md
-      - Source Of Truth: docs/source-of-truth.md
       - How To Navigate: docs/how-to-navigate.md
       - Docs Site: docs/docs-site.md
       - Service API Conventions: docs/service-api-conventions.md

@@ -85,10 +85,11 @@ one grouped Home Assistant phone alert when the Mac stack is broadly down.
 
 The deploy workflow runs `scripts/ensure-macmini-node-exporter` before starting
 the Compose stack. That script installs Homebrew `node_exporter`, writes
-`--web.listen-address=127.0.0.1:9100`, excludes `/Volumes` from the filesystem
-collector (so a Time Machine SMB mount cannot stall scrapes past the 10s
-timeout), disables the thermal collector, restarts the brew service, and
-verifies the `/metrics` endpoint. Prometheus scrapes it from inside Docker
+`--web.listen-address=127.0.0.1:9100`, excludes `/dev` and every `/Volumes`
+mount except `MaclabData` (so a Time Machine SMB mount cannot stall scrapes
+past the 10s timeout, while the SSD still exports `node_filesystem_*`),
+disables the thermal collector, restarts the brew service, and verifies the
+`/metrics` endpoint. Prometheus scrapes node_exporter from inside Docker
 through `host.docker.internal:9100`. OrbStack maps that name to the host
 loopback; the process itself stays bound to `127.0.0.1`.
 

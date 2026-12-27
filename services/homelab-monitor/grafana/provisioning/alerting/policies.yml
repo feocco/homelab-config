@@ -11,6 +11,13 @@ policies:
     group_interval: 10m
     repeat_interval: 4h
     routes:
+      # The 80 percent root warning fires at the current 81.5 percent reading.
+      # Send it to the investigator. It has no investigate label, so the phone
+      # fallback does not match it and the parent phone receiver does not run.
+      - receiver: homelab-investigate
+        matchers:
+          - rule_uid = homelab_root_disk_warn
+        continue: false
       # Availability alerts are investigated before the phone rings. The
       # fallback waits 10 minutes and pages only if that notification never
       # claimed the episode. continue on the first route reaches the fallback,
