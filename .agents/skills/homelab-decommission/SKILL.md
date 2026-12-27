@@ -25,3 +25,9 @@ or live API was not reachable. It does not mean the surface is gone.
 
 The tool also lists unchecked surfaces when leftovers remain, so one run
 shows the full picture. Leftovers still exit 1 in that case.
+
+Backup copies are read from the runtime homelab-backup compose `/app/data`
+bind, resolved the same way deploy resolves it. A leftover
+`services/homelab-backup/data` dir is a separate surface when it still
+exists. A missing or unreadable declared path is unchecked, so `--verify`
+exits 2.

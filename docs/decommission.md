@@ -18,9 +18,13 @@ you pass `--apply`.
 
 2. Read the table. Each row is one surface, what the tool found, and the
    action it would take. `unchecked` means the path or live API was not
-   reachable from this machine. A missing runtime root, backup data dir,
-   host home, or box-secrets root is `unchecked`. `none` means the path was
-   checked and empty. Do not treat `unchecked` as gone.
+   reachable from this machine. A missing runtime root, declared backup
+   data dir, host home, or box-secrets root is `unchecked`. `none` means
+   the path was checked and empty. Do not treat `unchecked` as gone.
+   Backup copies come from the host-side `/app/data` bind in the runtime
+   `services/homelab-backup` compose file, resolved the same way deploy
+   resolves it. If `services/homelab-backup/data` still exists at a
+   different path, that leftover dir is a separate surface.
 
 3. Take a backup directory the tool can write. `--apply` refuses unless that
    backup exists, its size and checksum are recorded, and a restore smoke
@@ -69,7 +73,9 @@ it:
 - deploy workflow choices and Actions secret names
 - host overlay key names (never values) and box secret files
 - runtime dirs, deploy state, image history, named volumes, containers,
-  local images, dangling images, and homelab-backup copies
+  local images, dangling images, and homelab-backup copies from the
+  runtime compose `/app/data` bind, plus a leftover
+  `services/homelab-backup/data` dir when that path still exists
 - GHCR package. A token without `read:packages` is `unchecked`
 - app repo state, open PRs, other-repo hits from a paged code search, Home
   Assistant entities from `/api/states`, and developer checkouts under

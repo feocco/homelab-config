@@ -455,24 +455,204 @@ def find_path(ctx: Context, row: dict[str, Any]) -> list[Finding]:
     return finish(findings, row)
 
 
-def find_backup_copies(ctx: Context, row: dict[str, Any]) -> list[Finding]:
-    data = ctx.runtime / "services/homelab-backup/data"
+COMPOSE_NAMES = ("docker-compose.yml", "compose.yml", "docker-compose.yaml", "compose.yaml")
+ENV_INTERP = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def backup_service_dir(ctx: Context) -> Path:
+    return ctx.runtime / "services/homelab-backup"
+
+
+def backup_compose_file(ctx: Context) -> Path | None:
+    service_dir = backup_service_dir(ctx)
+    for name in COMPOSE_NAMES:
+        path = service_dir / name
+        if path.is_file():
+            return path
+    return None
+
+
+def load_compose_env(service_dir: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    dotenv = service_dir / ".env"
+    if not dotenv.is_file():
+        return env
+    try:
+        lines = dotenv.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return env
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key and key not in env:
+            env[key] = value.strip().strip("\"'")
+    return env
+
+
+def interpolate_compose(value: str, env: dict[str, str]) -> str:
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1) or match.group(3)
+        default = match.group(2)
+        if name in env:
+            return env[name]
+        return default if default is not None else match.group(0)
+
+    return ENV_INTERP.sub(replace, value)
+
+
+def strip_compose_quotes(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        return value[1:-1]
+    return value
+
+
+def split_short_volume(entry: str) -> tuple[str, str] | None:
+    text = strip_compose_quotes(entry.split(" #", 1)[0].strip())
+    if not text or text.startswith("type:"):
+        return None
+    depth = 0
+    parts: list[str] = []
+    start = 0
+    for index, char in enumerate(text):
+        if char == "{":
+            depth += 1
+        elif char == "}" and depth:
+            depth -= 1
+        elif char == ":" and depth == 0:
+            parts.append(text[start:index])
+            start = index + 1
+            if len(parts) == 2:
+                break
+    if not parts:
+        return None
+    source = parts[0]
+    target = (parts[1] if len(parts) > 1 else text[start:]).split(":", 1)[0]
+    return (source, target) if source and target else None
+
+
+def compose_app_data_source(compose: Path) -> str | None:
+    in_volumes = False
+    volumes_indent = 0
+    long_source = ""
+    long_target = ""
+    for raw in compose.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        if stripped == "volumes:":
+            in_volumes = True
+            volumes_indent = indent
+            long_source = long_target = ""
+            continue
+        if in_volumes and indent <= volumes_indent and stripped.endswith(":"):
+            in_volumes = False
+        if not in_volumes:
+            continue
+        if stripped.startswith("- "):
+            if long_target == "/app/data" and long_source:
+                return long_source
+            long_source = long_target = ""
+            item = stripped[2:].strip()
+            if item.startswith("source:"):
+                long_source = strip_compose_quotes(item.split(":", 1)[1])
+                continue
+            if item.startswith("target:"):
+                long_target = strip_compose_quotes(item.split(":", 1)[1])
+                continue
+            parsed = split_short_volume(item)
+            if parsed and parsed[1] == "/app/data":
+                return parsed[0]
+            continue
+        if stripped.startswith("source:"):
+            long_source = strip_compose_quotes(stripped.split(":", 1)[1])
+        elif stripped.startswith("target:"):
+            long_target = strip_compose_quotes(stripped.split(":", 1)[1])
+        if long_target == "/app/data" and long_source:
+            return long_source
+    if long_target == "/app/data" and long_source:
+        return long_source
+    return None
+
+
+def resolve_backup_bind(ctx: Context) -> tuple[Path | None, str]:
+    compose = backup_compose_file(ctx)
+    if compose is None:
+        return None, f"runtime compose missing: {backup_service_dir(ctx)}"
+    try:
+        source = compose_app_data_source(compose)
+    except OSError as exc:
+        return None, f"runtime compose unreadable: {compose} ({exc.__class__.__name__})"
+    if not source:
+        return None, f"compose has no /app/data bind: {compose}"
+    resolved = interpolate_compose(source, load_compose_env(compose.parent))
+    path = Path(resolved)
+    if not path.is_absolute():
+        path = compose.parent / path
+    return path, ""
+
+
+def leftover_backup_dir(ctx: Context) -> Path:
+    return backup_service_dir(ctx) / "data"
+
+
+def scan_backup_dir(ctx: Context, row_name: str, data: Path) -> list[Finding]:
     findings: list[Finding] = []
-    if not data.is_dir():
-        return unchecked(row, f"backup data dir missing: {data}")
-    for path in data.iterdir():
+    try:
+        children = list(data.iterdir())
+    except OSError as exc:
+        return [Finding(row_name, f"backup data dir unreadable: {data} ({exc.__class__.__name__})", "unchecked", False)]
+    for path in children:
         if related_child(path.name, ctx.related):
-            add(findings, row["name"], str(path), "remove")
+            add(findings, row_name, str(path), "remove")
     state = data / "state.json"
     try:
         payload = json.loads(state.read_text(encoding="utf-8")) if state.is_file() else {}
-    except json.JSONDecodeError:
+    except (OSError, json.JSONDecodeError):
         payload = {}
     if isinstance(payload, dict):
         for key in payload:
             if any(name in str(key) for name in ctx.related):
-                add(findings, row["name"], f"{state}: key {key}", "remove")
-    return finish(findings, row)
+                add(findings, row_name, f"{state}: key {key}", "remove")
+    if not findings:
+        add(findings, row_name, "none", "none", leftover=False)
+    return findings
+
+
+def find_backup_copies(ctx: Context, row: dict[str, Any]) -> list[Finding]:
+    declared, reason = resolve_backup_bind(ctx)
+    findings: list[Finding] = []
+    if declared is None:
+        findings.extend(unchecked(row, reason))
+    elif not declared.exists():
+        findings.extend(unchecked(row, f"backup data dir missing: {declared}"))
+    elif not declared.is_dir():
+        findings.extend(unchecked(row, f"backup data dir unreadable: {declared}"))
+    else:
+        findings.extend(scan_backup_dir(ctx, row["name"], declared))
+    legacy = leftover_backup_dir(ctx)
+    if legacy.exists() and (declared is None or legacy.resolve() != declared.resolve()):
+        if not legacy.is_dir():
+            findings.append(Finding("backup-copies-legacy", f"backup data dir unreadable: {legacy}", "unchecked", False))
+        else:
+            findings.extend(scan_backup_dir(ctx, "backup-copies-legacy", legacy))
+    return findings
+
+
+def backup_state_files(ctx: Context) -> list[Path]:
+    paths: list[Path] = []
+    declared, _reason = resolve_backup_bind(ctx)
+    if declared is not None:
+        paths.append(declared / "state.json")
+    legacy = leftover_backup_dir(ctx) / "state.json"
+    if declared is None or legacy.parent.resolve() != declared.resolve():
+        paths.append(legacy)
+    return paths
 
 
 def find_dangling_images(ctx: Context, docker: str) -> list[str]:
@@ -714,7 +894,7 @@ def inventory(ctx: Context) -> list[Finding]:
     findings: list[Finding] = []
     for row in SURFACES:
         if row.get("needs") == "runtime" and not ctx.runtime.is_dir():
-            detail = f"backup data dir missing: {ctx.runtime / 'services/homelab-backup/data'}" if row["name"] == "backup-copies" else f"runtime root missing: {ctx.runtime}"
+            detail = f"runtime compose missing: {ctx.runtime / 'services/homelab-backup'}" if row["name"] == "backup-copies" else f"runtime root missing: {ctx.runtime}"
             findings.extend(unchecked(row, detail))
         else:
             findings.extend(FINDERS[row["find"]](ctx, row))
@@ -1011,7 +1191,7 @@ def apply(ctx: Context) -> None:
             manifest.write_text(existing.rstrip() + f"\n  {ctx.service}:\n    mode: keep-data\n    backup: {ctx.archive_to or ctx.backup_dir}\n    sha256: {record['sha256']}\n    size: {record['size']}\n\n")
     for finding in findings:
         path = found_path(ctx, finding.found) if finding.leftover and finding.action in {"remove", "archive"} else None
-        if path is None or (finding.surface == "backup-copies" and path.name == "state.json"):
+        if path is None or (finding.surface in {"backup-copies", "backup-copies-legacy"} and path.name == "state.json"):
             continue
         if finding.surface == "runtime-dir" and ctx.keep_data and ctx.archive_to and path.is_dir():
             dest = ctx.archive_to / path.name
@@ -1025,16 +1205,16 @@ def apply(ctx: Context) -> None:
         if path.is_file() and path.suffix in {".yml", ".yaml", ".md", ".json"} and "services" in path.parts and not related_child(path.parent.name, ctx.related):
             continue
         shutil.rmtree(path) if path.is_dir() else path.unlink(missing_ok=True)
-    state = ctx.runtime / "services/homelab-backup/data/state.json"
-    if state.is_file():
-        try:
-            payload = json.loads(state.read_text())
-        except json.JSONDecodeError:
-            payload = None
-        if isinstance(payload, dict):
-            updated = {key: value for key, value in payload.items() if not any(name in str(key) for name in ctx.related)}
-            if updated != payload:
-                state.write_text(json.dumps(updated) + "\n")
+    for state in backup_state_files(ctx):
+        if state.is_file():
+            try:
+                payload = json.loads(state.read_text())
+            except json.JSONDecodeError:
+                payload = None
+            if isinstance(payload, dict):
+                updated = {key: value for key, value in payload.items() if not any(name in str(key) for name in ctx.related)}
+                if updated != payload:
+                    state.write_text(json.dumps(updated) + "\n")
     runtime_sre = ctx.runtime / "services/homelab-sre-agent/config/services.yaml"
     repo_sre = ctx.repo / "services/homelab-sre-agent/config/services.yaml"
     if runtime_sre.is_file() and repo_sre.is_file() and runtime_sre.resolve() != repo_sre.resolve():

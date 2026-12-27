@@ -81,6 +81,10 @@ def seed(root: Path) -> dict[str, Path]:
 
     write(runtime / "services" / SERVICE / "data" / "state.txt", "keep-me\n")
     (runtime / "services" / "homelab-backup" / "data").mkdir(parents=True, exist_ok=True)
+    write(
+        runtime / "services" / "homelab-backup" / "docker-compose.yml",
+        "services:\n  homelab-backup:\n    volumes:\n      - ./data:/app/data\n",
+    )
     write(runtime / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml",
           (repo / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml").read_text())
     write(overlay / "macmini" / f"{SERVICE}.env", "DEMO_SVC_TOKEN=not-a-real-secret\n")
@@ -377,6 +381,78 @@ def main() -> int:
             "missing backup data dir is not none",
             no_backup_plan,
         )
+
+        def write_backup_compose(paths: dict[str, Path], source: str) -> None:
+            write(
+                paths["runtime"] / "services" / "homelab-backup" / "docker-compose.yml",
+                f"services:\n  homelab-backup:\n    volumes:\n      - {source}:/app/data\n",
+            )
+
+        def clear_verify_leftovers(paths: dict[str, Path]) -> None:
+            write(paths["live"] / "prometheus-loaded.yml", "scrape_configs: []\n")
+            write(paths["live"] / "grafana-rules.json", "[]\n")
+            write(paths["repo"] / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml", "scrape_configs: []\n")
+            write(paths["runtime"] / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml", "scrape_configs: []\n")
+            write(paths["repo"] / "services" / "authentik" / "blueprints" / "70-oidc-apps.yaml", "entries: []\n")
+            write(paths["repo"] / "services" / "authentik" / "oidc-apps.yaml", "apps: []\n")
+            write(paths["repo"] / "services" / "homepage" / "manual-links.yaml", "links: []\n")
+            (paths["overlay"] / "macmini" / f"{SERVICE}.env").unlink(missing_ok=True)
+
+        ssd = seed(Path(raw) / "ssd-backup")
+        ssd_dir = Path(raw) / "ssd-backup" / "ssd" / "homelab-backup" / "data"
+        ssd_dir.mkdir(parents=True)
+        write_backup_compose(ssd, str(ssd_dir))
+        shutil.rmtree(ssd["runtime"] / "services" / "homelab-backup" / "data")
+        write(ssd_dir / f"{SERVICE}-db" / "dump", "ssd\n")
+        ssd_plan = run([*common(ssd), "--plan"])
+        expect(ssd_plan.returncode == 0, "declared SSD backup plan exits 0", ssd_plan)
+        expect(str(ssd_dir / f"{SERVICE}-db") in ssd_plan.stdout, "plan names the leftover on the declared SSD path", ssd_plan)
+        expect("backup-copies-legacy" not in ssd_plan.stdout, "SSD-only plan does not invent a legacy surface", ssd_plan)
+        ssd_apply = run([*common(ssd), "--apply", "--backup-dir", str(ssd["backup"])])
+        expect(ssd_apply.returncode == 0, "apply removes leftovers from the declared SSD path", ssd_apply)
+        expect(not (ssd_dir / f"{SERVICE}-db").exists(), "apply deleted the SSD backup leftover")
+        clear_verify_leftovers(ssd)
+        ssd_verify = run([*common(ssd), "--verify"])
+        expect(ssd_verify.returncode == 0, "verify exits 0 after the declared SSD path is clean", ssd_verify)
+        expect("verify: zero traces" in ssd_verify.stdout, "clean SSD verify reports zero traces", ssd_verify)
+
+        both = seed(Path(raw) / "both-backup")
+        both_ssd = Path(raw) / "both-backup" / "ssd" / "homelab-backup" / "data"
+        both_ssd.mkdir(parents=True)
+        write_backup_compose(both, str(both_ssd))
+        write(both_ssd / f"{SERVICE}-ssd" / "dump", "ssd\n")
+        write(both["runtime"] / "services" / "homelab-backup" / "data" / f"{SERVICE}-old" / "dump", "old\n")
+        both_plan = run([*common(both), "--plan"])
+        expect(both_plan.returncode == 0, "both backup paths plan exits 0", both_plan)
+        expect(str(both_ssd / f"{SERVICE}-ssd") in both_plan.stdout, "plan names the leftover on the declared path", both_plan)
+        expect("backup-copies-legacy" in both_plan.stdout, "plan reports the leftover ./data dir as a separate surface", both_plan)
+        expect(str(both["runtime"] / "services" / "homelab-backup" / "data" / f"{SERVICE}-old") in both_plan.stdout,
+               "plan names the leftover on the old ./data path", both_plan)
+        both_verify = run([*common(both), "--verify"])
+        expect(both_verify.returncode == 1, "verify exits 1 while leftovers remain on either backup path", both_verify)
+        expect(f"{SERVICE}-ssd" in both_verify.stderr and f"{SERVICE}-old" in both_verify.stderr,
+               "verify names leftovers from both backup paths", both_verify)
+        both_apply = run([*common(both), "--apply", "--backup-dir", str(both["backup"])])
+        expect(both_apply.returncode == 0, "apply removes leftovers from both backup paths", both_apply)
+        expect(not (both_ssd / f"{SERVICE}-ssd").exists(), "apply deleted the declared-path leftover")
+        expect(not (both["runtime"] / "services" / "homelab-backup" / "data" / f"{SERVICE}-old").exists(),
+               "apply deleted the legacy ./data leftover")
+
+        missing_declared = seed(Path(raw) / "missing-declared")
+        missing_ssd = Path(raw) / "missing-declared" / "ssd" / "homelab-backup" / "data"
+        write_backup_compose(missing_declared, str(missing_ssd))
+        shutil.rmtree(missing_declared["runtime"] / "services" / "homelab-backup" / "data")
+        missing_apply = run([*common(missing_declared), "--apply", "--backup-dir", str(missing_declared["backup"])])
+        expect(missing_apply.returncode == 0, "apply clears fixture leftovers before missing-path verify", missing_apply)
+        clear_verify_leftovers(missing_declared)
+        missing_verify = run([*common(missing_declared), "--verify"])
+        expect(missing_verify.returncode == 2, "verify exits 2 when the declared backup path is missing", missing_verify)
+        expect("verify: incomplete" in missing_verify.stdout, "missing declared path says the result is incomplete", missing_verify)
+        expect("backup-copies:" in missing_verify.stdout and str(missing_ssd) in missing_verify.stdout,
+               "incomplete stdout names the missing declared path", missing_verify)
+        expect("backup-copies:" in missing_verify.stderr and str(missing_ssd) in missing_verify.stderr,
+               "verify lists the missing declared path with the reason", missing_verify)
+        expect("zero traces" not in missing_verify.stdout, "missing declared path is not reported as a pass", missing_verify)
 
         history = seed(Path(raw) / "history")
         write(history["live"] / "code-search.json", json.dumps([
