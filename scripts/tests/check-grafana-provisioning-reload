@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""A deploy of homelab-monitor restarts Grafana only when its provisioning files changed.
+"""A deploy restarts Grafana when provisioning files changed.
 
 Grafana reads provisioning (alert rules, contact points, policies) at startup, and the
-files are bind mounts, so a changed rule file does not recreate the container. This runs
-the real scripts/homelab-deploy against stub docker tools and checks the compose calls.
+files are bind mounts, so a changed rule file does not recreate the container. Reload
+runs even when the deploy did not name homelab-monitor. This runs the real
+scripts/homelab-deploy against stub docker tools and checks the compose calls.
 """
 
 from __future__ import annotations
@@ -49,7 +50,10 @@ class Fixture:
             (prom / "prometheus.yml").write_text("scrape_configs: []\n")
         self.write_tool("docker-compose", '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$COMPOSE_LOG"\n'
                         'if [ "$1" = restart ] && [ -n "${RESTART_FAIL:-}" ]; then exit 1; fi\nexit 0\n')
-        self.write_tool("docker", '#!/usr/bin/env bash\ncase "$1" in ps) echo "CONTAINER ID";; esac\nexit 0\n')
+        self.write_tool(
+            "docker",
+            '#!/usr/bin/env bash\ncase "$1" in ps) printf "%s\\n" homelab-monitor-grafana homelab-monitor-prometheus;; esac\nexit 0\n',
+        )
         prom_file = self.service_dir / "prometheus" / "prometheus.yml"
         self.write_tool(
             "curl",
@@ -139,7 +143,29 @@ def main() -> int:
         other = Fixture(root / "other", service="demo")
         result = other.deploy()
         expect(result.returncode == 0 and other.restarts == 0, "another service never restarts Grafana", result)
-    print("PASS: homelab-monitor deploys restart Grafana only when provisioning changed")
+
+        both = Fixture(root / "both", service="demo")
+        monitor_dir = both.runtime / "services" / "homelab-monitor"
+        monitor_rules = monitor_dir / "grafana" / "provisioning" / "alerting" / "rules.yml"
+        monitor_rules.parent.mkdir(parents=True)
+        (monitor_dir / "docker-compose.yml").write_text(
+            "services:\n  grafana:\n    image: example.invalid/grafana:1\n"
+        )
+        monitor_rules.write_text("groups: []\n")
+        (both.repo / "hosts" / "macmini" / "services.yaml").write_text(
+            f"host:\n  name: macmini\n  deploy_base_dir: {both.runtime}\n\n"
+            "services:\n"
+            "  demo:\n    path: services/demo\n    enabled: true\n"
+            "  homelab-monitor:\n    path: services/homelab-monitor\n    enabled: true\n"
+        )
+        result = both.deploy()
+        expect(result.returncode == 0 and both.restarts == 1,
+               "another service restarts Grafana when provisioning has no loaded record", result)
+        monitor_rules.write_text("groups:\n  - name: delete-rules\n")
+        result = both.deploy()
+        expect(result.returncode == 0 and both.restarts == 2,
+               "another service restarts Grafana when provisioning changed", result)
+    print("PASS: deploys restart Grafana when provisioning changed")
     return 0
 
 

@@ -76,10 +76,21 @@ tool against a service that is still in use is a major change.
 `--remove-dev-checkouts` deletes developer checkouts. Without that flag,
 `--plan` only reports them.
 
-`docs/verification-gaps.md` keeps the Streaming Sessions retirement row as
-verification history. Regression tests that assert the retired hostname is
-gone stay. `hosts/macmini/retired-services.yaml` keeps the stack names so
-deploy can still compose-down leftovers.
+These git mentions stay on purpose:
+
+- `hosts/macmini/retired-services.yaml` keeps the Streaming Sessions stack
+  names so deploy can still compose-down leftovers. `--verify` treats that
+  file as the intended record.
+- `docs/verification-gaps.md` keeps the Streaming Sessions retirement row as
+  verification history.
+- Regression tests keep the retired names so a later change cannot bring the
+  hostname, docs page, Homepage tile, or leftover stacks back:
+  `scripts/tests/check-caddy-routes`, `scripts/tests/check-docs-site`,
+  `scripts/tests/check-homepage-catalog`, and
+  `scripts/tests/check-stop-removed-services`.
+- `feocco/homelab-changelog`, deploy-gate logs, and the incident-worker
+  absence test stay as history in those other repos. `--plan` reports them
+  as a handoff. `--apply` does not edit other repos.
 
 ## Why deploy reloads Prometheus and deletes Grafana rules
 

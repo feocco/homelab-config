@@ -359,7 +359,7 @@ reload_grafana_if_provisioning_changed() {
     return 0
   fi
   echo "Grafana provisioning changed; restarting homelab-monitor-grafana to load it."
-  if ! compose restart grafana; then
+  if ! (cd "${service_dir}" && compose restart grafana); then
     echo "Could not restart homelab-monitor-grafana; Grafana still runs the old provisioning." >&2
     return 1
   fi
@@ -460,9 +460,15 @@ reload_prometheus_if_config_changed() {
   printf '%s\n' "${current}" > "${stamp}"
 }
 
+monitor_container_running() {
+  local name="$1"
+  docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "${name}"
+}
+
 reload_prometheus_after_runtime_sync() {
   [[ "${DRY_RUN}" == "true" ]] && return 0
   enabled_service_names | grep -qx homelab-monitor || return 0
+  monitor_container_running homelab-monitor-prometheus || return 0
   local service_dir="${DEPLOY_BASE_DIR}/services/homelab-monitor"
   reload_prometheus_if_config_changed "${service_dir}" || exit 1
 }
@@ -470,6 +476,7 @@ reload_prometheus_after_runtime_sync() {
 reload_grafana_after_runtime_sync() {
   [[ "${DRY_RUN}" == "true" ]] && return 0
   enabled_service_names | grep -qx homelab-monitor || return 0
+  monitor_container_running homelab-monitor-grafana || return 0
   local service_dir="${DEPLOY_BASE_DIR}/services/homelab-monitor"
   reload_grafana_if_provisioning_changed "${service_dir}" || exit 1
 }

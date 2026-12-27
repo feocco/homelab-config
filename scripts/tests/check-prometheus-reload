@@ -41,7 +41,10 @@ class Fixture:
         self.prom.write_text("scrape_configs: []\n")
         self.loaded.write_text("scrape_configs: []\n")
         self.write_tool("docker-compose", '#!/usr/bin/env bash\nexit 0\n')
-        self.write_tool("docker", '#!/usr/bin/env bash\ncase "$1" in ps) echo "CONTAINER ID";; esac\nexit 0\n')
+        self.write_tool(
+            "docker",
+            '#!/usr/bin/env bash\ncase "$1" in ps) printf "%s\\n" homelab-monitor-prometheus;; esac\nexit 0\n',
+        )
         self.write_tool(
             "curl",
             "#!/usr/bin/env python3\n"
@@ -144,7 +147,38 @@ def main() -> int:
         fx.loaded.write_text("scrape_configs:\n  - job_name: drifted\n")
         result = fx.deploy()
         expect(result.returncode != 0, "loaded config that drifted from the runtime file fails the deploy", result)
-    print("PASS: homelab-monitor deploys reload Prometheus when scrape config changed")
+
+        other_root = Path(raw) / "other"
+        other = Fixture(other_root)
+        demo_dir = other.runtime / "services" / "demo"
+        demo_dir.mkdir(parents=True)
+        (demo_dir / "docker-compose.yml").write_text("services:\n  demo:\n    image: example.invalid/demo:1\n")
+        (other.repo / "hosts" / "macmini" / "services.yaml").write_text(
+            f"host:\n  name: macmini\n  deploy_base_dir: {other.runtime}\n\n"
+            "services:\n"
+            "  demo:\n    path: services/demo\n    enabled: true\n"
+            "  homelab-monitor:\n    path: services/homelab-monitor\n    enabled: true\n"
+        )
+        other.prom.write_text("scrape_configs:\n  - job_name: leftover\n")
+        other.loaded.write_text("scrape_configs:\n  - job_name: leftover\n")
+        subprocess.run(["git", "-C", str(other.repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(other.repo), "commit", "-q", "--allow-empty", "-m", "other"], check=True)
+        environment = {k: v for k, v in os.environ.items() if k not in ("GITHUB_REF_NAME", "DOCKER_SOCKET_GID")}
+        environment.update(
+            PATH=f"{other.bin}:{os.environ['PATH']}",
+            CURL_LOG=str(other.log),
+            LOADED_PROM=str(other.loaded),
+            RUNTIME_PROM=str(other.prom),
+            HOMELAB_CONFIG_DIR=str(other.repo),
+        )
+        result = subprocess.run(
+            [str(other.repo / "scripts" / "homelab-deploy"), "--host", "macmini", "demo",
+             "--deploy-base-dir", str(other.runtime)],
+            text=True, capture_output=True, env=environment, check=False,
+        )
+        expect(result.returncode == 0 and other.reloads == 1,
+               "another service reloads Prometheus when scrape config has no loaded record", result)
+    print("PASS: deploys reload Prometheus when scrape config changed")
     return 0
 
 

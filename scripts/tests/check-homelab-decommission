@@ -200,6 +200,8 @@ def main() -> int:
         write(extra["runtime"] / "services" / "homelab-backup" / "data" / f"{SERVICE}-db" / "dump", "x\n")
         write(extra["runtime"] / "services" / "homelab-backup" / "data" / "state.json",
               json.dumps({f"{SERVICE}-db": {"ok": True}, "other": {}}) + "\n")
+        write(extra["runtime"] / "services" / "homepage" / "config" / "services.yaml",
+              "services:\n  Demo:\n    href: https://demo-svc.home.feocco.com\n")
         write(extra["runtime"] / "services" / "homelab-sre-agent" / "config" / "services.yaml",
               "services:\n  demo-svc:\n    sre:\n      enabled: true\n")
         write(extra["repo"] / "services" / "homelab-sre-agent" / "config" / "services.yaml",
@@ -208,7 +210,7 @@ def main() -> int:
             "containers": ["demo-svc-api"],
             "volumes": ["demo-svc_data"],
             "images": ["ghcr.io/feocco/demo-svc:latest"],
-            "dangling": ["sha256:demo-svc-dangling"],
+            "dangling": ["sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
         }))
         write(extra["live"] / "dev-checkouts.json", json.dumps([str(Path(raw) / "Documents" / SERVICE)]))
         write(Path(raw) / "Documents" / SERVICE / "README.md", "dev\n")
@@ -216,9 +218,11 @@ def main() -> int:
         expect(extra_plan.returncode == 0, "extended plan exits 0", extra_plan)
         for surface in (
             "deploy-state", "image-history", "dangling-images", "backup-copies",
-            "sre-runtime", "developer-checkouts",
+            "sre-runtime", "homepage-runtime", "developer-checkouts",
         ):
             expect(surface in extra_plan.stdout, f"plan names surface {surface}", extra_plan)
+        expect("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" in extra_plan.stdout,
+               "plan names the dangling image id", extra_plan)
         expect("retired-services.yaml" in extra_plan.stdout and "keep" in extra_plan.stdout,
                "plan keeps the retired-services deploy control", extra_plan)
         extra_verify = run([*common(extra), "--home", str(Path(raw)), "--verify"])
@@ -233,7 +237,21 @@ def main() -> int:
         expect(not (extra["runtime"] / "services" / f"{SERVICE}-kafka").exists(), "apply removes related runtime dir")
         expect(not (extra["runtime"] / ".homelab-deploy-state" / "macmini" / f"{SERVICE}.json").exists(),
                "apply removes deploy state")
+        expect(not (extra["runtime"] / ".homelab-deploy-state" / "macmini" / "image-history" / f"{SERVICE}.json").exists(),
+               "apply removes image history")
+        expect(not (extra["runtime"] / "services" / "homelab-backup" / "data" / f"{SERVICE}-db").exists(),
+               "apply removes backup copies")
+        backup_state = json.loads((extra["runtime"] / "services" / "homelab-backup" / "data" / "state.json").read_text())
+        expect(f"{SERVICE}-db" not in backup_state and "other" in backup_state, "apply drops backup state keys")
+        expect("demo-svc" not in (extra["runtime"] / "services" / "homelab-sre-agent" / "config" / "services.yaml").read_text(),
+               "apply refreshes the runtime SRE catalog")
         expect((Path(raw) / "Documents" / SERVICE).is_dir(), "apply leaves developer checkout without the flag")
+        flagged = run([
+            *common(extra), "--home", str(Path(raw)), "--apply", "--backup-dir", str(extra["backup"]),
+            "--remove-dev-checkouts",
+        ])
+        expect(flagged.returncode == 0, "apply with --remove-dev-checkouts succeeds", flagged)
+        expect(not (Path(raw) / "Documents" / SERVICE).exists(), "explicit flag removes the developer checkout")
 
         live_refuse = run([SERVICE, "--repo", str(extra["repo"]), "--runtime-dir", str(extra["runtime"]), "--apply",
                            "--backup-dir", str(extra["backup"])])

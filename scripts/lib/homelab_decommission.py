@@ -814,6 +814,8 @@ def inventory_deploy_state(ctx: Context) -> list[Finding]:
     root = ctx.runtime / ".homelab-deploy-state"
     if root.is_dir():
         for path in walk_files(root):
+            if "image-history" in path.parts:
+                continue
             if any(path.name.startswith(name) for name in ctx.related):
                 add(findings, "deploy-state", str(path), "remove")
     if not findings:
@@ -875,7 +877,11 @@ def inventory_docker_kind(ctx: Context, surface: str, key: str) -> list[Finding]
     if payload is None:
         add(findings, surface, "docker not reachable", "unchecked", leftover=False)
         return findings
-    hits = [item for item in payload.get(key) or [] if any(name in item for name in ctx.related)]
+    items = [str(item) for item in payload.get(key) or []]
+    if key == "dangling":
+        hits = items
+    else:
+        hits = [item for item in items if any(name in item for name in ctx.related)]
     for item in hits:
         add(findings, surface, item, "remove")
     if not findings:
@@ -1506,9 +1512,7 @@ def apply_fixture_live(ctx: Context) -> None:
         payload = json.loads(docker_path.read_text(encoding="utf-8"))
         for key in ("containers", "volumes", "images"):
             payload[key] = [item for item in payload.get(key) or [] if not any(name in str(item) for name in ctx.related)]
-        payload["dangling"] = [
-            item for item in payload.get("dangling") or [] if not any(name in str(item) for name in ctx.related)
-        ]
+        payload["dangling"] = []
         docker_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     dns_path = ctx.live_dir / "dns.json"
     if dns_path.is_file():
@@ -1693,7 +1697,13 @@ def apply_runtime_leftovers(ctx: Context) -> None:
         if docker:
             for image_id in payload.get("dangling") or []:
                 subprocess.run([docker, "rmi", "-f", image_id], check=False)
-            subprocess.run([docker, "compose", "-p", "homepage", "up", "-d", "--force-recreate", "--remove-orphans"], check=False)
+            homepage_dir = ctx.runtime / "services" / "homepage"
+            if homepage_dir.is_dir():
+                subprocess.run(
+                    [docker, "compose", "up", "-d", "--force-recreate", "--remove-orphans"],
+                    cwd=str(homepage_dir),
+                    check=False,
+                )
 
 
 def apply_live(ctx: Context) -> None:
