@@ -227,9 +227,19 @@ if [[ "${fail}" -eq 0 ]]; then
 fi
 
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-  img="public.ecr.aws/docker/library/busybox:1.36"
+  # Local throwaway image: stop-removed tears stacks down by compose project
+  # label after the compose file is gone. Created containers are enough for
+  # that proof, so the fixture never pulls from a registry.
+  img="homelab-config-stop-removed-fixture:local"
   if ! docker image inspect "${img}" >/dev/null 2>&1; then
-    docker pull "${img}" >/dev/null
+    empty_tar="${tmp}/empty-rootfs.tar"
+    python3 - "${empty_tar}" <<'PY'
+import tarfile
+import sys
+with tarfile.open(sys.argv[1], "w"):
+    pass
+PY
+    docker import --change 'CMD ["/nonexistent"]' "${empty_tar}" "${img}" >/dev/null
   fi
   start_stack() {
     local project="$1"
@@ -242,21 +252,22 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && docker co
         cat <<EOF
   ${name}:
     image: ${img}
+    pull_policy: never
     container_name: ${name}
-    command: ["sleep", "3600"]
 EOF
       done
     } > "${dir}/docker-compose.yml"
-    (cd "${dir}" && docker compose -p "${project}" up -d >/dev/null)
+    if ! (cd "${dir}" && docker compose -p "${project}" create >/dev/null); then
+      echo "FAIL docker compose -p ${project} create failed"
+      fail=1
+    fi
     rm -f "${dir}/docker-compose.yml"
   }
   start_stack streaming-sessions streaming-sessions-api streaming-sessions-collector streaming-sessions-materializer
   start_stack streaming-sessions-kafka streaming-sessions-kafka streaming-sessions-kafka-jmx
   start_stack streaming-sessions-postgres streaming-sessions-postgres
 
-  "${DEPLOY}" --host macmini --stop-removed --base-dir "${pruned_repo}" --deploy-base-dir "${pruned_runtime}" >/dev/null
-
-  leftover=""
+  missing=""
   for name in \
     streaming-sessions-api \
     streaming-sessions-collector \
@@ -265,17 +276,37 @@ EOF
     streaming-sessions-kafka-jmx \
     streaming-sessions-postgres
   do
-    if docker inspect "${name}" >/dev/null 2>&1; then
-      leftover="${leftover} ${name}"
+    if ! docker inspect "${name}" >/dev/null 2>&1; then
+      missing="${missing} ${name}"
     fi
   done
-  if [[ -n "${leftover}" ]]; then
-    echo "FAIL stop-removed left containers running after compose prune:${leftover}"
+  if [[ -n "${missing}" ]]; then
+    echo "FAIL live compose-project stop proof missing containers before stop-removed:${missing}"
     fail=1
-    docker rm -f streaming-sessions-api streaming-sessions-collector streaming-sessions-materializer \
-      streaming-sessions-kafka streaming-sessions-kafka-jmx streaming-sessions-postgres >/dev/null 2>&1 || true
   else
-    echo "ok stop-removed compose-downs api, collector, materializer, kafka, kafka-jmx, and postgres after compose prune"
+    "${DEPLOY}" --host macmini --stop-removed --base-dir "${pruned_repo}" --deploy-base-dir "${pruned_runtime}" >/dev/null
+
+    leftover=""
+    for name in \
+      streaming-sessions-api \
+      streaming-sessions-collector \
+      streaming-sessions-materializer \
+      streaming-sessions-kafka \
+      streaming-sessions-kafka-jmx \
+      streaming-sessions-postgres
+    do
+      if docker inspect "${name}" >/dev/null 2>&1; then
+        leftover="${leftover} ${name}"
+      fi
+    done
+    if [[ -n "${leftover}" ]]; then
+      echo "FAIL stop-removed left containers running after compose prune:${leftover}"
+      fail=1
+      docker rm -f streaming-sessions-api streaming-sessions-collector streaming-sessions-materializer \
+        streaming-sessions-kafka streaming-sessions-kafka-jmx streaming-sessions-postgres >/dev/null 2>&1 || true
+    else
+      echo "ok stop-removed compose-downs api, collector, materializer, kafka, kafka-jmx, and postgres after compose prune"
+    fi
   fi
 else
   echo "ok skipped live compose-project stop proof; docker compose is not available"

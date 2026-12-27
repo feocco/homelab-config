@@ -12,6 +12,131 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "homelab-deploy"
 
+CURL_STUB = r'''#!/usr/bin/env python3
+import json, os, pathlib, sys
+
+def default_filled(text):
+    jobs = []
+    job = None
+    group = None
+    mode = None
+    rule_files = []
+    alerting = []
+    section = None
+    for raw in text.splitlines():
+        line = raw.split(" #", 1)[0].rstrip()
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped == "rule_files:":
+            section = "rules"
+            continue
+        if stripped == "alerting:":
+            section = "alerting"
+            continue
+        if stripped == "scrape_configs:" or stripped == "scrape_configs: []":
+            section = "scrape"
+            continue
+        if section == "rules" and stripped.startswith("- "):
+            rule_files.append(stripped[2:].strip().strip("\"'"))
+            continue
+        if stripped.startswith("- job_name:") or stripped.startswith("job_name:"):
+            job = {"job_name": stripped.split(":", 1)[1].strip().strip("\"'"), "groups": []}
+            jobs.append(job)
+            group = None
+            mode = None
+            section = "scrape"
+            continue
+        if stripped in ("targets:", "- targets:") or stripped.startswith("targets:"):
+            group = {"targets": [], "labels": {}}
+            if job is not None:
+                job["groups"].append(group)
+            mode = "alert_targets" if section == "alerting" else "targets"
+            if stripped.startswith("targets: [") or stripped.startswith("- targets: ["):
+                inner = stripped.split("[", 1)[1].rsplit("]", 1)[0]
+                group["targets"] = [item.strip().strip("\"'") for item in inner.split(",") if item.strip()]
+                mode = None
+            continue
+        if stripped == "labels:":
+            mode = "labels"
+            if group is None and job is not None:
+                group = {"targets": [], "labels": {}}
+                job["groups"].append(group)
+            continue
+        if mode == "targets" and stripped.startswith("- "):
+            group["targets"].append(stripped[2:].strip().strip("\"'"))
+            continue
+        if mode == "alert_targets" and stripped.startswith("- "):
+            alerting.append(stripped[2:].strip().strip("\"'"))
+            continue
+        if mode == "labels" and ":" in stripped and not stripped.startswith("- "):
+            key, value = stripped.split(":", 1)
+            group["labels"][key.strip()] = value.strip().strip("\"'")
+            continue
+        if not stripped.startswith("- "):
+            mode = None
+    lines = [
+        "global:",
+        "  scrape_interval: 15s",
+        "  scrape_timeout: 10s",
+        "  evaluation_interval: 15s",
+        "  metric_name_validation_scheme: utf8",
+        "  scrape_native_histograms: false",
+        "  extra_scrape_metrics: false",
+        "runtime:",
+        "  gogc: 75",
+        "otlp:",
+        "  translation_strategy: UnderscoreEscapingWithSuffixes",
+        "storage:",
+        "  tsdb:",
+        "    out_of_order_time_window: 0s",
+    ]
+    if rule_files:
+        lines.append("rule_files:")
+        for path in rule_files:
+            lines.append(f"- {path}")
+    if alerting:
+        lines.extend(["alerting:", "  alertmanagers:", "  - static_configs:", "    - targets:"])
+        for target in alerting:
+            lines.append(f"      - {target}")
+    lines.append("scrape_configs:")
+    if not jobs:
+        lines[-1] = "scrape_configs: []"
+    for job in jobs:
+        lines.append(f"- job_name: {job['job_name']}")
+        lines.append("  honor_timestamps: true")
+        lines.append("  scrape_interval: 15s")
+        lines.append("  scrape_timeout: 10s")
+        lines.append("  metrics_path: /metrics")
+        lines.append("  scheme: http")
+        if job["groups"]:
+            lines.append("  static_configs:")
+            for group in job["groups"]:
+                lines.append("  - targets:")
+                for target in group["targets"]:
+                    lines.append(f"    - {target}")
+                if group["labels"]:
+                    lines.append("    labels:")
+                    for key, value in group["labels"].items():
+                        lines.append(f"      {key}: {value}")
+    return "\n".join(lines) + "\n"
+
+args = " ".join(sys.argv[1:])
+log = pathlib.Path(os.environ["CURL_LOG"])
+log.write_text(log.read_text() + args + "\n" if log.exists() else args + "\n")
+loaded = pathlib.Path(os.environ["LOADED_PROM"])
+runtime = pathlib.Path(os.environ["RUNTIME_PROM"])
+if "/-/reload" in args:
+    if os.environ.get("RELOAD_FAIL"):
+        raise SystemExit(1)
+    loaded.write_text(runtime.read_text())
+    raise SystemExit(0)
+if "/api/v1/status/config" in args:
+    print(json.dumps({"status": "success", "data": {"yaml": default_filled(loaded.read_text())}}))
+    raise SystemExit(0)
+raise SystemExit(0)
+'''
+
 
 class Fixture:
     def __init__(self, root: Path) -> None:
@@ -45,25 +170,7 @@ class Fixture:
             "docker",
             '#!/usr/bin/env bash\ncase "$1" in ps) printf "%s\\n" homelab-monitor-prometheus;; esac\nexit 0\n',
         )
-        self.write_tool(
-            "curl",
-            "#!/usr/bin/env python3\n"
-            "import json, os, pathlib, sys\n"
-            "args = ' '.join(sys.argv[1:])\n"
-            "log = pathlib.Path(os.environ['CURL_LOG'])\n"
-            "log.write_text(log.read_text() + args + '\\n' if log.exists() else args + '\\n')\n"
-            "loaded = pathlib.Path(os.environ['LOADED_PROM'])\n"
-            "runtime = pathlib.Path(os.environ['RUNTIME_PROM'])\n"
-            "if '/-/reload' in args:\n"
-            "    if os.environ.get('RELOAD_FAIL'):\n"
-            "        raise SystemExit(1)\n"
-            "    loaded.write_text(runtime.read_text())\n"
-            "    raise SystemExit(0)\n"
-            "if '/api/v1/status/config' in args:\n"
-            "    print(json.dumps({'status': 'success', 'data': {'yaml': loaded.read_text()}}))\n"
-            "    raise SystemExit(0)\n"
-            "raise SystemExit(0)\n",
-        )
+        self.write_tool("curl", CURL_STUB)
         for args in (["init", "-q", "-b", "main"], ["config", "user.email", "test@example.invalid"],
                      ["config", "user.name", "Prometheus Reload Test"]):
             subprocess.run(["git", "-C", str(self.repo), *args], check=True)
@@ -119,6 +226,16 @@ def expect(condition: bool, label: str, result: subprocess.CompletedProcess[str]
     print(f"prometheus reload: {label}")
 
 
+LABELED = """scrape_configs:
+  - job_name: node-exporter
+    static_configs:
+      - targets:
+          - host.docker.internal:9100
+        labels:
+          host: macmini
+"""
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as raw:
         fx = Fixture(Path(raw) / "monitor")
@@ -130,11 +247,13 @@ def main() -> int:
         expect(result.returncode == 0 and fx.reloads == 1,
                "a deploy with unchanged scrape config does not reload Prometheus", result)
 
-        fx.prom.write_text("scrape_configs:\n  - job_name: leftover\n")
-        fx.loaded.write_text("scrape_configs:\n  - job_name: leftover\n    static_configs:\n      - targets: ['stale']\n")
+        fx.prom.write_text(LABELED)
+        fx.loaded.write_text(
+            "scrape_configs:\n  - job_name: leftover\n    static_configs:\n      - targets: ['stale']\n"
+        )
         result = fx.deploy()
         expect(result.returncode == 0 and fx.reloads == 2 and fx.loaded.read_text() == fx.prom.read_text(),
-               "a changed scrape config reloads Prometheus and loaded config matches the runtime file", result)
+               "default-filled loaded config with the same jobs, targets, and labels passes", result)
 
         fx.prom.write_text("scrape_configs:\n  - job_name: changed-again\n")
         before = fx.stamp.read_text()
@@ -144,9 +263,22 @@ def main() -> int:
         result = fx.deploy()
         expect(result.returncode == 0 and fx.reloads == 4, "the next deploy retries the reload", result)
 
-        fx.loaded.write_text("scrape_configs:\n  - job_name: drifted\n")
+        fx.prom.write_text(LABELED)
+        fx.loaded.write_text(LABELED)
         result = fx.deploy()
-        expect(result.returncode != 0, "loaded config that drifted from the runtime file fails the deploy", result)
+        expect(result.returncode == 0, "reload after labeled scrape config succeeds", result)
+
+        fx.loaded.write_text(LABELED.replace("node-exporter", "other-exporter"))
+        result = fx.deploy()
+        expect(result.returncode != 0, "a different job name fails the deploy", result)
+
+        fx.loaded.write_text(LABELED.replace("host.docker.internal:9100", "host.docker.internal:9101"))
+        result = fx.deploy()
+        expect(result.returncode != 0, "a different static target fails the deploy", result)
+
+        fx.loaded.write_text(LABELED.replace("host: macmini", "host: nasfeo"))
+        result = fx.deploy()
+        expect(result.returncode != 0, "a different static label fails the deploy", result)
 
         other_root = Path(raw) / "other"
         other = Fixture(other_root)
