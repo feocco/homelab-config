@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# hl-ssd-metrics: mounted SSD, missing path, and a same-device fake directory.
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+SCRIPT="${REPO_DIR}/scripts/hl-ssd-metrics"
+RULES="${REPO_DIR}/services/homelab-monitor/grafana/provisioning/alerting/rules.yml"
+DASHBOARD="${REPO_DIR}/services/homelab-monitor/grafana/dashboards/homelab-overview.json"
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "${tmp}"' EXIT
+
+fakebin="${tmp}/bin"
+volumes="${tmp}/Volumes"
+mount="${volumes}/MaclabData"
+textfile="${tmp}/textfile"
+mkdir -p "${fakebin}" "${volumes}" "${textfile}"
+
+# Darwin `stat -f %d` on Linux CI. Device ids come from the environment so a
+# same-device leftover directory can be distinguished from a real mount.
+cat > "${fakebin}/stat" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "-f" && "${2:-}" == "%d" && -n "${3:-}" ]]; then
+  path="$3"
+  if [[ "${path}" == "${HL_SSD_MOUNT_PATH}" ]]; then
+    printf '%s\n' "${HL_TEST_MOUNT_DEV:?}"
+    exit 0
+  fi
+  if [[ "${path}" == "${HL_SSD_VOLUMES_DIR}" ]]; then
+    printf '%s\n' "${HL_TEST_VOLUMES_DEV:?}"
+    exit 0
+  fi
+  echo "unexpected stat path: ${path}" >&2
+  exit 1
+fi
+echo "unexpected stat args: $*" >&2
+exit 1
+EOF
+chmod +x "${fakebin}/stat" "${SCRIPT}"
+
+run_metrics() {
+  PATH="${fakebin}:${PATH}" \
+    HL_SSD_VOLUMES_DIR="${volumes}" \
+    HL_SSD_MOUNT_PATH="${mount}" \
+    HL_SSD_TEXTFILE_DIR="${textfile}" \
+    HL_TEST_VOLUMES_DEV="${HL_TEST_VOLUMES_DEV}" \
+    HL_TEST_MOUNT_DEV="${HL_TEST_MOUNT_DEV:-}" \
+    "${SCRIPT}"
+}
+
+assert_metric() {
+  local file="$1" needle="$2"
+  if ! grep -Fq -- "${needle}" "${file}"; then
+    echo "Expected ${file} to contain: ${needle}" >&2
+    cat "${file}" >&2
+    exit 1
+  fi
+}
+
+assert_absent() {
+  local file="$1" needle="$2"
+  if grep -Fq -- "${needle}" "${file}"; then
+    echo "Did not expect ${file} to contain: ${needle}" >&2
+    cat "${file}" >&2
+    exit 1
+  fi
+}
+
+# --- mounted: path exists and device differs from /Volumes ---
+mkdir -p "${mount}"
+HL_TEST_VOLUMES_DEV=10 HL_TEST_MOUNT_DEV=20 run_metrics
+prom="${textfile}/ssd.prom"
+assert_metric "${prom}" 'homelab_external_volume_mounted{volume="MaclabData"} 1'
+assert_metric "${prom}" 'homelab_external_volume_size_bytes{volume="MaclabData"}'
+assert_metric "${prom}" 'homelab_external_volume_avail_bytes{volume="MaclabData"}'
+assert_metric "${prom}" 'homelab_external_volume_metrics_timestamp_seconds '
+python3 - "${prom}" <<'PY'
+import pathlib, sys, time
+text = pathlib.Path(sys.argv[1]).read_text()
+size = avail = stamp = None
+for line in text.splitlines():
+    if line.startswith("homelab_external_volume_size_bytes"):
+        size = int(line.rsplit(" ", 1)[1])
+    elif line.startswith("homelab_external_volume_avail_bytes"):
+        avail = int(line.rsplit(" ", 1)[1])
+    elif line.startswith("homelab_external_volume_metrics_timestamp_seconds"):
+        stamp = int(line.rsplit(" ", 1)[1])
+if size is None or size <= 0:
+    raise SystemExit(f"mounted size_bytes missing or not positive: {size}")
+if avail is None or avail < 0 or avail > size:
+    raise SystemExit(f"mounted avail_bytes out of range: {avail} of {size}")
+now = int(time.time())
+if stamp is None or abs(now - stamp) > 30:
+    raise SystemExit(f"timestamp {stamp} is not near now {now}")
+print("mounted metrics ok")
+PY
+
+# Atomic replace: a leftover temp file must not be the published name.
+if compgen -G "${textfile}/ssd.prom.*" > /dev/null; then
+  echo "atomic write left a temp file behind" >&2
+  ls -la "${textfile}" >&2
+  exit 1
+fi
+
+# --- not mounted: path does not exist ---
+rm -rf "${mount}"
+HL_TEST_VOLUMES_DEV=10 HL_TEST_MOUNT_DEV=20 run_metrics
+assert_metric "${prom}" 'homelab_external_volume_mounted{volume="MaclabData"} 0'
+assert_absent "${prom}" 'homelab_external_volume_size_bytes'
+assert_absent "${prom}" 'homelab_external_volume_avail_bytes'
+assert_metric "${prom}" 'homelab_external_volume_metrics_timestamp_seconds '
+
+# --- same-device fake dir: path exists but is not a distinct mount ---
+mkdir -p "${mount}"
+HL_TEST_VOLUMES_DEV=10 HL_TEST_MOUNT_DEV=10 run_metrics
+assert_metric "${prom}" 'homelab_external_volume_mounted{volume="MaclabData"} 0'
+assert_absent "${prom}" 'homelab_external_volume_size_bytes'
+assert_absent "${prom}" 'homelab_external_volume_avail_bytes'
+
+# Script must not walk /Volumes (network mounts live there).
+if grep -Eq '(/Volumes/\*|ls .*Volumes|find .*Volumes)' "${SCRIPT}"; then
+  echo "hl-ssd-metrics must not list or glob /Volumes" >&2
+  exit 1
+fi
+
+# Grafana rules.yml must stay valid YAML and keep the three SSD rules.
+python3 - "${RULES}" "${DASHBOARD}" <<'PY'
+import json, sys, yaml
+
+rules = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+groups = {g["name"]: g for g in rules["groups"]}
+critical = groups["Homelab critical"]
+by_uid = {rule["uid"]: rule for rule in critical["rules"]}
+needed = {
+    "homelab_ssd_disk_full": {
+        "for": "5m",
+        "noDataState": "OK",
+        "expr_bits": ("homelab_external_volume_avail_bytes", "> 85"),
+    },
+    "homelab_ssd_missing": {
+        "for": "10m",
+        "noDataState": "Alerting",
+        "expr_bits": ("homelab_external_volume_mounted", "absent("),
+    },
+    "homelab_ssd_metrics_stale": {
+        "for": "5m",
+        "noDataState": "Alerting",
+        "expr_bits": ("homelab_external_volume_metrics_timestamp_seconds", "> 600"),
+    },
+}
+for uid, expect in needed.items():
+    rule = by_uid.get(uid)
+    if not rule:
+        raise SystemExit(f"missing Grafana rule {uid}")
+    if rule.get("for") != expect["for"]:
+        raise SystemExit(f"{uid} for: {rule.get('for')} != {expect['for']}")
+    if rule.get("noDataState") != expect["noDataState"]:
+        raise SystemExit(f"{uid} noDataState: {rule.get('noDataState')} != {expect['noDataState']}")
+    expr = rule["data"][0]["model"]["expr"]
+    for bit in expect["expr_bits"]:
+        if bit not in expr:
+            raise SystemExit(f"{uid} expr missing {bit!r}: {expr}")
+    print(f"parsed {uid}: {expr}")
+
+dash = json.load(open(sys.argv[2], encoding="utf-8"))
+titles = [p.get("title") for p in dash["panels"]]
+for title in ("Root Disk Used", "SSD Used", "SSD Mounted"):
+    if title not in titles:
+        raise SystemExit(f"dashboard missing panel {title}")
+print("dashboard SSD panels present")
+PY
+
+echo "hl-ssd-metrics checks passed"

@@ -15,7 +15,9 @@ ensure_dry="$(mktemp)"
 for needle in \
   "--web.listen-address=127.0.0.1:9100" \
   "--collector.filesystem.mount-points-exclude=^/(dev|Volumes)(\$|/)" \
-  "--no-collector.thermal"
+  "--no-collector.thermal" \
+  "--collector.textfile.directory=" \
+  "homelab-ops/textfile"
 do
   if ! grep -Fq -- "${needle}" "${ensure_dry}"; then
     echo "Expected node_exporter dry-run to contain: ${needle}" >&2

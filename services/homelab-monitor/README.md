@@ -87,10 +87,14 @@ The deploy workflow runs `scripts/ensure-macmini-node-exporter` before starting
 the Compose stack. That script installs Homebrew `node_exporter`, writes
 `--web.listen-address=127.0.0.1:9100`, excludes `/Volumes` from the filesystem
 collector (so a Time Machine SMB mount cannot stall scrapes past the 10s
-timeout), disables the thermal collector, restarts the brew service, and
-verifies the `/metrics` endpoint. Prometheus scrapes it from inside Docker
-through `host.docker.internal:9100`. OrbStack maps that name to the host
-loopback; the process itself stays bound to `127.0.0.1`.
+timeout), disables the thermal collector, points the textfile collector at
+`$HOME/homelab-ops/textfile`, installs the `com.homelab.ssd-metrics`
+LaunchAgent, restarts the brew service, and verifies the `/metrics` endpoint.
+The LaunchAgent runs `hl-ssd-metrics` every 60 seconds and writes
+`ssd.prom` with MaclabData mount, size, and avail gauges. Prometheus scrapes
+node_exporter from inside Docker through `host.docker.internal:9100`. OrbStack
+maps that name to the host loopback; the process itself stays bound to
+`127.0.0.1`.
 
 ## Grafana sign-in
 

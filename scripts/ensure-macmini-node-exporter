@@ -6,10 +6,13 @@ DRY_RUN="false"
 # Bind loopback only so metrics stay off the LAN. Exclude /Volumes so a Time
 # Machine SMB mount cannot stall scrapes past Prometheus's 10s timeout.
 # Disable thermal: on this hardware it only logs "no CPU power status".
+# Textfile metrics (external SSD) live under the login home; expand HOME at
+# write time because node_exporter does not expand variables in args files.
 NODE_EXPORTER_ARGS=(
   '--web.listen-address=127.0.0.1:9100'
   '--collector.filesystem.mount-points-exclude=^/(dev|Volumes)($|/)'
   '--no-collector.thermal'
+  "--collector.textfile.directory=${HOME}/homelab-ops/textfile"
 )
 
 usage() {
@@ -20,7 +23,9 @@ Usage:
 Installs and starts Homebrew node_exporter on macOS, bound to 127.0.0.1:9100
 for scraping from Docker containers through host.docker.internal. Filesystem
 metrics skip /Volumes so a Time Machine or other network mount cannot stall
-scrapes, and the thermal collector is off because it fails closed on this host.
+scrapes, the thermal collector is off because it fails closed on this host,
+and the textfile collector reads SSD gauges from the login home. Also installs
+the SSD metrics LaunchAgent that writes those gauges.
 USAGE
 }
 
@@ -42,12 +47,16 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 if [[ "${DRY_RUN}" == "true" ]]; then
   echo "Would install Homebrew node_exporter if missing."
   echo "Would write the Homebrew node_exporter args file with:"
   for arg in "${NODE_EXPORTER_ARGS[@]}"; do
     printf '  %s\n' "${arg}"
   done
+  echo "Would install the SSD metrics LaunchAgent and textfile directory."
+  "${SCRIPT_DIR}/ensure-macmini-ssd-metrics" --dry-run
   echo "Would restart the node_exporter brew service and verify /metrics."
   exit 0
 fi
@@ -69,7 +78,8 @@ if ! brew list --versions node_exporter >/dev/null 2>&1; then
   brew install node_exporter
 fi
 
-mkdir -p "$(dirname "${args_file}")"
+mkdir -p "$(dirname "${args_file}")" "${HOME}/homelab-ops/textfile"
+"${SCRIPT_DIR}/ensure-macmini-ssd-metrics"
 printf '%s\n' "${NODE_EXPORTER_ARGS[@]}" > "${args_file}"
 
 if ! brew services restart node_exporter; then

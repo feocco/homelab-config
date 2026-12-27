@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Write Mac mini external-SSD gauges for node_exporter's textfile collector.
+# Inspects only /Volumes and /Volumes/MaclabData. Never lists or stats other
+# /Volumes entries, so a Time Machine SMB mount cannot stall this job.
+set -euo pipefail
+
+VOLUME_NAME="${HL_SSD_VOLUME_NAME:-MaclabData}"
+VOLUMES_DIR="${HL_SSD_VOLUMES_DIR:-/Volumes}"
+MOUNT_PATH="${HL_SSD_MOUNT_PATH:-${VOLUMES_DIR}/${VOLUME_NAME}}"
+TEXTFILE_DIR="${HL_SSD_TEXTFILE_DIR:-${HOME}/homelab-ops/textfile}"
+OUT="${TEXTFILE_DIR}/ssd.prom"
+
+device_id() {
+  # Darwin stat. Tests on Linux put a -f %d wrapper first on PATH.
+  stat -f %d "$1"
+}
+
+volume_bytes() {
+  # 1024-blocks on Darwin and GNU df -k.
+  df -k "$1" | awk 'NR==2 { printf "%d %d\n", $2 * 1024, $4 * 1024 }'
+}
+
+mounted=0
+size_bytes=""
+avail_bytes=""
+
+# Mounted only when the volume path exists and sits on a different device
+# than /Volumes. A leftover same-device directory is not the SSD.
+if [[ -d "${MOUNT_PATH}" ]]; then
+  volumes_dev="$(device_id "${VOLUMES_DIR}")"
+  mount_dev="$(device_id "${MOUNT_PATH}")"
+  if [[ "${mount_dev}" != "${volumes_dev}" ]]; then
+    mounted=1
+    read -r size_bytes avail_bytes <<<"$(volume_bytes "${MOUNT_PATH}")"
+  fi
+fi
+
+mkdir -p "${TEXTFILE_DIR}"
+tmp="$(mktemp "${TEXTFILE_DIR}/ssd.prom.XXXXXX")"
+{
+  echo "# HELP homelab_external_volume_mounted 1 if the named external volume is mounted on its own device."
+  echo "# TYPE homelab_external_volume_mounted gauge"
+  echo "homelab_external_volume_mounted{volume=\"${VOLUME_NAME}\"} ${mounted}"
+  if [[ "${mounted}" -eq 1 ]]; then
+    echo "# HELP homelab_external_volume_size_bytes Size of the named external volume in bytes."
+    echo "# TYPE homelab_external_volume_size_bytes gauge"
+    echo "homelab_external_volume_size_bytes{volume=\"${VOLUME_NAME}\"} ${size_bytes}"
+    echo "# HELP homelab_external_volume_avail_bytes Available bytes on the named external volume."
+    echo "# TYPE homelab_external_volume_avail_bytes gauge"
+    echo "homelab_external_volume_avail_bytes{volume=\"${VOLUME_NAME}\"} ${avail_bytes}"
+  fi
+  echo "# HELP homelab_external_volume_metrics_timestamp_seconds Unix time of the last SSD metrics write."
+  echo "# TYPE homelab_external_volume_metrics_timestamp_seconds gauge"
+  echo "homelab_external_volume_metrics_timestamp_seconds $(date +%s)"
+} > "${tmp}"
+mv -f "${tmp}" "${OUT}"
