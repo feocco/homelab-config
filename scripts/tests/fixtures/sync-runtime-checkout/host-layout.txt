@@ -34,7 +34,6 @@ macmini removed-by-git services/dog-bowl-monitor/docker-compose.yml
 macmini removed-by-git services/dog-bowl-monitor/ops.yaml
 macmini removed-by-git services/homelab-backup-nas/requirements-nas.txt
 macmini removed-by-git services/homelab-sre-agent/services.yaml
-macmini removed-by-git services/streaming-sessions-kafka/jmx-exporter.yml
 macmini never-tracked docs/generated/service-index.md
 macmini never-tracked docs/generated/services-nav.yaml
 macmini never-tracked docs/generated/services/authentik.md
@@ -65,9 +64,6 @@ macmini never-tracked docs/generated/services/pirate-radio.md
 macmini never-tracked docs/generated/services/plant-monitor.md
 macmini never-tracked docs/generated/services/portainer.md
 macmini never-tracked docs/generated/services/stockfish-evaluator.md
-macmini never-tracked docs/generated/services/streaming-sessions-kafka.md
-macmini never-tracked docs/generated/services/streaming-sessions-postgres.md
-macmini never-tracked docs/generated/services/streaming-sessions.md
 macmini never-tracked docs/generated/services/tailnet-client-probe.md
 macmini never-tracked docs/setup-status.md
 macmini never-tracked hosts/macmini/dashy.env.config
@@ -141,7 +137,6 @@ nasfeo removed-by-git services/honeymoon-planner/.env.config
 nasfeo removed-by-git services/honeymoon-planner/.env.example
 nasfeo removed-by-git services/honeymoon-planner/docker-compose.yml
 nasfeo removed-by-git services/honeymoon-planner/ops.yaml
-nasfeo removed-by-git services/streaming-sessions-kafka/jmx-exporter.yml
 nasfeo never-tracked bedtime/.env.config
 nasfeo never-tracked bedtime/.env.example
 nasfeo never-tracked bedtime/README.md

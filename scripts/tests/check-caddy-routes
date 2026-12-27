@@ -12,8 +12,6 @@ assert_contains "${caddy_tmp}/Caddyfile" 'grafana.home.feocco.com {'
 assert_contains "${caddy_tmp}/Caddyfile" 'reverse_proxy host.docker.internal:3000'
 assert_contains "${caddy_tmp}/Caddyfile" 'docs.home.feocco.com {'
 assert_contains "${caddy_tmp}/Caddyfile" 'reverse_proxy host.docker.internal:8112'
-assert_contains "${caddy_tmp}/Caddyfile" 'streaming-sessions.home.feocco.com {'
-assert_contains "${caddy_tmp}/Caddyfile" 'reverse_proxy host.docker.internal:8110'
 assert_contains "${caddy_tmp}/Caddyfile" 'reader.home.feocco.com {'
 assert_contains "${caddy_tmp}/Caddyfile" 'reverse_proxy host.docker.internal:8103'
 assert_contains "${caddy_tmp}/Caddyfile" 'pirate-radio.home.feocco.com {'
@@ -46,7 +44,7 @@ assert "Authorization" not in bypass_handle and "X-Homelab-Proxy-Auth" not in by
 fa_body = re.search(r"forward_auth .*?\{(.*?)\n\t\t\}", auth_handle, re.S).group(1)
 assert "header_up X-Forwarded-Host {host}" in fa_body, "forward_auth must pin X-Forwarded-Host to {host} (NV-1)"
 assert auth_handle.index("forward_auth") < auth_handle.index("request_header -Authorization") < auth_handle.index("request_header X-Homelab-Proxy-Auth {env.HOMELAB_FUNCTIONS_PROXY_SECRET}") < auth_handle.index("reverse_proxy"), "authenticated handle: forward_auth, drop Authorization, add proxy secret, then proxy"
-for retired in ("waiting.home.feocco.com", "catchup.home.feocco.com"):
+for retired in ("waiting.home.feocco.com", "catchup.home.feocco.com", "streaming-sessions.home.feocco.com"):
     assert retired not in text, f"{retired} was decommissioned and must have no Caddy site or redirect"
 sites = text.split("\n}\n", 1)[1]
 assert not re.search(r"^\s+log(\s|$)", sites, re.M), "a site-level log directive would bypass the global redaction filter"
@@ -69,8 +67,8 @@ if [[ "${dns_dry_run}" != *"Would upsert A docs.home.feocco.com -> 192.168.1.43"
   echo "${dns_dry_run}" >&2
   exit 1
 fi
-if [[ "${dns_dry_run}" != *"Would upsert A streaming-sessions.home.feocco.com -> 192.168.1.43"* ]]; then
-  echo "UniFi DNS dry-run should show Streaming Sessions A record upsert" >&2
+if [[ "${dns_dry_run}" == *"streaming-sessions.home.feocco.com"* ]]; then
+  echo "UniFi DNS dry-run must not upsert retired streaming-sessions.home.feocco.com" >&2
   echo "${dns_dry_run}" >&2
   exit 1
 fi

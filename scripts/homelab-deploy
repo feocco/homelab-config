@@ -570,21 +570,26 @@ stop_removed_services() {
         )
         echo "Left leftover runtime files for ${service} in place."
       fi
-    elif [[ "${retired}" == "true" ]]; then
-      echo "Retired service ${service} has no compose file under ${service_dir}; skipping compose down."
-      if command -v docker >/dev/null 2>&1 && docker inspect "${service}" >/dev/null 2>&1; then
-        if [[ "${DRY_RUN}" == "true" ]]; then
-          echo "DRY-RUN: would docker rm -f retired container ${service}"
-          echo "DRY-RUN: leaving leftover runtime files for ${service} in place"
-        else
-          echo "Removing leftover retired container ${service}."
-          docker rm -f "${service}"
-          echo "Left leftover runtime files for ${service} in place."
-        fi
-      fi
     else
-      echo "Removed service ${service} has no compose file under ${service_dir}; skipping stop."
-      continue
+      # Production sync prunes docker-compose.yml before this stop runs, so the
+      # compose file is often already gone. Compose can still tear the stack
+      # down by project name, which matches the service directory and stops
+      # sidecars whose container_name is not the service name.
+      if [[ "${retired}" == "true" ]]; then
+        echo "Retired service ${service} has no compose file under ${service_dir}; stopping compose project ${service}."
+      else
+        echo "Removed service ${service} has no compose file under ${service_dir}; stopping compose project ${service}."
+      fi
+      if [[ "${DRY_RUN}" == "true" ]]; then
+        echo "DRY-RUN: would compose -p ${service} down --remove-orphans"
+        echo "DRY-RUN: leaving leftover runtime files for ${service} in place"
+      elif command -v docker >/dev/null 2>&1 || command -v docker-compose >/dev/null 2>&1; then
+        compose -p "${service}" down --remove-orphans
+        echo "Left leftover runtime files for ${service} in place."
+      else
+        echo "Docker is not available; cannot stop compose project ${service}." >&2
+        exit 2
+      fi
     fi
   done < <(services_to_stop)
 }

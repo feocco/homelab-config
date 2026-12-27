@@ -37,7 +37,7 @@ Shape: one `homelab-postgres` (current major version, pinned by digest)
 on the Mac mini Docker network, no published port. Each service gets its own
 database and role, created by a checked-in script from the `storage:`
 declaration, with the password in Actions secrets. Existing upstream-app
-databases (Authentik, Mealie, Pirate Radio, streaming-sessions) stay where
+databases (Authentik, Mealie, Pirate Radio) stay where
 they are. Moving any of them is a separate major-tier migration.
 
 Tier: the new instance is normal ops. Moving existing data into it is major.

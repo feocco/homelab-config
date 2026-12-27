@@ -1,0 +1,5 @@
+services:
+  collector:
+    image: example.invalid/codex-collector:1
+    volumes:
+      - ${CODEX_HOST_DIR:?CODEX_HOST_DIR must name the host Codex directory}:/host-codex:ro

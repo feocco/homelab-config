@@ -53,8 +53,7 @@ rule, so there is one alert path. The `API credit watch blind` rule only fires
 when `api_credit_exporter_up` stays 0 for an hour, meaning the exporter cannot
 read or report a balance. Read the live state with `get_credit_status`.
 
-Container memory alerts page at 700 MiB by default. `streaming-sessions-kafka`
-uses a 1300 MiB threshold because the Kafka JVM normally reserves about 1 GiB.
+Container memory alerts page at 700 MiB by default.
 
 ## Alerting Boundary
 

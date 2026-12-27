@@ -22,14 +22,6 @@ scrape_configs:
         labels:
           host: macmini
 
-  - job_name: streaming-sessions-kafka-jmx
-    static_configs:
-      - targets:
-          - host.docker.internal:19104
-        labels:
-          service: streaming-sessions-kafka
-          host: macmini
-
   - job_name: blackbox-exporter
     static_configs:
       - targets:
@@ -122,11 +114,6 @@ scrape_configs:
           - http://host.docker.internal:8103/health
         labels:
           service: pirate-radio
-          host: macmini
-      - targets:
-          - http://host.docker.internal:8110/health
-        labels:
-          service: streaming-sessions
           host: macmini
       - targets:
           - http://host.docker.internal:8107/health

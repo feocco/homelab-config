@@ -32,7 +32,7 @@ ALLOWLIST = {
     },
     "api_token": {
         "hass-janitor", "homelab-functions", "homelab-log-watcher", "homelab-sre-agent",
-        "instacart-history-service", "mealie-planner", "plant-monitor", "streaming-sessions",
+        "instacart-history-service", "mealie-planner", "plant-monitor",
     },
 }
 BYPASS_PATH = re.compile(r"^/(v\d+/\*|health)$")

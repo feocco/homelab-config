@@ -47,9 +47,6 @@ on:
           - plant-monitor
           - portainer
           - stockfish-evaluator
-          - streaming-sessions
-          - streaming-sessions-kafka
-          - streaming-sessions-postgres
           - tailnet-client-probe
           - waiting
       force_recreate:
@@ -367,9 +364,6 @@ jobs:
           PLANT_MONITOR__HA_URL: ${{ secrets.PLANT_MONITOR__HA_URL }}
           PLANT_MONITOR__HOMELAB_FUNCTIONS_TOKEN: ${{ secrets.PLANT_MONITOR__HOMELAB_FUNCTIONS_TOKEN }}
           PLANT_MONITOR__SERVICE_CALLBACK_TOKEN: ${{ secrets.PLANT_MONITOR__SERVICE_CALLBACK_TOKEN }}
-          STREAMING_SESSIONS_POSTGRES__POSTGRES_PASSWORD: ${{ secrets.STREAMING_SESSIONS_POSTGRES__POSTGRES_PASSWORD }}
-          STREAMING_SESSIONS__DATABASE_URL: ${{ secrets.STREAMING_SESSIONS__DATABASE_URL }}
-          STREAMING_SESSIONS__STREAMING_SESSIONS_API_TOKEN: ${{ secrets.STREAMING_SESSIONS__STREAMING_SESSIONS_API_TOKEN }}
           # END GENERATED SERVICE SECRETS
         run: |
           MACMINI_RUNTIME_DIR="${HOME}/homelab-config-runtime"
