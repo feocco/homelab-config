@@ -97,64 +97,9 @@ def store_id(store: dict) -> str:
 
 
 def target_marker_present() -> bool:
-    """Mac mini copies must sit on MaclabData. Docker creates a missing bind
-    source as an empty directory, so the marker is the proof the volume is
-    the one Joe prepared. The NAS role keeps its own data dir and skips this."""
+    """Mac copies need the MaclabData marker. Docker creates a missing bind
+    source as an empty directory. The NAS role keeps its own data dir."""
     return ROLE != "mac" or (DATA_DIR / TARGET_MARKER).is_file()
-
-
-def last_success_stamp(state: dict | None = None) -> str | None:
-    state = load_state() if state is None else state
-    stamp = state.get("last_success_utc")
-    if isinstance(stamp, str) and stamp:
-        return stamp
-    stamps = []
-    for info in (state.get("stores") or {}).values():
-        last = info.get("last_backup") or {}
-        if last.get("ok") and last.get("created_utc"):
-            stamps.append(last["created_utc"])
-    return max(stamps) if stamps else None
-
-
-def record_target_failure() -> dict:
-    failure = {
-        "ok": False,
-        "error": f"RuntimeError: missing {TARGET_MARKER} in {DATA_DIR}",
-        "at_utc": utc_stamp(),
-    }
-    try:
-        state = load_state()
-        state["last_failure"] = failure
-        save_state(state)
-    except OSError as exc:
-        log(f"could not record last_failure: {exc}")
-    return failure
-
-
-def health_payload() -> tuple[int, dict]:
-    body: dict = {"ok": True, "role": ROLE, "stores": len(load_stores())}
-    if not target_marker_present():
-        body["ok"] = False
-        body["error"] = f"missing {TARGET_MARKER}"
-        return 503, body
-    return 200, body
-
-
-def metrics_text() -> str:
-    marker = 1 if target_marker_present() else 0
-    stamp = last_success_stamp()
-    try:
-        success = stamp_time(stamp).timestamp() if stamp else 0.0
-    except ValueError:
-        success = 0.0
-    return (
-        "# HELP homelab_backup_target_ok 1 when the MaclabData marker is present.\n"
-        "# TYPE homelab_backup_target_ok gauge\n"
-        f"homelab_backup_target_ok {marker}\n"
-        "# HELP homelab_backup_last_success_timestamp_seconds Unix time of the last successful backup.\n"
-        "# TYPE homelab_backup_last_success_timestamp_seconds gauge\n"
-        f"homelab_backup_last_success_timestamp_seconds {success:.0f}\n"
-    )
 
 
 def load_state() -> dict:
@@ -454,9 +399,9 @@ def take_backup(store: dict) -> dict:
 
 def run_stores(stores: list[dict], label: str) -> dict:
     if not target_marker_present():
-        failure = record_target_failure()
-        log(f"{label} FAILED target: {failure['error']}")
-        return {"target": failure}
+        error = f"missing {TARGET_MARKER} in {DATA_DIR}"
+        log(f"{label} FAILED target: {error}")
+        return {"target": {"ok": False, "error": error}}
     state = load_state()
     summary = {}
     for store in stores:
@@ -469,12 +414,8 @@ def run_stores(stores: list[dict], label: str) -> dict:
             log(f"{label} FAILED {sid}: {result['error']}")
             traceback.print_exc()
         state["stores"].setdefault(sid, {})["last_backup" if result["ok"] else "last_failure"] = result
-        if not result["ok"]:
-            state["last_failure"] = result
         summary[sid] = result
     state[f"last_{label}_utc"] = utc_stamp()
-    if label == "backup" and summary and all(item.get("ok") for item in summary.values()):
-        state["last_success_utc"] = state[f"last_{label}_utc"]
     save_state(state)
     return summary
 
@@ -524,16 +465,9 @@ class PullHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         path = urllib.parse.urlparse(self.path).path
         if path == "/health":
-            status, payload = health_payload()
-            return self._json(status, payload)
-        if path == "/metrics":
-            body = metrics_text().encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; version=0.0.4")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return None
+            if not target_marker_present():
+                return self._json(503, {"ok": False, "role": ROLE, "stores": len(load_stores()), "error": f"missing {TARGET_MARKER}"})
+            return self._json(200, {"ok": True, "role": ROLE, "stores": len(load_stores())})
         if not self._authorized():
             return self._json(401, {"error": "unauthorized"})
         if path == "/v1/inventory":

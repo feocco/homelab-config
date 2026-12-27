@@ -171,36 +171,23 @@ class MacMini(Fixture):
         (directory / "20261129T083000Z.manifest.json").write_text(json.dumps({"store": "svc/live", "kind": "sqlite", "created_utc": "20261129T083000Z", "file": artifact.name, "bytes": artifact.stat().st_size, "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(), "counts": {"actions": 0, "notifications": 3}}))
         self.assertTrue(self.backup.run_drill(only="svc/live")["svc/live"]["ok"])
 
-    def test_missing_marker_fails_the_run_and_records_last_failure(self):
+    def test_missing_marker_fails_the_run_and_health(self):
         (self.data / ".maclabdata-target").unlink()
         summary = self.backup.run_stores(self.backup.load_stores(), "backup")
-        self.assertEqual(list(summary), ["target"])
         self.assertFalse(summary["target"]["ok"])
-        self.assertIn(".maclabdata-target", summary["target"]["error"])
         self.assertFalse((self.data / "svc" / "live").exists())
-        state = self.backup.load_state()
-        self.assertEqual(state["last_failure"]["error"], summary["target"]["error"])
-        self.assertNotIn("last_success_utc", state)
-
-    def test_health_is_503_without_the_marker_and_200_with_it(self):
-        status, body = self.backup.health_payload()
-        self.assertEqual(status, 200, body)
-        self.assertTrue(body["ok"])
-        (self.data / ".maclabdata-target").unlink()
-        status, body = self.backup.health_payload()
-        self.assertEqual(status, 503, body)
-        self.assertFalse(body["ok"])
-        self.assertIn(".maclabdata-target", body["error"])
-
-    def test_metrics_export_last_success_and_marker(self):
-        self.backup.run_stores([s for s in self.backup.load_stores() if s["kind"] != "files"], "backup")
-        text = self.backup.metrics_text()
-        self.assertIn("homelab_backup_target_ok 1", text)
-        stamp = self.backup.last_success_stamp()
-        self.assertTrue(stamp)
-        self.assertIn(f"homelab_backup_last_success_timestamp_seconds {self.backup.stamp_time(stamp).timestamp():.0f}", text)
-        (self.data / ".maclabdata-target").unlink()
-        self.assertIn("homelab_backup_target_ok 0", self.backup.metrics_text())
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.backup.PullHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            import urllib.error
+            import urllib.request
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}/health")
+            self.assertEqual(caught.exception.code, 503)
+            caught.exception.close()
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 class FilesSchedule(Fixture):
@@ -275,14 +262,6 @@ class PullToNas(Fixture):
         import urllib.request
         with urllib.request.urlopen(self.url + "/health") as response:
             self.assertEqual(json.loads(response.read())["role"], "mac")
-        with urllib.request.urlopen(self.url + "/metrics") as response:
-            metrics = response.read().decode()
-        self.assertIn("homelab_backup_last_success_timestamp_seconds", metrics)
-        (self.data / ".maclabdata-target").unlink()
-        with self.assertRaises(urllib.error.HTTPError) as caught:
-            urllib.request.urlopen(self.url + "/health")
-        self.assertEqual(caught.exception.code, 503)
-        (self.data / ".maclabdata-target").write_text("")
         with self.assertRaises(urllib.error.HTTPError) as caught:
             urllib.request.urlopen(self.url + "/v1/inventory")
         self.assertEqual(caught.exception.code, 401)
