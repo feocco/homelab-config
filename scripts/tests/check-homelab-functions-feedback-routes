@@ -106,6 +106,23 @@ if grep -q 'replace_me' "${tmp_dir}/schema.out" "${tmp_dir}/schema.err"; then
   fail "schema refusal must not print registry contents"
 fi
 
+# Schema failure: a missing owner is refused, exits 2, and keeps the runtime copy.
+printf '%s\n' '{"example-bot":{"url":"https://hooks.example.test/feedback","key":"replace_me"}}' \
+  > "${source_dir}/feedback-routes.json"
+chmod 600 "${source_dir}/feedback-routes.json"
+set +e
+"${SCRIPT}" --deploy-base-dir "${runtime}" --host macmini >"${tmp_dir}/owner.out" 2>"${tmp_dir}/owner.err"
+owner_status=$?
+set -e
+[[ "${owner_status}" -eq 2 ]] || fail "missing owner should exit 2, got ${owner_status}"
+grep -q 'owner is required' "${tmp_dir}/owner.err" || fail "missing owner should name the required owner field"
+grep -q 'Keeping any existing runtime copy' "${tmp_dir}/owner.err" || fail "missing owner should keep the existing runtime copy"
+cmp -s <(printf '%s\n' '{"example-bot":{"owner":"Example Bot","url":"https://hooks.example.test/feedback","key":"replace_me"}}') "${dest}" \
+  || fail "missing owner must leave the previous runtime copy in place"
+if grep -q 'replace_me' "${tmp_dir}/owner.out" "${tmp_dir}/owner.err"; then
+  fail "missing owner refusal must not print registry contents"
+fi
+
 # Restore a valid overlay so later cases start from a known runtime copy.
 printf '%s\n' '{"example-bot":{"owner":"Example Bot","url":"https://hooks.example.test/feedback","key":"replace_me"}}' \
   > "${source_dir}/feedback-routes.json"
