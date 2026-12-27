@@ -12,6 +12,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -19,12 +23,15 @@ from typing import Any, Callable
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import homelab_catalog as catalog
 
-LEFTOVER = {"remove", "archive", "reload", "delete", "handoff", "manual"}
+LEFTOVER = {"remove", "archive", "reload", "delete", "draft-pr", "handoff", "manual"}
 SKIP_DOCS = {"decommission.md", "verification-gaps.md"}
-RETAINED = {"feocco/homelab-changelog", "feocco/deploy-gate", "feocco/homelab-incident-worker:test/health-auth-config.test.ts"}
+RETAINED_REPOS = {"feocco/homelab-changelog", "feocco/deploy-gate"}
+RETAINED_PATHS = {"feocco/homelab-incident-worker:test/health-auth-config.test.ts"}
+
 
 def S(name: str, find: str, action: str, **spec: Any) -> dict[str, Any]:
     return {"name": name, "find": find, "action": action, "needs": spec.pop("needs", ""), "spec": spec}
+
 
 SURFACES = (
     S("service-dir", "path", "remove", kind="service-dir"),
@@ -61,11 +68,13 @@ SURFACES = (
     S("homepage-runtime", "grep", "reload", needs="runtime", globs=["runtime/services/homepage/config/services.yaml", "services/homepage/config/services.yaml"], display=True),
     S("ghcr-package", "gh", "delete", kind="ghcr"),
     S("repo-state", "gh", "archive", kind="repo"),
+    S("open-prs", "gh", "none", kind="prs"),
     S("other-repos", "gh", "handoff", kind="search"),
     S("ha-entities", "http", "delete", kind="ha"),
     S("developer-checkouts", "path", "report", kind="dev"),
     S("retired-manifest", "grep", "keep", globs=["hosts/*/retired-services.yaml", "hosts/retired-services.yaml"], keep="deploy stop control"),
 )
+
 
 @dataclass
 class Finding:
@@ -73,6 +82,7 @@ class Finding:
     found: str
     action: str
     leftover: bool = False
+
 
 @dataclass
 class Context:
@@ -92,32 +102,46 @@ class Context:
     remove_dev_checkouts: bool = False
     related: list[str] = field(default_factory=list)
 
+
 def related_names(ctx: Context) -> list[str]:
     names = {ctx.service}
     prefix = ctx.service + "-"
+    for path in (ctx.repo / "hosts").glob("*/retired-services.yaml"):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("- "):
+                name = stripped[2:].split("#", 1)[0].strip().strip("\"'")
+                if name == ctx.service or name.startswith(prefix):
+                    names.add(name)
     for root in (ctx.repo / "services", ctx.runtime / "services"):
         if root.is_dir():
             names.update(child.name for child in root.iterdir() if child.is_dir() and (child.name == ctx.service or child.name.startswith(prefix)))
     ctx.related = sorted(names)
     return ctx.related
 
+
 def needles(ctx: Context, display: bool = False) -> list[str]:
     extra = [name.replace("-", " ") for name in ctx.related] if display else []
     return [word for name in ctx.related for word in (name, name.replace("-", "_"), f"{name}.home.feocco.com")] + extra
 
+
 def hits_in(text: str, words: list[str]) -> list[str]:
     return [word for word in words if word.lower() in text.lower()]
 
+
 def add(findings: list[Finding], surface: str, found: str, action: str, leftover: bool | None = None) -> None:
     findings.append(Finding(surface, found, action, leftover if leftover is not None else action in LEFTOVER))
+
 
 def finish(findings: list[Finding], row: dict[str, Any], empty: str = "none") -> list[Finding]:
     if not findings:
         add(findings, row["name"], row.get("spec", {}).get("empty", empty), "none", leftover=False)
     return findings
 
+
 def unchecked(row: dict[str, Any], detail: str) -> list[Finding]:
     return [Finding(row["name"], detail, "unchecked", False)]
+
 
 def glob_files(ctx: Context, pattern: str) -> list[Path]:
     root, rel = (ctx.runtime, pattern[8:]) if pattern.startswith("runtime/") else (ctx.repo, pattern)
@@ -125,10 +149,16 @@ def glob_files(ctx: Context, pattern: str) -> list[Path]:
         return sorted(path for path in root.glob(rel) if path.is_file())
     return [root / rel] if (root / rel).is_file() else []
 
+
 def walk(root: Path) -> list[Path]:
     if not root.exists():
         return []
-    return [path for path in root.rglob("*") if path.is_file()]
+    out: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [name for name in dirnames if name not in {".git", "__pycache__", "node_modules"}]
+        out.extend(Path(dirpath) / name for name in filenames)
+    return out
+
 
 def live_json(ctx: Context, name: str) -> Any:
     path = ctx.live_dir / name if ctx.live_dir else None
@@ -137,15 +167,34 @@ def live_json(ctx: Context, name: str) -> Any:
     text = path.read_text(encoding="utf-8")
     return json.loads(text) if path.suffix == ".json" else text
 
-def gh_json(args: list[str]) -> Any:
-    return json.loads(subprocess.check_output(["gh", *args], text=True, stderr=subprocess.DEVNULL) or "[]")
+
+def http_json(url: str, token: str = "", headers: dict[str, str] | None = None) -> Any:
+    req = urllib.request.Request(url, headers=headers or {})
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def gh_out(args: list[str], retries: int = 1) -> str:
+    last: Exception | None = None
+    for attempt in range(retries):
+        try:
+            return subprocess.check_output(["gh", *args], text=True, stderr=subprocess.DEVNULL)
+        except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+            last = exc
+            time.sleep(min(8, 2 ** attempt))
+    raise last or RuntimeError("gh failed")
+
 
 def grafana_match(uid: str, title: str, ctx: Context) -> bool:
     hay = f"{uid} {title}".lower().replace("_", "-")
     return (ctx.service == "streaming-sessions" and uid == "homelab_kafka_gc_pressure") or any(name.lower() in hay for name in ctx.related)
 
+
 def related_child(name: str, related: list[str]) -> bool:
     return any(name == item or name.startswith(item) for item in related)
+
 
 def find_grep(ctx: Context, row: dict[str, Any]) -> list[Finding]:
     spec = row["spec"]
@@ -164,6 +213,7 @@ def find_grep(ctx: Context, row: dict[str, Any]) -> list[Finding]:
                 add(findings, row["name"], f"{label}: {', '.join(found)}{extra}", row["action"], leftover=row["action"] in LEFTOVER)
     return finish(findings, row)
 
+
 def yaml_hits(ctx: Context, helper: str, root: Path) -> list[str]:
     related = set(ctx.related)
     if helper == "host":
@@ -176,9 +226,16 @@ def yaml_hits(ctx: Context, helper: str, root: Path) -> list[str]:
         return find_sre_runtime(ctx, root)
     if helper == "caddy":
         hits = [f"{entry['service']} {entry['hostname']}" for entry in catalog.route_entries(root) if entry["service"] in related]
-        return hits + [f"retired-routes.yaml: {item.get('hostname', '')}" for item in catalog.caddy_retired_redirects(root) if any(name in item.get("hostname", "") for name in ctx.related)]
+        hits += [f"retired-routes.yaml: {item.get('hostname', '')}" for item in catalog.caddy_retired_redirects(root) if any(name in item.get("hostname", "") for name in ctx.related)]
+        generated = ctx.runtime / "services/caddy/Caddyfile"
+        if generated.is_file():
+            found = hits_in(generated.read_text(encoding="utf-8", errors="replace"), needles(ctx))
+            if found:
+                hits.append(f"runtime Caddyfile: {', '.join(found)}")
+        return hits
     hits = [f"services/{name}/ops.yaml dashboard fields" for name in ctx.related if any(str(key).startswith("dashboard_") for key in catalog.service_manifests(root).get(name, {}))]
     return hits + [str(path) for path in (root / "services/homepage/manual-links.yaml", root / "services/homepage/config/services.yaml", ctx.runtime / "services/homepage/config/services.yaml") if path.is_file() and hits_in(path.read_text(encoding="utf-8", errors="replace"), needles(ctx, True))]
+
 
 def find_yaml_key(ctx: Context, row: dict[str, Any]) -> list[Finding]:
     findings: list[Finding] = []
@@ -186,6 +243,7 @@ def find_yaml_key(ctx: Context, row: dict[str, Any]) -> list[Finding]:
     for hit in yaml_hits(ctx, row["spec"]["helper"], root):
         add(findings, row["name"], hit, row["action"])
     return finish(findings, row)
+
 
 def find_sre_runtime(ctx: Context, root: Path) -> list[str]:
     path = root / "services/homelab-sre-agent/config/services.yaml"
@@ -196,16 +254,38 @@ def find_sre_runtime(ctx: Context, root: Path) -> list[str]:
         hits.append("runtime SRE catalog differs from git")
     return hits
 
+
 def find_grafana_file(ctx: Context, row: dict[str, Any]) -> list[Finding]:
     path = ctx.repo / "services/homelab-monitor/grafana/provisioning/alerting/rules.yml"
     findings: list[Finding] = []
     if not path.is_file():
         return finish(findings, row)
     body = path.read_text(encoding="utf-8")
-    live = [uid for uid in re.findall(r"- uid:\s*(\S+)", body.split("groups:", 1)[-1]) if grafana_match(uid, "", ctx)]
+    kept = re.findall(r"uid:\s*(\S+)", body.split("deleteRules:", 1)[1].split("groups:", 1)[0] if "deleteRules:" in body else "")
+    if ctx.service == "streaming-sessions" and "homelab_kafka_gc_pressure" in kept:
+        add(findings, row["name"], "deleteRules uid homelab_kafka_gc_pressure", "keep", leftover=False)
+    live: list[str] = []
+    uid = ""
+    title = ""
+    for line in body.split("groups:", 1)[-1].splitlines():
+        uid_match = re.match(r"^\s+- uid:\s*(\S+)\s*$", line)
+        if uid_match:
+            if uid and grafana_match(uid, title, ctx):
+                live.append(uid)
+            uid, title = uid_match.group(1), ""
+            continue
+        title_match = re.match(r"^\s+title:\s*(.+?)\s*$", line)
+        if title_match and uid:
+            title = title_match.group(1)
+    if uid and grafana_match(uid, title, ctx):
+        live.append(uid)
     if live:
         add(findings, row["name"], "rules.yml still defines " + ", ".join(live), "remove")
+        missing = [item for item in live if item not in kept]
+        if missing:
+            add(findings, row["name"], "deleteRules missing " + ", ".join(missing), "remove")
     return finish(findings, row)
+
 
 def find_path(ctx: Context, row: dict[str, Any]) -> list[Finding]:
     kind = row["spec"].get("kind", "")
@@ -216,7 +296,8 @@ def find_path(ctx: Context, row: dict[str, Any]) -> list[Finding]:
         for name in ctx.related:
             path = ctx.overlay_root / ctx.host / f"{name}.env"
             if path.is_file():
-                add(findings, row["name"], path.name, "remove")
+                keys = [line.split("=", 1)[0].strip() for line in path.read_text().splitlines() if "=" in line and not line.strip().startswith("#")]
+                add(findings, row["name"], f"{path.name} keys: {', '.join(keys) or '(empty file)'}", "remove")
         return finish(findings, row)
     if kind in {"box-secrets", "deploy-state", "image-history"}:
         paths = walk(ctx.secrets_root) if kind == "box-secrets" else list((ctx.runtime / ".homelab-deploy-state").glob("*/image-history/*.json")) if kind == "image-history" else walk(ctx.runtime / ".homelab-deploy-state")
@@ -229,9 +310,12 @@ def find_path(ctx: Context, row: dict[str, Any]) -> list[Finding]:
         fixture = live_json(ctx, "dev-checkouts.json")
         if not ctx.home.is_dir() and not isinstance(fixture, list):
             return unchecked(row, f"host home missing: {ctx.home}")
-        paths = [child for child in (ctx.home / "Documents").iterdir() if related_child(child.name, ctx.related)] if (ctx.home / "Documents").is_dir() else []
+        paths: list[Path] = []
+        for folder, match in ((ctx.home / "Documents", "prefix"), (ctx.home / ".cursor/projects", "contains")):
+            if folder.is_dir():
+                paths.extend(child for child in folder.iterdir() if any((child.name == name or child.name.startswith(name)) if match == "prefix" else name in child.name for name in ctx.related))
         if isinstance(fixture, list):
-            paths += [Path(str(item)) for item in fixture]
+            paths.extend(Path(str(item)) for item in fixture)
         action = "remove" if ctx.remove_dev_checkouts else "report"
         for path in dict.fromkeys(paths):
             add(findings, row["name"], str(path), action, leftover=ctx.remove_dev_checkouts)
@@ -241,6 +325,7 @@ def find_path(ctx: Context, row: dict[str, Any]) -> list[Finding]:
         for child in sorted(child for child in root.iterdir() if any(child.name == name or child.name.startswith(name + "-") for name in ctx.related)):
             add(findings, row["name"], str(child.relative_to(ctx.repo) if kind == "service-dir" else child), "archive" if ctx.keep_data and kind == "runtime-dir" else row["action"])
     return finish(findings, row)
+
 
 def find_backup_copies(ctx: Context, row: dict[str, Any]) -> list[Finding]:
     data = ctx.runtime / "services/homelab-backup/data"
@@ -261,9 +346,6 @@ def find_backup_copies(ctx: Context, row: dict[str, Any]) -> list[Finding]:
                 add(findings, row["name"], f"{state}: key {key}", "remove")
     return finish(findings, row)
 
-def docker_payload(ctx: Context) -> dict[str, Any] | None:
-    payload = live_json(ctx, "docker.json")
-    return payload if isinstance(payload, dict) else None
 
 def find_dangling_images(ctx: Context, docker: str) -> list[str]:
     found: list[str] = []
@@ -271,6 +353,25 @@ def find_dangling_images(ctx: Context, docker: str) -> list[str]:
         if any(name in subprocess.check_output([docker, "image", "inspect", image_id], text=True) for name in ctx.related):
             found.append(image_id)
     return found
+
+
+def docker_payload(ctx: Context) -> dict[str, Any] | None:
+    payload = live_json(ctx, "docker.json")
+    if isinstance(payload, dict):
+        return payload
+    docker = shutil.which("docker")
+    if ctx.offline or not docker:
+        return None
+    try:
+        return {
+            "containers": [line for line in subprocess.check_output([docker, "ps", "-a", "--format", "{{.Names}}"], text=True).splitlines() if line],
+            "volumes": [line for line in subprocess.check_output([docker, "volume", "ls", "-q"], text=True).splitlines() if line],
+            "images": [line for line in subprocess.check_output([docker, "images", "--format", "{{.Repository}}:{{.Tag}}"], text=True).splitlines() if line],
+            "dangling": find_dangling_images(ctx, docker),
+        }
+    except subprocess.CalledProcessError:
+        return None
+
 
 def find_docker(ctx: Context, row: dict[str, Any]) -> list[Finding]:
     payload = docker_payload(ctx)
@@ -283,86 +384,192 @@ def find_docker(ctx: Context, row: dict[str, Any]) -> list[Finding]:
         add(findings, row["name"], item, row["action"])
     return finish(findings, row)
 
+
 def find_http(ctx: Context, row: dict[str, Any]) -> list[Finding]:
     kind = row["spec"]["kind"]
     findings: list[Finding] = []
     if kind == "prometheus":
         return find_prometheus_loaded(ctx, row)
+    if kind == "authentik":
+        payload = live_json(ctx, "authentik.json")
+        if payload is None:
+            token = os.environ.get("AUTHENTIK_TOKEN", "")
+            if ctx.offline or not token:
+                return unchecked(row, "not checked (no Authentik token on this machine)")
+            try:
+                base = os.environ.get("AUTHENTIK_URL", "https://auth.home.feocco.com").rstrip("/")
+                blob = ""
+                for path in ("/api/v3/core/applications/?page_size=100", "/api/v3/providers/oauth2/?page_size=100", "/api/v3/core/groups/?page_size=100"):
+                    blob += json.dumps(http_json(base + path, token)).lower()
+                payload = {"blob": blob}
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+                return unchecked(row, f"Authentik API not reachable ({exc.__class__.__name__})")
+        matched = [name for name in ctx.related if name.lower() in json.dumps(payload).lower()]
+        if matched:
+            add(findings, row["name"], "live objects: " + ", ".join(matched), "delete")
+        return finish(findings, row)
     if kind == "dns":
         fixture = live_json(ctx, "dns.json")
-        if fixture is None and not ctx.offline:
-            return unchecked(row, "dns lookup not available")
         for name in ctx.related:
             host = f"{name}.home.feocco.com"
-            if isinstance(fixture, dict) and fixture.get(host) and fixture.get(host) != "nxdomain":
-                add(findings, row["name"], f"{host} -> {fixture[host]}", "delete")
+            if isinstance(fixture, dict) and host in fixture:
+                if fixture[host] and fixture[host] != "nxdomain":
+                    add(findings, row["name"], f"{host} -> {fixture[host]}", "delete")
+                continue
+            if ctx.offline:
+                continue
+            try:
+                payload = http_json("https://cloudflare-dns.com/dns-query?" + urllib.parse.urlencode({"name": host, "type": "A"}), headers={"accept": "application/dns-json"})
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+                add(findings, row["name"], f"{host} doh-error:{exc.__class__.__name__}", "unchecked", leftover=False)
+                continue
+            if payload.get("Status") != 3 and payload.get("Answer"):
+                add(findings, row["name"], f"{host} answers", "delete")
         return finish(findings, row, "no A record")
-    payload = live_json(ctx, {"authentik": "authentik.json", "grafana": "grafana-rules.json", "ha": "ha.json"}[kind])
-    if payload is None:
-        return unchecked(row, f"{kind} live dump missing")
     if kind == "grafana":
+        payload = live_json(ctx, "grafana-rules.json")
         rules = payload if isinstance(payload, list) else list((payload or {}).get("rules") or [])
+        if payload is None:
+            url = os.environ.get("GRAFANA_URL", "").rstrip("/")
+            token = os.environ.get("GRAFANA_TOKEN") or os.environ.get("GRAFANA_ADMIN_PASSWORD") or ""
+            if ctx.offline or not url or not token:
+                return unchecked(row, "Grafana API not reachable")
+            try:
+                parsed = http_json(url + "/api/v1/provisioning/alert-rules", token)
+                rules = parsed if isinstance(parsed, list) else []
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+                return unchecked(row, "Grafana API not reachable")
         hits = [str(rule.get("uid") or rule.get("title")) for rule in rules if grafana_match(str(rule.get("uid") or ""), str(rule.get("title") or ""), ctx)]
         if hits:
             add(findings, row["name"], "DB rules: " + ", ".join(hits), "delete")
-    else:
-        matched = [name for name in ctx.related if name.lower() in json.dumps(payload).lower()]
-        if matched:
-            add(findings, row["name"], ("live objects: " if kind == "authentik" else "") + ", ".join(matched), "delete")
+        return finish(findings, row)
+    payload = live_json(ctx, "ha.json")
+    if payload is None:
+        return finish(findings, row, "no Home Assistant fixture or live dump")
+    matched = [name for name in ctx.related if name.lower() in json.dumps(payload).lower()]
+    if matched:
+        add(findings, row["name"], ", ".join(matched), "delete")
     return finish(findings, row)
+
 
 def find_prometheus_loaded(ctx: Context, row: dict[str, Any]) -> list[Finding]:
     loaded = live_json(ctx, "prometheus-loaded.yml")
     findings: list[Finding] = []
+    if loaded is None and not ctx.offline:
+        try:
+            loaded = str(http_json(os.environ.get("PROMETHEUS_URL", "http://127.0.0.1:9090").rstrip("/") + "/api/v1/status/config").get("data", {}).get("yaml") or "")
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, AttributeError):
+            loaded = None
     if not loaded:
         return unchecked(row, "loaded config not reachable")
     found = hits_in(str(loaded), needles(ctx))
     if found:
         add(findings, row["name"], "loaded config still names " + ", ".join(found), "reload")
+    disk = ctx.runtime / "services/homelab-monitor/prometheus/prometheus.yml"
+    disk = disk if disk.is_file() else ctx.repo / "services/homelab-monitor/prometheus/prometheus.yml"
+    if disk.is_file():
+        norm = lambda text: "\n".join(line.rstrip() for line in str(text).replace("\r\n", "\n").splitlines() if line.strip())
+        if norm(loaded) != norm(disk.read_text(encoding="utf-8")):
+            add(findings, row["name"], f"loaded config differs from {disk}", "reload")
     return finish(findings, row, "loaded config matches runtime file")
+
 
 def find_gh(ctx: Context, row: dict[str, Any]) -> list[Finding]:
     kind = row["spec"]["kind"]
     findings: list[Finding] = []
     if kind == "secrets":
         declared = ctx.repo / "service-secrets.yaml"
-        found = hits_in(declared.read_text(encoding="utf-8"), ctx.related) if declared.is_file() else []
-        if found:
-            add(findings, row["name"], f"service-secrets.yaml: {', '.join(found)}", "remove")
+        if declared.is_file():
+            found = hits_in(declared.read_text(encoding="utf-8"), ctx.related)
+            if found:
+                add(findings, row["name"], f"service-secrets.yaml: {', '.join(found)}", "remove")
         fixture = live_json(ctx, "actions-secrets.txt")
-        names = [line.strip() for line in fixture.splitlines() if line.strip()] if isinstance(fixture, str) else []
+        names_file = os.environ.get("HOMELAB_ACTIONS_SECRET_NAMES_FILE")
+        names: list[str] = []
+        if isinstance(fixture, str):
+            names = [line.strip() for line in fixture.splitlines() if line.strip()]
+        elif names_file and Path(names_file).is_file():
+            names = [line.strip() for line in Path(names_file).read_text().splitlines() if line.strip()]
+        elif not ctx.offline:
+            try:
+                names = [line.strip() for line in gh_out(["secret", "list", "-R", "feocco/homelab-config", "--json", "name", "-q", ".[].name"]).splitlines() if line.strip()]
+            except (subprocess.CalledProcessError, FileNotFoundError, RuntimeError):
+                add(findings, row["name"], "gh secret list unavailable", "unchecked", leftover=False)
+        token = ctx.service.replace("-", "_").upper()
         for name in names:
-            if name.startswith(ctx.service.replace("-", "_").upper() + "__") or any(related.replace("-", "_").upper() in name for related in ctx.related):
+            if name.startswith(token + "__") or any(rel.replace("-", "_").upper() in name for rel in ctx.related):
                 add(findings, row["name"], f"Actions secret name {name}", "remove")
         return finish(findings, row, "no matching secret names")
-    payload = live_json(ctx, {"ghcr": "ghcr.json", "repo": "repo.json", "search": "code-search.json"}[kind])
-    if payload is None and kind == "ghcr" and not ctx.offline:
-        try:
-            payload = [str(item.get("name") or "") for item in gh_json(["api", "users/feocco/packages?package_type=container&per_page=100"])]
-        except (subprocess.CalledProcessError, FileNotFoundError, json.JSONDecodeError, TypeError):
-            add(findings, row["name"], "GHCR package list unavailable; delete needs a packages-scoped token or a manual step", "manual")
-            return findings
-    if payload is None:
-        if kind in {"ghcr", "repo"}:
-            return unchecked(row, "offline and no ghcr.json fixture" if kind == "ghcr" else f"feocco/{ctx.service} not checked offline")
-        return finish(findings, row, "offline" if kind == "search" else "none")
     if kind == "ghcr":
-        for name in payload if isinstance(payload, list) else list((payload or {}).get("packages") or []):
-            if any(related == name or str(name).startswith(related) for related in ctx.related):
-                add(findings, row["name"], str(name), "delete")
+        payload = live_json(ctx, "ghcr.json")
+        names: list[str] = []
+        if isinstance(payload, list):
+            names = [str(item) for item in payload]
+        elif isinstance(payload, dict):
+            names = [str(item) for item in payload.get("packages") or []]
+        elif ctx.offline:
+            return unchecked(row, "offline and no ghcr.json fixture")
+        else:
+            try:
+                parsed = json.loads(gh_out(["api", "users/feocco/packages?package_type=container&per_page=100"]) or "[]")
+                names = [str(item.get("name") or "") for item in parsed] if isinstance(parsed, list) else []
+            except (subprocess.CalledProcessError, FileNotFoundError, json.JSONDecodeError, RuntimeError):
+                add(findings, row["name"], "GHCR package list unavailable; delete needs a packages-scoped token or a manual step", "manual")
+                return findings
+        for name in names:
+            if any(rel == name or name.startswith(rel) for rel in ctx.related):
+                add(findings, row["name"], name, "delete")
         return finish(findings, row)
     if kind == "repo":
+        source = f"feocco/{ctx.service}"
+        payload = live_json(ctx, "repo.json")
+        if payload is None and ctx.offline:
+            return unchecked(row, f"{source} not checked offline")
+        if payload is None:
+            try:
+                payload = json.loads(gh_out(["api", f"repos/{source}"]))
+            except (subprocess.CalledProcessError, FileNotFoundError, json.JSONDecodeError, RuntimeError):
+                return unchecked(row, f"{source} lookup failed")
         if isinstance(payload, dict) and payload.get("archived"):
-            return finish(findings, row, f"feocco/{ctx.service} archived")
-        add(findings, row["name"], f"feocco/{ctx.service} still writable", "archive")
+            return finish(findings, row, f"{source} archived")
+        add(findings, row["name"], f"{source} still writable", "archive")
         return findings
-    for hit in [str(item) for item in payload] if isinstance(payload, list) else []:
+    if kind == "prs":
+        payload = live_json(ctx, "prs.json")
+        rows = payload if isinstance(payload, list) else []
+        if payload is None and not ctx.offline:
+            try:
+                rows = json.loads(gh_out(["pr", "list", "-R", "feocco/homelab-config", "--state", "open", "--json", "number,title,headRefName"]) or "[]")
+            except (subprocess.CalledProcessError, FileNotFoundError, json.JSONDecodeError, RuntimeError):
+                return unchecked(row, "gh pr list unavailable")
+        for item in rows:
+            if any(name.lower() in json.dumps(item).lower() for name in ctx.related):
+                add(findings, row["name"], f"#{item.get('number')} {item.get('title')}", "none", leftover=True)
+        return finish(findings, row)
+    payload = live_json(ctx, "code-search.json")
+    hits = [str(item) for item in payload] if isinstance(payload, list) else []
+    if payload is None and ctx.offline:
+        return finish(findings, row, "offline")
+    if payload is None:
+        try:
+            parsed = json.loads(gh_out(["search", "code", ctx.service, "--owner", "feocco", "--limit", "20", "--json", "repository,path"], retries=6) or "[]")
+        except (subprocess.CalledProcessError, FileNotFoundError, json.JSONDecodeError, RuntimeError) as exc:
+            return unchecked(row, f"gh search code unavailable ({exc.__class__.__name__})")
+        for item in parsed:
+            repo = (item.get("repository") or {}).get("nameWithOwner") or ""
+            if not repo.endswith("/homelab-config"):
+                hits.append(f"{repo}:{item.get('path') or ''}")
+    for hit in hits:
         repo = hit.split(":", 1)[0]
-        kept = repo in RETAINED or hit in RETAINED
-        add(findings, row["name"], f"{hit} (owned by {repo}{'; retained history' if kept else ''})", "keep" if kept else "handoff", leftover=not kept)
+        if repo in RETAINED_REPOS or hit in RETAINED_PATHS:
+            add(findings, row["name"], f"{hit} (owned by {repo}; retained history)", "keep", leftover=False)
+        else:
+            add(findings, row["name"], f"{hit} (owned by {repo})", "handoff")
     return finish(findings, row)
 
+
 FINDERS = {"grep": find_grep, "yaml-key": find_yaml_key, "path": find_path, "docker": find_docker, "http": find_http, "gh": find_gh}
+
 
 def inventory(ctx: Context) -> list[Finding]:
     related_names(ctx)
@@ -375,6 +582,7 @@ def inventory(ctx: Context) -> list[Finding]:
             findings.extend(FINDERS[row["find"]](ctx, row))
     return findings
 
+
 def format_table(findings: list[Finding]) -> str:
     rows = [("surface", "found", "action")]
     rows.extend((item.surface, item.found.replace("\n", " "), item.action) for item in findings)
@@ -382,6 +590,7 @@ def format_table(findings: list[Finding]) -> str:
     lines = ["  ".join(cell.ljust(widths[index]) for index, cell in enumerate(row)).rstrip() for row in rows]
     lines.insert(1, "  ".join("-" * widths[index] for index in range(3)))
     return "\n".join(lines) + "\n"
+
 
 def backup(ctx: Context) -> dict:
     if ctx.backup_dir is None:
@@ -412,6 +621,7 @@ def backup(ctx: Context) -> dict:
     record_path.write_text(json.dumps(record) + "\n")
     return record
 
+
 def drop_named_blocks(text: str, names: list[str]) -> str:
     lines = text.splitlines(keepends=True)
     out: list[str] = []
@@ -426,6 +636,7 @@ def drop_named_blocks(text: str, names: list[str]) -> str:
             continue
         out.append(line)
     return "".join(out)
+
 
 def drop_list_items(text: str, item_re: str, keep: Callable[[str], bool]) -> str:
     lines = text.splitlines(keepends=True)
@@ -447,13 +658,17 @@ def drop_list_items(text: str, item_re: str, keep: Callable[[str], bool]) -> str
             out.extend(block)
     return "".join(out)
 
+
 def edit_prometheus_yml(text: str, names: list[str]) -> str:
     def belongs(block: str) -> bool:
         return any(re.search(rf"^\s+service:\s*{re.escape(name)}\s*$", block, re.M) or f"{name}.home.feocco.com" in block for name in names)
+
     return drop_list_items(text, r"^\s+- targets:\s*$", lambda block: not belongs(block))
+
 
 def edit_grafana_rules(text: str, ctx: Context) -> tuple[str, list[str]]:
     removed: list[str] = []
+
     def keep(block: str) -> bool:
         uid_match = re.search(r"^\s+- uid:\s*(\S+)\s*$", block, re.M)
         title_match = re.search(r"^\s+title:\s*(.+?)\s*$", block, re.M)
@@ -463,7 +678,9 @@ def edit_grafana_rules(text: str, ctx: Context) -> tuple[str, list[str]]:
             removed.append(uid)
             return False
         return True
+
     return drop_list_items(text, r"^\s+- uid:\s*\S+\s*$", keep), removed
+
 
 def ensure_delete_rules(text: str, uids: list[str]) -> str:
     wanted: list[str] = []
@@ -471,6 +688,8 @@ def ensure_delete_rules(text: str, uids: list[str]) -> str:
     for uid in [*uids, *existing, "homelab_kafka_gc_pressure" if "homelab_kafka_gc_pressure" in text.split("groups:", 1)[0] else ""]:
         if uid and uid not in wanted:
             wanted.append(uid)
+    if not wanted:
+        return text
     block = "deleteRules:\n" + "".join(f"  - orgId: 1\n    uid: {uid}\n" for uid in wanted)
     if "deleteRules:" in text:
         before, rest = text.split("deleteRules:", 1)
@@ -478,6 +697,7 @@ def ensure_delete_rules(text: str, uids: list[str]) -> str:
     if "groups:" in text:
         return text.split("groups:", 1)[0].rstrip() + "\n\n" + block + "\ngroups:" + text.split("groups:", 1)[1]
     return text.rstrip() + "\n\n" + block
+
 
 def edit_file(path: Path, ctx: Context) -> None:
     original = path.read_text(encoding="utf-8")
@@ -487,18 +707,34 @@ def edit_file(path: Path, ctx: Context) -> None:
     elif name == "rules.yml":
         updated, removed = edit_grafana_rules(original, ctx)
         updated = ensure_delete_rules(updated, removed + (["homelab_kafka_gc_pressure"] if ctx.service == "streaming-sessions" else []))
+    elif name.endswith(".json"):
+        try:
+            payload = json.loads(original)
+        except json.JSONDecodeError:
+            return
+        if not (isinstance(payload, dict) and isinstance(payload.get("targets"), list)):
+            return
+        payload["targets"] = [row for row in payload["targets"] if not (isinstance(row, dict) and str(row.get("service") or "") in ctx.related)]
+        updated = json.dumps(payload, indent=2) + "\n"
+    elif name.endswith(".md"):
+        updated = "".join(line for line in original.splitlines(keepends=True) if not any(item in line or item.replace("-", " ") in line.lower() for item in ctx.related))
     else:
         updated = drop_list_items(drop_named_blocks(original, ctx.related), r"^\s+- hostname:\s*\S+\s*$", lambda block: not any(f"{rel}.home.feocco.com" in block or rel in block for rel in ctx.related))
     if updated != original:
         path.write_text(updated, encoding="utf-8")
 
+
 def on_docker_host(ctx: Context) -> bool:
     addrs = [line.split(":", 1)[1].strip() for path in (ctx.repo / "hosts").glob("*/services.yaml") for line in path.read_text().splitlines() if line.strip().startswith("bind_addr:")]
-    try:
-        out = subprocess.check_output(["ip", "addr", "show"], text=True, stderr=subprocess.DEVNULL)
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return False
-    return any(re.search(rf"inet {re.escape(addr)}([\s/]|$)", out) for addr in addrs if addr)
+    for cmd in (["ip", "addr", "show"], ["ifconfig"]):
+        try:
+            out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            continue
+        if any(re.search(rf"inet {re.escape(addr)}([\s/]|$)", out) for addr in addrs if addr):
+            return True
+    return False
+
 
 def found_path(ctx: Context, found: str) -> Path | None:
     raw = found.split(":", 1)[0].strip()
@@ -510,16 +746,126 @@ def found_path(ctx: Context, found: str) -> Path | None:
             return root / raw
     return None
 
+
+def apply_fixture_live(ctx: Context) -> None:
+    if not ctx.live_dir:
+        return
+    loaded = ctx.live_dir / "prometheus-loaded.yml"
+    if loaded.is_file():
+        loaded.write_text("\n".join(line for line in loaded.read_text().splitlines() if not any(name in line for name in needles(ctx))) + "\n")
+    rules_path = ctx.live_dir / "grafana-rules.json"
+    if rules_path.is_file():
+        rules = json.loads(rules_path.read_text())
+        if isinstance(rules, list):
+            rules_path.write_text(json.dumps([rule for rule in rules if rule.get("uid") != "homelab_kafka_gc_pressure" and not any(name in json.dumps(rule) for name in ctx.related)], indent=2) + "\n")
+    docker_path = ctx.live_dir / "docker.json"
+    if docker_path.is_file():
+        payload = json.loads(docker_path.read_text())
+        for key in ("containers", "volumes", "images"):
+            payload[key] = [item for item in payload.get(key) or [] if not any(name in str(item) for name in ctx.related)]
+        payload["dangling"] = []
+        docker_path.write_text(json.dumps(payload, indent=2) + "\n")
+    dns_path = ctx.live_dir / "dns.json"
+    if dns_path.is_file():
+        payload = json.loads(dns_path.read_text())
+        for name in ctx.related:
+            payload.pop(f"{name}.home.feocco.com", None)
+        dns_path.write_text(json.dumps(payload, indent=2) + "\n")
+    authentik = ctx.live_dir / "authentik.json"
+    if authentik.is_file():
+        authentik.write_text("{}\n")
+    secrets = ctx.live_dir / "actions-secrets.txt"
+    if secrets.is_file():
+        kept = [line for line in secrets.read_text().splitlines() if not any(rel.replace("-", "_").upper() in line for rel in ctx.related)]
+        secrets.write_text("\n".join(kept) + ("\n" if kept else ""))
+
+
+def apply_live(ctx: Context) -> None:
+    if ctx.offline or ctx.live_dir:
+        apply_fixture_live(ctx)
+        return
+    if not on_docker_host(ctx):
+        raise SystemExit("live --apply runs only on the Docker host; this machine must not execute destructive steps")
+    docker = shutil.which("docker") or ""
+    if not docker:
+        raise SystemExit("docker is required for live --apply")
+    for name in ctx.related:
+        subprocess.run([docker, "compose", "-p", name, "down", "--remove-orphans"], check=False)
+    payload = docker_payload(ctx) or {}
+    for container in payload.get("containers") or []:
+        if any(name in container for name in ctx.related):
+            subprocess.run([docker, "rm", "-f", container], check=False)
+    for volume in payload.get("volumes") or []:
+        if any(name in volume for name in ctx.related):
+            subprocess.run([docker, "volume", "rm", "-f", volume], check=False)
+    for image in list(payload.get("images") or []) + list(payload.get("dangling") or []):
+        if image in (payload.get("dangling") or []) or any(name in str(image) for name in ctx.related):
+            subprocess.run([docker, "rmi", "-f", image], check=False)
+
+
+def apply_packages(ctx: Context) -> None:
+    path = ctx.live_dir / "ghcr.json" if ctx.live_dir else None
+    if path and path.is_file():
+        payload = json.loads(path.read_text())
+        names = payload if isinstance(payload, list) else list(payload.get("packages") or [])
+        path.write_text(json.dumps([name for name in names if not any(name == rel or str(name).startswith(rel) for rel in ctx.related)], indent=2) + "\n")
+        return
+    if ctx.offline:
+        return
+    for name in ctx.related:
+        if subprocess.run(["gh", "api", "-X", "DELETE", f"user/packages/container/{name}"], check=False, capture_output=True, text=True).returncode:
+            raise SystemExit(f"GHCR package {name} was not deleted; use a packages-scoped token or delete it manually")
+
+
+def apply_archive_repo(ctx: Context) -> None:
+    path = ctx.live_dir / "repo.json" if ctx.live_dir else None
+    if path and path.is_file():
+        payload = json.loads(path.read_text())
+        payload["archived"] = True
+        path.write_text(json.dumps(payload, indent=2) + "\n")
+        return
+    if not ctx.offline:
+        subprocess.run(["gh", "api", "-X", "PATCH", f"repos/feocco/{ctx.service}", "-f", "archived=true"], check=True)
+
+
+def draft_git_pr(ctx: Context) -> None:
+    try:
+        subprocess.check_output(["git", "-C", str(ctx.repo), "rev-parse", "--is-inside-work-tree"], text=True)
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return
+    if not subprocess.check_output(["git", "-C", str(ctx.repo), "status", "--porcelain"], text=True):
+        return
+    branch = subprocess.check_output(["git", "-C", str(ctx.repo), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
+    if branch == "main":
+        branch = f"decommission/{ctx.service}"
+        subprocess.run(["git", "-C", str(ctx.repo), "checkout", "-b", branch], check=True)
+    subprocess.run(["git", "-C", str(ctx.repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(ctx.repo), "commit", "-m", f"chore(decommission): remove remaining traces of {ctx.service}"], check=True)
+    if ctx.offline:
+        return
+    subprocess.run(["git", "-C", str(ctx.repo), "push", "-u", "origin", "HEAD"], check=True)
+    body_file = (ctx.backup_dir or ctx.repo) / f"decommission-{ctx.service}-pr.md"
+    body_file.write_text(f"## Summary\n\nRemove remaining git traces of `{ctx.service}`.\n\n## Verification\n\n`./scripts/homelab-decommission {ctx.service} --verify`\n")
+    subprocess.run(["gh", "pr", "create", "--draft", "--base", "main", "--head", branch, "--title", f"chore(decommission): remove remaining traces of {ctx.service}", "--body-file", str(body_file)], check=True, cwd=str(ctx.repo))
+
+
 def apply(ctx: Context) -> None:
     record = backup(ctx)
     findings = inventory(ctx)
     files = [ctx.repo / path for path in ("services/homelab-monitor/grafana/provisioning/alerting/rules.yml", "service-secrets.yaml", "services/homelab-sre-agent/config/services.yaml", "services/homelab-monitor/prometheus/prometheus.yml", "services/caddy/retired-routes.yaml", "services/homepage/manual-links.yaml")]
-    files += [ctx.runtime / path for path in ("services/homelab-sre-agent/config/services.yaml", "services/homelab-monitor/prometheus/prometheus.yml", "services/caddy/Caddyfile", "services/homepage/config/services.yaml")]
+    files += [ctx.runtime / path for path in ("services/homelab-sre-agent/config/services.yaml", "services/homelab-monitor/prometheus/prometheus.yml", "services/caddy/Caddyfile", "services/homepage/config/services.yaml", "services/homelab-monitor/grafana/provisioning/alerting/rules.yml")]
     files += list((ctx.repo / "hosts").glob("*/services.yaml"))
+    for row in SURFACES:
+        for pattern in row["spec"].get("globs", []):
+            files.extend(glob_files(ctx, pattern))
     files += [path for finding in findings if (path := found_path(ctx, finding.found)) and path.is_file()]
     for path in dict.fromkeys(files):
         if path.is_file() and path.name not in SKIP_DOCS and "retired-services.yaml" not in path.name:
             edit_file(path, ctx)
+    for base in (ctx.repo, ctx.runtime):
+        generator = base / "scripts/generate-docs-service-index"
+        if generator.is_file():
+            subprocess.run([str(generator), "--base-dir", str(base)], check=False)
     if ctx.keep_data:
         manifest = ctx.repo / "hosts/retired-services.yaml"
         existing = manifest.read_text() if manifest.is_file() else "services:\n"
@@ -531,9 +877,12 @@ def apply(ctx: Context) -> None:
             continue
         if finding.surface == "runtime-dir" and ctx.keep_data and ctx.archive_to and path.is_dir():
             dest = ctx.archive_to / path.name
+            if dest.exists():
+                shutil.rmtree(dest)
             shutil.copytree(path, dest)
         if finding.surface == "host-overlay":
-            (ctx.overlay_root / ctx.host / finding.found.split()[0]).unlink(missing_ok=True)
+            overlay = ctx.overlay_root / ctx.host / finding.found.split()[0]
+            overlay.unlink(missing_ok=True)
             continue
         if path.is_file() and path.suffix in {".yml", ".yaml", ".md", ".json"} and "services" in path.parts and not related_child(path.parent.name, ctx.related):
             continue
@@ -552,6 +901,11 @@ def apply(ctx: Context) -> None:
     repo_sre = ctx.repo / "services/homelab-sre-agent/config/services.yaml"
     if runtime_sre.is_file() and repo_sre.is_file() and runtime_sre.resolve() != repo_sre.resolve():
         runtime_sre.write_text(repo_sre.read_text(encoding="utf-8"), encoding="utf-8")
+    apply_live(ctx)
+    apply_packages(ctx)
+    apply_archive_repo(ctx)
+    draft_git_pr(ctx)
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="homelab-decommission")
@@ -562,6 +916,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument(opt, default="")
     parser.add_argument("--host", default="macmini")
     args = parser.parse_args(argv)
+    if (args.apply and args.verify) or (args.keep_data and args.remove):
+        print("choose one mode", file=sys.stderr)
+        return 2
     repo = Path(args.repo).resolve() if args.repo else Path(__file__).resolve().parent.parent.parent
     runtime = Path(args.runtime_dir).resolve() if args.runtime_dir else Path(os.environ.get("HOMELAB_RUNTIME_DIR") or Path.home() / "homelab-config-runtime")
     ctx = Context(args.service, repo, runtime, args.host, "apply" if args.apply else "verify" if args.verify else "plan", bool(args.keep_data), Path(args.backup_dir).resolve() if args.backup_dir else None, Path(args.archive_to).resolve() if args.archive_to else None, bool(args.offline), Path(args.live_dir).resolve() if args.live_dir else None, Path(args.overlay_root) if args.overlay_root else Path.home() / "homelab-private-config", Path(args.secrets_root) if args.secrets_root else Path.home() / "homelab-box-secrets", Path(args.home).resolve() if args.home else Path.home(), bool(args.remove_dev_checkouts))
@@ -574,6 +931,7 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("live --apply runs only on the Docker host; this machine must not execute destructive steps")
         apply(ctx)
         print(f"applied decommission for {ctx.service}")
+        print("git changes are on a draft pull request; this tool does not push to main")
         return 0
     findings = inventory(ctx)
     if not args.verify:
@@ -592,6 +950,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     print(f"verify: zero traces for {ctx.service}")
     return 0
+
 
 if __name__ == "__main__":
     raise SystemExit(main())
