@@ -1072,15 +1072,15 @@ def inventory_other_repos(ctx: Context) -> list[Finding]:
 
 def inventory_backup_copies(ctx: Context) -> list[Finding]:
     findings: list[Finding] = []
-    roots = [
-        ctx.runtime / "services" / "homelab-backup" / "data",
-        ctx.repo / "services" / "homelab-backup" / "data",
-    ]
-    present = [root for root in roots if root.is_dir()]
-    if not present:
-        unchecked(findings, "backup-copies", "backup data dir missing")
+    runtime_data = ctx.runtime / "services" / "homelab-backup" / "data"
+    if not runtime_data.is_dir():
+        unchecked(findings, "backup-copies", f"backup data dir missing: {runtime_data}")
         return findings
-    for root in present:
+    roots = [runtime_data]
+    repo_data = ctx.repo / "services" / "homelab-backup" / "data"
+    if repo_data.is_dir() and repo_data.resolve() != runtime_data.resolve():
+        roots.append(repo_data)
+    for root in roots:
         for path in root.iterdir():
             if any(path.name == name or path.name.startswith(name) for name in ctx.related):
                 add(findings, "backup-copies", str(path), "remove")

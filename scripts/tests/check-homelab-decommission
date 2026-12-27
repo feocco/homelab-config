@@ -77,6 +77,7 @@ def seed(root: Path) -> dict[str, Path]:
     shutil.copy(REPO / "scripts" / "lib" / "homelab_catalog.py", repo / "scripts" / "lib" / "homelab_catalog.py")
 
     write(runtime / "services" / SERVICE / "data" / "state.txt", "keep-me\n")
+    (runtime / "services" / "homelab-backup" / "data").mkdir(parents=True, exist_ok=True)
     write(runtime / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml",
           (repo / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml").read_text())
     write(overlay / "macmini" / f"{SERVICE}.env", "DEMO_SVC_TOKEN=not-a-real-secret\n")
@@ -345,6 +346,20 @@ def main() -> int:
         absent_verify = run([*absent_args, "--verify"])
         expect(absent_verify.returncode != 0, "absent-runtime verify fails", absent_verify)
         expect("unchecked" in absent_verify.stdout, "absent-runtime verify names unchecked surfaces", absent_verify)
+
+        no_backup = seed(Path(raw) / "no-backup")
+        shutil.rmtree(no_backup["runtime"] / "services" / "homelab-backup" / "data")
+        no_backup_plan = run([*common(no_backup), "--plan"])
+        expect(
+            re.search(r"^backup-copies\s+.*\bunchecked\b", no_backup_plan.stdout, re.M),
+            "missing backup data dir is unchecked",
+            no_backup_plan,
+        )
+        expect(
+            not re.search(r"^backup-copies\s+none\b", no_backup_plan.stdout, re.M),
+            "missing backup data dir is not none",
+            no_backup_plan,
+        )
 
         history = seed(Path(raw) / "history")
         write(history["live"] / "code-search.json", json.dumps([
