@@ -1,0 +1,108 @@
+#!/bin/bash
+set -euo pipefail
+# Copy the Mac mini private feedback registry into the already-mounted
+# homelab-functions config directory. The Compose file keeps
+# ./config:/app/config:ro; this script does not add or replace a mount.
+#
+# Source (never committed):
+#   ${HOMELAB_PRIVATE_CONFIG_DIR:-<runtime-parent>/homelab-private-config}/<host>/homelab-functions/feedback-routes.json
+# Destination (gitignored runtime file, visible at /app/config/feedback-routes.json):
+#   <deploy-base-dir>/services/homelab-functions/config/feedback-routes.json
+#
+# The source file must be a regular file with mode 600. A missing source
+# removes any stale runtime copy and leaves deploy going. File contents are
+# never printed.
+
+usage() {
+  cat <<'EOF'
+Usage:
+  install-homelab-functions-feedback-routes --deploy-base-dir DIR [--host HOST] [--dry-run]
+EOF
+}
+
+HOST="macmini"
+DEPLOY_BASE_DIR=""
+DRY_RUN="false"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --deploy-base-dir)
+      DEPLOY_BASE_DIR="${2:?--deploy-base-dir requires a value}"
+      shift 2
+      ;;
+    --host)
+      HOST="${2:?--host requires a value}"
+      shift 2
+      ;;
+    --dry-run)
+      DRY_RUN="true"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -z "${DEPLOY_BASE_DIR}" ]]; then
+  echo "--deploy-base-dir is required" >&2
+  usage >&2
+  exit 2
+fi
+
+file_mode() {
+  stat -c %a "$1" 2>/dev/null || stat -f %OLp "$1"
+}
+
+# The Mac mini deploy runner overrides HOME before compose up. Resolve the
+# private overlay from the runtime tree parent, which stays the real host home.
+private_root="${HOMELAB_PRIVATE_CONFIG_DIR:-$(dirname "${DEPLOY_BASE_DIR}")/homelab-private-config}"
+source_file="${private_root}/${HOST}/homelab-functions/feedback-routes.json"
+dest_dir="${DEPLOY_BASE_DIR}/services/homelab-functions/config"
+dest_file="${dest_dir}/feedback-routes.json"
+
+if [[ "${DRY_RUN}" == "true" ]]; then
+  if [[ -f "${source_file}" ]]; then
+    echo "Would install Homelab Functions feedback routes from the host private overlay"
+  else
+    echo "Would skip Homelab Functions feedback routes; private overlay file is absent"
+  fi
+  exit 0
+fi
+
+if [[ ! -e "${source_file}" ]]; then
+  if [[ -e "${dest_file}" ]]; then
+    rm -f "${dest_file}"
+    echo "Removed stale Homelab Functions feedback routes; private overlay file is absent"
+  else
+    echo "Homelab Functions feedback routes overlay is absent; leaving /app/config without that file"
+  fi
+  exit 0
+fi
+
+if [[ ! -f "${source_file}" || -L "${source_file}" ]]; then
+  echo "Refusing Homelab Functions feedback routes: private overlay path is not a regular file" >&2
+  exit 2
+fi
+
+mode="$(file_mode "${source_file}")"
+if [[ "${mode}" != "600" ]]; then
+  echo "Refusing Homelab Functions feedback routes: private overlay file must be mode 600" >&2
+  exit 2
+fi
+
+mkdir -p "${dest_dir}"
+umask 077
+tmp_file="$(mktemp "${dest_dir}/feedback-routes.json.tmp.XXXXXX")"
+trap 'rm -f "${tmp_file}"' EXIT
+cp "${source_file}" "${tmp_file}"
+chmod 600 "${tmp_file}"
+mv -f "${tmp_file}" "${dest_file}"
+trap - EXIT
+echo "Installed Homelab Functions feedback routes into the existing config directory"

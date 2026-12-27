@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+SCRIPT="${REPO_DIR}/scripts/install-homelab-functions-feedback-routes"
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "${tmp_dir}"' EXIT
+
+fail() {
+  echo "$1" >&2
+  exit 1
+}
+
+if git -C "${REPO_DIR}" ls-files --error-unmatch services/homelab-functions/config/feedback-routes.json >/dev/null 2>&1; then
+  fail "feedback-routes.json must not be tracked"
+fi
+
+if grep -q 'feedback-routes.json' "${REPO_DIR}/services/homelab-functions/docker-compose.yml"; then
+  fail "compose must keep the existing ./config mount and must not add a feedback-routes bind"
+fi
+
+runtime="${tmp_dir}/homelab-config-runtime"
+private_root="${tmp_dir}/homelab-private-config"
+source_dir="${private_root}/macmini/homelab-functions"
+mkdir -p "${runtime}/services/homelab-functions/config" "${source_dir}"
+
+# Missing overlay is optional: deploy continues and no runtime file appears.
+missing_out="$("${SCRIPT}" --deploy-base-dir "${runtime}" --host macmini)"
+[[ "${missing_out}" == *"overlay is absent"* ]] || fail "missing overlay should skip: ${missing_out}"
+[[ ! -e "${runtime}/services/homelab-functions/config/feedback-routes.json" ]] || fail "missing overlay must not create a runtime file"
+
+# Dry-run names the overlay without writing.
+dry_out="$("${SCRIPT}" --deploy-base-dir "${runtime}" --host macmini --dry-run)"
+[[ "${dry_out}" == *"Would skip Homelab Functions feedback routes"* ]] || fail "dry-run should report a missing overlay"
+
+# A mode other than 600 is refused. Contents stay off stdout.
+printf '%s\n' '{"example-bot":{"owner":"Example Bot","url":"https://hooks.example.test/feedback","key":"replace_me"}}' \
+  > "${source_dir}/feedback-routes.json"
+chmod 644 "${source_dir}/feedback-routes.json"
+if "${SCRIPT}" --deploy-base-dir "${runtime}" --host macmini >"${tmp_dir}/mode.out" 2>"${tmp_dir}/mode.err"; then
+  fail "mode 644 overlay should be refused"
+fi
+grep -q 'mode 600' "${tmp_dir}/mode.err" || fail "mode refusal should name mode 600"
+if grep -q 'replace_me' "${tmp_dir}/mode.out" "${tmp_dir}/mode.err"; then
+  fail "installer must not print registry contents"
+fi
+
+chmod 600 "${source_dir}/feedback-routes.json"
+install_out="$("${SCRIPT}" --deploy-base-dir "${runtime}" --host macmini)"
+[[ "${install_out}" == *"Installed Homelab Functions feedback routes"* ]] || fail "install should succeed: ${install_out}"
+dest="${runtime}/services/homelab-functions/config/feedback-routes.json"
+[[ -f "${dest}" ]] || fail "runtime config file missing after install"
+mode="$(stat -c %a "${dest}" 2>/dev/null || stat -f %OLp "${dest}")"
+[[ "${mode}" == "600" ]] || fail "runtime copy must be mode 600, got ${mode}"
+cmp -s "${source_dir}/feedback-routes.json" "${dest}" || fail "runtime copy must match the private overlay"
+if grep -q 'replace_me' <<<"${install_out}"; then
+  fail "successful install must not print registry contents"
+fi
+
+# Removing the overlay on a later deploy drops the runtime copy.
+rm -f "${source_dir}/feedback-routes.json"
+remove_out="$("${SCRIPT}" --deploy-base-dir "${runtime}" --host macmini)"
+[[ "${remove_out}" == *"Removed stale Homelab Functions feedback routes"* ]] || fail "absent overlay should remove the runtime copy"
+[[ ! -e "${dest}" ]] || fail "runtime copy should be gone after the overlay disappears"
+
+# HOMELAB_PRIVATE_CONFIG_DIR overrides the runtime-parent lookup.
+alt_root="${tmp_dir}/alt-private"
+mkdir -p "${alt_root}/macmini/homelab-functions"
+printf '%s\n' '{"example-service":{"owner":"Example Service"}}' > "${alt_root}/macmini/homelab-functions/feedback-routes.json"
+chmod 600 "${alt_root}/macmini/homelab-functions/feedback-routes.json"
+HOMELAB_PRIVATE_CONFIG_DIR="${alt_root}" "${SCRIPT}" --deploy-base-dir "${runtime}" --host macmini >/dev/null
+cmp -s "${alt_root}/macmini/homelab-functions/feedback-routes.json" "${dest}" || fail "HOMELAB_PRIVATE_CONFIG_DIR should select the overlay root"
+
+deploy_dry_run="$("${REPO_DIR}/scripts/homelab-deploy" --host macmini homelab-functions --dry-run --deploy-base-dir "${REPO_DIR}")"
+[[ "${deploy_dry_run}" == *"Would generate Homelab Functions catalog config"* ]] || fail "dry-run should still generate catalog config"
+[[ "${deploy_dry_run}" == *"Would skip Homelab Functions feedback routes"* || "${deploy_dry_run}" == *"Would install Homelab Functions feedback routes"* ]] \
+  || fail "dry-run should mention feedback routes delivery"
+
+echo "Homelab Functions feedback routes checks passed."
