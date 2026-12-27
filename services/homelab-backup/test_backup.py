@@ -6,7 +6,10 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import plistlib
+import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -238,6 +241,20 @@ class MarkerGate(unittest.TestCase):
         ok, detail = module.homelab_backup_marker_status(missing, missing / ".maclabdata-target", data_volume)
         self.assertFalse(ok)
         self.assertIn("not mounted", detail)
+
+    def test_cutover_reads_volume_uuid_from_a_pipe(self):
+        script = (HERE.parents[1] / "scripts/cutover-homelab-backup-store").read_text()
+        match = re.search(r"python3 -c '([^']+)'", script)
+        self.assertIsNotNone(match)
+        payload = plistlib.dumps({"VolumeUUID": "E9A37763-9DF2-4511-BE33-4BEE7C5248BA"})
+        reader, writer = os.pipe()
+        os.write(writer, payload)
+        os.close(writer)
+        with os.fdopen(reader, "rb") as pipe:
+            self.assertFalse(pipe.seekable())
+            proc = subprocess.run(["python3", "-c", match.group(1)], stdin=pipe, capture_output=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+        self.assertEqual(proc.stdout.decode().strip(), "E9A37763-9DF2-4511-BE33-4BEE7C5248BA")
 
 
 class FilesSchedule(Fixture):

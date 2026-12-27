@@ -20,7 +20,7 @@ if [[ "$(stat -f %d "${volume}")" == "$(stat -f %d /System/Volumes/Data)" ]]; th
   echo "${volume} is not a mount point" >&2
   exit 1
 fi
-uuid="$(diskutil info -plist "${volume}" | python3 -c 'import plistlib,sys; print(plistlib.load(sys.stdin.buffer)["VolumeUUID"])')"
+uuid="$(diskutil info -plist "${volume}" | python3 -c 'import plistlib,sys; print(plistlib.loads(sys.stdin.buffer.read())["VolumeUUID"])')"
 if [[ -z "${uuid}" ]]; then
   echo "MaclabData VolumeUUID is missing" >&2
   exit 1
