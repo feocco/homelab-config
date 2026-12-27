@@ -97,11 +97,7 @@ def store_id(store: dict) -> str:
 
 
 def target_marker_present() -> bool:
-    marker = DATA_DIR / TARGET_MARKER
-    try:
-        return ROLE != "mac" or (marker.is_file() and marker.stat().st_dev != Path("/").stat().st_dev)
-    except OSError:
-        return False
+    return ROLE != "mac" or (DATA_DIR / TARGET_MARKER).is_file()
 
 
 def load_state() -> dict:

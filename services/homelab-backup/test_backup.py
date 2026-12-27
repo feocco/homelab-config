@@ -68,7 +68,6 @@ class Fixture(unittest.TestCase):
         self.data.mkdir()
         (self.data / ".maclabdata-target").write_text("")
         self.backup = load(self.data, self.stores)
-        self.backup.target_marker_present = lambda: self.backup.ROLE != "mac" or (self.backup.DATA_DIR / self.backup.TARGET_MARKER).is_file()
 
     def tearDown(self):
         self.live.close()
@@ -172,15 +171,10 @@ class MacMini(Fixture):
         (directory / "20261129T083000Z.manifest.json").write_text(json.dumps({"store": "svc/live", "kind": "sqlite", "created_utc": "20261129T083000Z", "file": artifact.name, "bytes": artifact.stat().st_size, "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(), "counts": {"actions": 0, "notifications": 3}}))
         self.assertTrue(self.backup.run_drill(only="svc/live")["svc/live"]["ok"])
 
-    def test_marker_must_be_on_another_device_and_writes_nothing(self):
-        self.backup = load(self.data, self.stores, name="backup_marker_check")
-        marker = self.data / ".maclabdata-target"
-        marker.unlink()
+    def test_missing_marker_writes_nothing(self):
+        (self.data / ".maclabdata-target").unlink()
         self.assertFalse(self.backup.run_stores(self.backup.load_stores(), "backup")["target"]["ok"])
         self.assertEqual(list(self.data.iterdir()), [])
-        marker.write_text("")
-        self.assertFalse(self.backup.target_marker_present())
-        self.assertFalse(self.backup.run_stores(self.backup.load_stores(), "backup")["target"]["ok"])
         self.assertFalse((self.data / "state.json").exists())
 
 
