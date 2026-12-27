@@ -96,9 +96,48 @@ jobs:
       - name: Refuse a ref other than main
         run: scripts/require-main-ref
 
+  # Probe from macmini: the nasfeo runner cannot start this job while the NAS
+  # is down, and timeout-minutes does not run until a runner picks the job up.
+  nasfeo-reachable:
+    name: Check nasfeo reachable
+    needs: [preflight, require-main]
+    runs-on: [self-hosted, macmini]
+    if: github.repository == 'feocco/homelab-config' && success() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.host == 'nasfeo' || inputs.host == 'all')))
+    outputs:
+      up: ${{ steps.probe.outputs.up }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+
+      - name: Probe nasfeo
+        id: probe
+        run: |
+          python3 - <<'PY'
+          import importlib.machinery
+          import importlib.util
+          import os
+          import pathlib
+
+          path = pathlib.Path("scripts/validate-service-rollout")
+          loader = importlib.machinery.SourceFileLoader("validate_service_rollout", str(path))
+          spec = importlib.util.spec_from_loader(loader.name, loader)
+          module = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(module)
+          reason = module.tcp_unreachable_reason(
+              "http://nasfeo.taildf3445.ts.net:8095/health", timeout=3
+          )
+          output = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+          if reason:
+              print(f"skipped: host down ({reason})")
+              output.write_text("up=false\n", encoding="utf-8")
+          else:
+              print("nasfeo is reachable")
+              output.write_text("up=true\n", encoding="utf-8")
+          PY
+
   deploy-nasfeo:
     name: Deploy nasfeo
-    needs: [preflight, require-main]
+    needs: [preflight, require-main, nasfeo-reachable]
     runs-on: [self-hosted, nasfeo]
     # One deploy at a time per host. A newer run waiting in the queue replaces
     # an older waiting one (the guard's base SHA still deploys its changes); a
@@ -108,7 +147,7 @@ jobs:
       cancel-in-progress: false
     # Never run untrusted/fork work on self-hosted runners. Keep this repo-only
     # guard even if PR triggers are added later by mistake.
-    if: github.repository == 'feocco/homelab-config' && success() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.host == 'nasfeo' || inputs.host == 'all')))
+    if: github.repository == 'feocco/homelab-config' && success() && needs.nasfeo-reachable.outputs.up == 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.host == 'nasfeo' || inputs.host == 'all')))
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0

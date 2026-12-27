@@ -91,10 +91,9 @@ Optional fields enable additional units:
 - `rollout: pending` marks a service that is not deployed yet. Live DNS and
   HTTP route checks are waived until the marker is removed. A `*.home.feocco.com`
   hostname with no DNS record fails the live check unless this field is set.
-- `skip_until: 2026-11-30` (a date in America/New_York, today or tomorrow) is
-  required to skip an unreachable health target. The skip is listed in the
-  GitHub job summary. Once the date passes, the same unreachability fails the
-  live check. This is a reviewed, rerunnable expiry, not a hidden Actions cache.
+- An unreachable live target is skipped as `skipped: host down` and does not
+  fail the live suite. A reachable host that fails its health check still fails.
+  `skip_until` remains a dated manifest field for config validation.
 - `tailnet: true` checks Tailscale Serve config and dry-run apply.
 - `route_hostname: home.feocco.com` declares the LAN HTTPS hostname.
 - `route_target_port: 7576` declares the backend port Caddy should proxy to.

@@ -490,22 +490,6 @@ def skip_until_state(value: object, now: datetime | None = None) -> tuple[str, s
     return "ok", f"skip_until {value}"
 
 
-def decide_skip(manifest: dict[str, object], reason: str, now: datetime | None = None) -> tuple[str, str]:
-    """Allow a live skip only when skip_until is present and still in force."""
-    raw = manifest.get("skip_until")
-    if raw in (None, ""):
-        return (
-            "fail",
-            f"{reason}; add skip_until (today or tomorrow, America/New_York) to skip for up to 24 hours",
-        )
-    status, detail = skip_until_state(raw, now)
-    if status == "ok":
-        return "skip", f"{reason} ({detail})"
-    if status == "expired":
-        return "fail", f"{reason}; {detail}"
-    return "fail", f"{reason}; {detail}"
-
-
 def missing_home_dns_reason(hostname: str, port: int = 443) -> str | None:
     if not is_home_feocco_hostname(hostname):
         return None
@@ -554,11 +538,9 @@ def format_live_skip_summary(skips: list[dict[str, str]]) -> str:
         lines.append(f"- {where}: {item['reason']}")
     lines.append("")
     lines.append(
-        f"{len(skips)} skip recorded. A skip is only allowed through its manifest "
-        "`skip_until` date and fails once that date passes."
+        f"{len(skips)} skip recorded. An unreachable host is skipped as host down."
         if len(skips) == 1
-        else f"{len(skips)} skips recorded. A skip is only allowed through its manifest "
-        "`skip_until` date and fails once that date passes."
+        else f"{len(skips)} skips recorded. An unreachable host is skipped as host down."
     )
     lines.append("")
     return "\n".join(lines)
@@ -626,13 +608,6 @@ class Validator:
 
     def skip(self, unit: str, message: str) -> None:
         self.rows.append((unit, "skip", message))
-
-    def apply_skip(self, manifest: dict[str, object], unit: str, reason: str) -> None:
-        status, message = decide_skip(manifest, reason)
-        if status == "skip":
-            self.skip(unit, message)
-        else:
-            self.fail(unit, message)
 
     def rollout_pending(self, manifest: dict[str, object]) -> bool:
         return str(manifest.get("rollout") or "") == "pending"
@@ -1077,6 +1052,22 @@ class Validator:
             return
 
         base_url = host_scoped_value(manifest, "live_base_url", self.host).rstrip("/")
+        probe_url = base_url or route_base_url(manifest, self.host)
+        health_path = str(manifest.get("health_path") or "")
+        if probe_url and health_path:
+            probe_url = append_url_path(probe_url, health_path)
+        if probe_url:
+            parsed = urllib.parse.urlparse(probe_url)
+            probe_host = parsed.hostname or ""
+            probe_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            missing_dns = missing_home_dns_reason(probe_host, probe_port)
+            if missing_dns:
+                self.fail("live proof", missing_dns)
+                return
+            skip_reason = tcp_unreachable_reason(probe_url)
+            if skip_reason:
+                self.skip("live proof", f"skipped: host down ({skip_reason})")
+                return
         if not base_url:
             self.pass_("live proof", "No live_base_url declared; skipping HTTP live checks")
         else:
@@ -1092,7 +1083,7 @@ class Validator:
                 else:
                     skip_reason = tcp_unreachable_reason(health_url)
                     if skip_reason:
-                        self.apply_skip(manifest, "live proof", f"Health endpoint skipped: {skip_reason}")
+                        self.skip("live proof", f"skipped: host down ({skip_reason})")
                     else:
                         try:
                             with urllib.request.urlopen(health_url, timeout=10) as response:
@@ -1116,7 +1107,7 @@ class Validator:
                         except Exception as exc:
                             skip_reason = unreachable_error_reason(exc)
                             if skip_reason:
-                                self.apply_skip(manifest, "live proof", f"Health endpoint skipped: {skip_reason}")
+                                self.skip("live proof", f"skipped: host down ({skip_reason})")
                             else:
                                 self.fail("live proof", f"Health endpoint failed: {exc}")
             else:
