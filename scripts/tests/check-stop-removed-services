@@ -257,16 +257,17 @@ PY
 EOF
       done
     } > "${dir}/docker-compose.yml"
-    (cd "${dir}" && docker compose -p "${project}" create >/dev/null 2>&1)
+    if ! (cd "${dir}" && docker compose -p "${project}" create >/dev/null); then
+      echo "FAIL docker compose -p ${project} create failed"
+      fail=1
+    fi
     rm -f "${dir}/docker-compose.yml"
   }
   start_stack streaming-sessions streaming-sessions-api streaming-sessions-collector streaming-sessions-materializer
   start_stack streaming-sessions-kafka streaming-sessions-kafka streaming-sessions-kafka-jmx
   start_stack streaming-sessions-postgres streaming-sessions-postgres
 
-  "${DEPLOY}" --host macmini --stop-removed --base-dir "${pruned_repo}" --deploy-base-dir "${pruned_runtime}" >/dev/null
-
-  leftover=""
+  missing=""
   for name in \
     streaming-sessions-api \
     streaming-sessions-collector \
@@ -275,17 +276,37 @@ EOF
     streaming-sessions-kafka-jmx \
     streaming-sessions-postgres
   do
-    if docker inspect "${name}" >/dev/null 2>&1; then
-      leftover="${leftover} ${name}"
+    if ! docker inspect "${name}" >/dev/null 2>&1; then
+      missing="${missing} ${name}"
     fi
   done
-  if [[ -n "${leftover}" ]]; then
-    echo "FAIL stop-removed left containers running after compose prune:${leftover}"
+  if [[ -n "${missing}" ]]; then
+    echo "FAIL live compose-project stop proof missing containers before stop-removed:${missing}"
     fail=1
-    docker rm -f streaming-sessions-api streaming-sessions-collector streaming-sessions-materializer \
-      streaming-sessions-kafka streaming-sessions-kafka-jmx streaming-sessions-postgres >/dev/null 2>&1 || true
   else
-    echo "ok stop-removed compose-downs api, collector, materializer, kafka, kafka-jmx, and postgres after compose prune"
+    "${DEPLOY}" --host macmini --stop-removed --base-dir "${pruned_repo}" --deploy-base-dir "${pruned_runtime}" >/dev/null
+
+    leftover=""
+    for name in \
+      streaming-sessions-api \
+      streaming-sessions-collector \
+      streaming-sessions-materializer \
+      streaming-sessions-kafka \
+      streaming-sessions-kafka-jmx \
+      streaming-sessions-postgres
+    do
+      if docker inspect "${name}" >/dev/null 2>&1; then
+        leftover="${leftover} ${name}"
+      fi
+    done
+    if [[ -n "${leftover}" ]]; then
+      echo "FAIL stop-removed left containers running after compose prune:${leftover}"
+      fail=1
+      docker rm -f streaming-sessions-api streaming-sessions-collector streaming-sessions-materializer \
+        streaming-sessions-kafka streaming-sessions-kafka-jmx streaming-sessions-postgres >/dev/null 2>&1 || true
+    else
+      echo "ok stop-removed compose-downs api, collector, materializer, kafka, kafka-jmx, and postgres after compose prune"
+    fi
   fi
 else
   echo "ok skipped live compose-project stop proof; docker compose is not available"
