@@ -227,6 +227,18 @@ class MarkerGate(unittest.TestCase):
         ok, _ = module.homelab_backup_marker_status(volume, marker, data_volume, uuid_fn=lambda _v: "volume-uuid", stat_fn=lambda path: other if path == volume else same)
         self.assertTrue(ok)
 
+    def test_gate_refuses_absent_volume(self):
+        module = self.load_validator()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        missing = root / "MaclabData"
+        data_volume = root / "Data"
+        data_volume.mkdir()
+        ok, detail = module.homelab_backup_marker_status(missing, missing / ".maclabdata-target", data_volume)
+        self.assertFalse(ok)
+        self.assertIn("not mounted", detail)
+
 
 class FilesSchedule(Fixture):
     monday = dt.datetime(2026, 1, 5)

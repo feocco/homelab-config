@@ -42,9 +42,6 @@ VALID_API_FRAMEWORKS = {"aiohttp", "fastapi", "node-http-server", "python-http-s
 
 
 def homelab_backup_volume_uuid(volume: pathlib.Path) -> str:
-    override = os.environ.get("HOMELAB_BACKUP_VOLUME_UUID")
-    if override:
-        return override
     raw = subprocess.check_output(["diskutil", "info", "-plist", str(volume)])
     return str(plistlib.loads(raw)["VolumeUUID"])
 
@@ -59,10 +56,12 @@ def homelab_backup_marker_status(
     volume = volume or pathlib.Path(os.environ.get("HOMELAB_BACKUP_MACLAB_VOLUME", "/Volumes/MaclabData"))
     marker = marker or pathlib.Path(os.environ.get("HOMELAB_BACKUP_MARKER", str(volume / "backups/homelab-backup/data/.maclabdata-target")))
     data_volume = data_volume or pathlib.Path(os.environ.get("HOMELAB_BACKUP_DATA_VOLUME", "/System/Volumes/Data"))
-    if "HOMELAB_BACKUP_MACLAB_VOLUME" not in os.environ and not volume.exists():
-        return None, "MaclabData volume check skipped; /Volumes/MaclabData is not present"
+    if not volume.exists():
+        if sys.platform != "darwin" and volume == pathlib.Path("/Volumes/MaclabData"):
+            return None, "MaclabData volume check skipped; /Volumes/MaclabData is not present"
+        return False, "MaclabData is not mounted; refuse deploy so Docker cannot create the bind path on the internal disk"
     try:
-        mounted = volume.exists() and data_volume.exists() and stat_fn(volume).st_dev != stat_fn(data_volume).st_dev
+        mounted = data_volume.exists() and stat_fn(volume).st_dev != stat_fn(data_volume).st_dev
         uuid = uuid_fn(volume)
         matched = marker.is_file() and marker.read_text().strip() == uuid
     except (OSError, subprocess.CalledProcessError, KeyError, plistlib.InvalidFileException):

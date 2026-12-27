@@ -12,6 +12,20 @@ if [[ -z "${src}" || ! -d "${src}" ]]; then
   exit 2
 fi
 
+if [[ ! -d "${volume}" ]]; then
+  echo "MaclabData is not mounted at ${volume}" >&2
+  exit 1
+fi
+if [[ "$(stat -f %d "${volume}")" == "$(stat -f %d /System/Volumes/Data)" ]]; then
+  echo "${volume} is not a mount point" >&2
+  exit 1
+fi
+uuid="$(diskutil info -plist "${volume}" | python3 -c 'import plistlib,sys; print(plistlib.load(sys.stdin.buffer)["VolumeUUID"])')"
+if [[ -z "${uuid}" ]]; then
+  echo "MaclabData VolumeUUID is missing" >&2
+  exit 1
+fi
+
 mkdir -p "${dst}"
 rsync -aHE "${src}/" "${dst}/"
 src_sum="$(cd "${src}" && find . -type f ! -name '.maclabdata-target' -print0 | sort -z | xargs -0 shasum -a 256 | shasum -a 256)"
@@ -20,6 +34,5 @@ if [[ "${src_sum}" != "${dst_sum}" ]]; then
   echo "checksum mismatch after copy" >&2
   exit 1
 fi
-uuid="$(diskutil info -plist "${volume}" | python3 -c 'import plistlib,sys; print(plistlib.load(sys.stdin.buffer)["VolumeUUID"])')"
 printf '%s\n' "${uuid}" > "${marker}"
 echo "marker written last: ${marker}"
