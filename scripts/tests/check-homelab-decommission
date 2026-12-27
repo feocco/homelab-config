@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -8,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -310,8 +313,20 @@ def main() -> int:
              "--plan"],
             env={"PATH": f"{fake_bin}:{os.environ['PATH']}"},
         )
-        expect("ghcr-package" in ghcr_plan.stdout and "manual" in ghcr_plan.stdout,
-               "plan reports GHCR as a manual or packages-token step", ghcr_plan)
+        expect("ghcr-package" in ghcr_plan.stdout and "token lacks read:packages" in ghcr_plan.stdout,
+               "plan reports GHCR 403 as unchecked", ghcr_plan)
+        expect(re.search(r"^ghcr-package\s+.*\bunchecked\b", ghcr_plan.stdout, re.M),
+               "GHCR 403 is unchecked, not a leftover", ghcr_plan)
+        ghcr_verify = run(
+            [SERVICE, "--repo", str(ghcr_paths["repo"]), "--runtime-dir", str(ghcr_paths["runtime"]),
+             "--overlay-root", str(ghcr_paths["overlay"]), "--secrets-root", str(ghcr_paths["secrets"]),
+             "--verify"],
+            env={"PATH": f"{fake_bin}:{os.environ['PATH']}"},
+        )
+        expect("ghcr-package: GHCR package list unavailable" not in ghcr_verify.stderr,
+               "verify does not treat GHCR 403 as a leftover", ghcr_verify)
+        expect("ghcr-package" in ghcr_verify.stderr and "read:packages" in ghcr_verify.stderr,
+               "verify lists the GHCR 403 as unchecked", ghcr_verify)
 
         absent = seed(Path(raw) / "absent")
         missing_runtime = Path(raw) / "absent" / "missing-runtime"
@@ -387,6 +402,185 @@ def main() -> int:
                "verify does not fail on retained incident-worker history", history_verify)
         expect("other-repos: feocco/other-app:README.md" in history_verify.stderr,
                "verify still fails on unexpected other-repo leftovers", history_verify)
+
+        defaults = seed(Path(raw) / "defaults")
+        expanded = (
+            "global:\n  scrape_interval: 15s\n  scrape_timeout: 10s\n  evaluation_interval: 15s\n"
+            "scrape_configs:\n- job_name: blackbox-http\n  honor_timestamps: true\n  scrape_interval: 15s\n"
+            "  scrape_timeout: 10s\n  metrics_path: /metrics\n  scheme: http\n  static_configs:\n"
+            "  - targets:\n    - http://host.docker.internal:8110/health\n    labels:\n      service: demo-svc\n"
+        )
+        write(defaults["live"] / "prometheus-loaded.yml", expanded)
+        defaults_plan = run([*common(defaults), "--plan"])
+        expect(defaults_plan.returncode == 0, "defaults-expanded prometheus plan exits 0", defaults_plan)
+        expect(re.search(r"^prometheus-loaded\s+loaded config still names", defaults_plan.stdout, re.M),
+               "defaults-expanded loaded config still names the service from labels", defaults_plan)
+        expect(re.search(r"^prometheus-loaded\s+loaded config differs", defaults_plan.stdout, re.M) is None,
+               "defaults-expanded loaded config matches disk jobs and targets", defaults_plan)
+        cleaned_disk = "scrape_configs:\n  - job_name: blackbox-http\n    static_configs:\n      - targets:\n          - http://host.docker.internal:8110/health\n"
+        write(defaults["repo"] / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml", cleaned_disk)
+        write(defaults["runtime"] / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml", cleaned_disk)
+        write(
+            defaults["live"] / "prometheus-loaded.yml",
+            "global:\n  scrape_interval: 15s\n  scrape_timeout: 10s\n  evaluation_interval: 15s\n"
+            "scrape_configs:\n- job_name: blackbox-http\n  honor_timestamps: true\n  scheme: http\n"
+            "  static_configs:\n  - targets:\n    - http://host.docker.internal:8110/health\n",
+        )
+        cleaned_plan = run([*common(defaults), "--plan"])
+        expect(re.search(r"^prometheus-loaded\s+loaded config still names", cleaned_plan.stdout, re.M) is None,
+               "cleaned defaults-expanded loaded config is not a service leftover", cleaned_plan)
+        expect(re.search(r"^prometheus-loaded\s+loaded config differs", cleaned_plan.stdout, re.M) is None,
+               "cleaned defaults-expanded loaded config matches disk jobs and targets", cleaned_plan)
+        expect(re.search(r"^prometheus-loaded\s+loaded config matches runtime file\s+none\b", cleaned_plan.stdout, re.M),
+               "cleaned defaults-expanded prometheus-loaded is none", cleaned_plan)
+
+        missing_secrets = seed(Path(raw) / "missing-secrets")
+        missing_root = Path(raw) / "missing-secrets" / "no-such-secrets"
+        missing_plan = run([
+            SERVICE, "--repo", str(missing_secrets["repo"]), "--runtime-dir", str(missing_secrets["runtime"]),
+            "--live-dir", str(missing_secrets["live"]), "--overlay-root", str(missing_secrets["overlay"]),
+            "--secrets-root", str(missing_root), "--offline", "--host", "macmini", "--plan",
+        ])
+        expect(re.search(r"^box-secrets\s+.*\bunchecked\b", missing_plan.stdout, re.M),
+               "missing box-secrets root is unchecked", missing_plan)
+        expect("root missing" in missing_plan.stdout, "missing box-secrets root names the missing path", missing_plan)
+        expect(not re.search(r"^box-secrets\s+none\b", missing_plan.stdout, re.M),
+               "missing box-secrets root is not none", missing_plan)
+
+        no_ha = seed(Path(raw) / "no-ha")
+        (no_ha["live"] / "ha.json").unlink()
+        no_ha_plan = run([*common(no_ha), "--plan"])
+        expect(re.search(r"^ha-entities\s+.*\bunchecked\b", no_ha_plan.stdout, re.M),
+               "missing HA fixture is unchecked", no_ha_plan)
+        expect(not re.search(r"^ha-entities\s+none\b", no_ha_plan.stdout, re.M),
+               "missing HA fixture is not none", no_ha_plan)
+
+        search_root = Path(raw) / "search"
+        search_paths = seed(search_root)
+        (search_paths["live"] / "code-search.json").unlink()
+        search_bin = search_root / "bin"
+        search_bin.mkdir()
+        search_gh = search_bin / "gh"
+        page1 = [{"repository": {"full_name": "feocco/homelab-changelog"}, "path": f"notes/{index}.md"} for index in range(99)]
+        page1.append({"repository": {"full_name": "feocco/homelab-config"}, "path": "docs/decommission.md"})
+        page2 = [{"repository": {"full_name": "feocco/homelab-incident-worker"}, "path": "test/health-auth-config.test.ts"}]
+        search_gh.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:3] == ['api', '-X', 'GET'] and 'search/code' in args:\n"
+            "    page = '1'\n"
+            "    for item in args:\n"
+            "        if item.startswith('page='):\n"
+            "            page = item.split('=', 1)[1]\n"
+            f"    pages = {{'1': {json.dumps({'items': page1})}, '2': {json.dumps({'items': page2})}}}\n"
+            "    print(json.dumps(pages.get(page, {'items': []})))\n"
+            "    raise SystemExit(0)\n"
+            "if args[:1] == ['api'] and 'packages' in ' '.join(args):\n"
+            "    print('[]')\n"
+            "    raise SystemExit(0)\n"
+            "if args[:1] == ['api'] and 'repos/' in ' '.join(args):\n"
+            "    print('{\"archived\": true}')\n"
+            "    raise SystemExit(0)\n"
+            "if args[:1] == ['pr']:\n"
+            "    print('[]')\n"
+            "    raise SystemExit(0)\n"
+            "if args[:1] == ['secret']:\n"
+            "    raise SystemExit(0)\n"
+            "print('[]')\n"
+        )
+        search_gh.chmod(0o755)
+        search_plan = run(
+            [SERVICE, "--repo", str(search_paths["repo"]), "--runtime-dir", str(search_paths["runtime"]),
+             "--live-dir", str(search_paths["live"]), "--overlay-root", str(search_paths["overlay"]),
+             "--secrets-root", str(search_paths["secrets"]), "--plan"],
+            env={"PATH": f"{search_bin}:{os.environ['PATH']}"},
+        )
+        expect("health-auth-config.test.ts" in search_plan.stdout,
+               "plan pages code search until the retained incident-worker hit", search_plan)
+
+        clean = seed(Path(raw) / "unchecked-only")
+        cleaned = run([*common(clean), "--apply", "--backup-dir", str(clean["backup"])])
+        expect(cleaned.returncode == 0, "apply clears fixture leftovers", cleaned)
+        write(clean["live"] / "prometheus-loaded.yml", "scrape_configs: []\n")
+        write(clean["live"] / "grafana-rules.json", "[]\n")
+        write(clean["repo"] / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml", "scrape_configs: []\n")
+        write(clean["runtime"] / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml", "scrape_configs: []\n")
+        write(clean["repo"] / "services" / "authentik" / "blueprints" / "70-oidc-apps.yaml", "entries: []\n")
+        write(clean["repo"] / "services" / "authentik" / "oidc-apps.yaml", "apps: []\n")
+        write(clean["repo"] / "services" / "homepage" / "manual-links.yaml", "links: []\n")
+        (clean["overlay"] / "macmini" / f"{SERVICE}.env").unlink(missing_ok=True)
+        (clean["live"] / "ha.json").unlink()
+        unchecked_verify = run([*common(clean), "--verify"])
+        expect(unchecked_verify.returncode == 0, "verify exits 0 when only unchecked surfaces remain", unchecked_verify)
+        expect("unchecked:" in unchecked_verify.stderr and "ha-entities" in unchecked_verify.stderr,
+               "verify names remaining unchecked surfaces", unchecked_verify)
+        expect("zero traces" not in unchecked_verify.stdout, "unchecked is not reported as a pass", unchecked_verify)
+
+        creds = seed(Path(raw) / "creds")
+        (creds["live"] / "authentik.json").unlink()
+        (creds["live"] / "grafana-rules.json").unlink()
+        (creds["live"] / "ha.json").unlink()
+        secret = "overlay-secret-value-do-not-print"
+        seen: list[str] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                seen.append(self.headers.get("Authorization", ""))
+                if self.path.startswith("/api/v3/"):
+                    body = b'{"results":[]}'
+                elif self.path.startswith("/api/v1/provisioning/alert-rules"):
+                    body = b"[]"
+                elif self.path.startswith("/api/states"):
+                    body = b"[]"
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        write(creds["overlay"] / "macmini" / "shared.env",
+              f"AUTHENTIK_TOKEN={secret}\nAUTHENTIK_URL={base}\nGRAFANA_URL={base}\n"
+              f"GRAFANA_ADMIN_PASSWORD={secret}\nHA_URL={base}\nHA_LONG_LIVED_TOKEN={secret}\n")
+        try:
+            creds_plan = run(
+                [SERVICE, "--repo", str(creds["repo"]), "--runtime-dir", str(creds["runtime"]),
+                 "--live-dir", str(creds["live"]), "--overlay-root", str(creds["overlay"]),
+                 "--secrets-root", str(creds["secrets"]), "--host", "macmini", "--plan"],
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        expect(secret not in creds_plan.stdout and secret not in creds_plan.stderr,
+               "plan never prints overlay secret values", creds_plan)
+        expect(re.search(r"^authentik-live\s+none\b", creds_plan.stdout, re.M),
+               "overlay Authentik token is used for the live lookup", creds_plan)
+        expect(re.search(r"^grafana-db\s+none\b", creds_plan.stdout, re.M),
+               "overlay Grafana password is used for the live lookup", creds_plan)
+        expect(re.search(r"^ha-entities\s+none\b", creds_plan.stdout, re.M),
+               "overlay Home Assistant token is used for the live lookup", creds_plan)
+        def sent(header: str) -> bool:
+            if secret in header:
+                return True
+            if header.startswith("Basic "):
+                try:
+                    return secret in base64.b64decode(header.split(" ", 1)[1]).decode("utf-8")
+                except (ValueError, UnicodeDecodeError):
+                    return False
+            return False
+
+        expect(any(sent(header) for header in seen),
+               "live lookups send the overlay credentials", creds_plan)
 
     rules = (REPO / "services" / "homelab-monitor" / "grafana" / "provisioning" / "alerting" / "rules.yml").read_text()
     expect("deleteRules:" in rules and "uid: homelab_kafka_gc_pressure" in rules,

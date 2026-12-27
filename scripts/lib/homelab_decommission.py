@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -168,12 +169,110 @@ def live_json(ctx: Context, name: str) -> Any:
     return json.loads(text) if path.suffix == ".json" else text
 
 
-def http_json(url: str, token: str = "", headers: dict[str, str] | None = None) -> Any:
+def http_json(url: str, token: str = "", headers: dict[str, str] | None = None, basic: tuple[str, str] | None = None) -> Any:
     req = urllib.request.Request(url, headers=headers or {})
-    if token:
+    if basic:
+        raw = base64.b64encode(f"{basic[0]}:{basic[1]}".encode("utf-8")).decode("ascii")
+        req.add_header("Authorization", f"Basic {raw}")
+    elif token:
         req.add_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(req, timeout=8) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def env_files(ctx: Context) -> list[Path]:
+    files: list[Path] = []
+    host_dir = ctx.overlay_root / ctx.host
+    shared = host_dir / "shared.env"
+    if shared.is_file():
+        files.append(shared)
+    if host_dir.is_dir():
+        files.extend(sorted(path for path in host_dir.glob("*.env") if path != shared))
+    for root in (ctx.runtime, ctx.repo):
+        services = root / "services"
+        if services.is_dir():
+            files.extend(sorted(services.glob("*/.env")))
+            files.extend(sorted(services.glob("*/.env.config")))
+    if ctx.secrets_root.is_dir():
+        files.extend(sorted(path for path in ctx.secrets_root.rglob("*.env") if path.is_file()))
+    return files
+
+
+def secret_value(ctx: Context, *keys: str) -> str:
+    for key in keys:
+        value = os.environ.get(key, "").strip()
+        if value:
+            return value
+    wanted = set(keys)
+    for path in env_files(ctx):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, value = stripped.split("=", 1)
+            cleaned = value.strip().strip("\"'")
+            if key.strip() in wanted and cleaned:
+                return cleaned
+    return ""
+
+
+def default_secrets_root() -> Path:
+    for key in ("HOMELAB_BOX_SECRETS", "AUTHENTIK_SA_SECRETS_ROOT"):
+        if os.environ.get(key):
+            return Path(os.environ[key])
+    for path in (Path.home() / "homelab-box-secrets", Path.home() / "agent-data" / "secrets", Path("/home/box/agent-data/secrets")):
+        if path.is_dir():
+            return path
+    return Path.home() / "homelab-box-secrets"
+
+
+def scrape_identity(text: str) -> tuple[frozenset[str], frozenset[tuple[str, str]], frozenset[str]]:
+    jobs: set[str] = set()
+    targets: set[tuple[str, str]] = set()
+    services: set[str] = set()
+    job = ""
+    in_targets = False
+    for raw in str(text).splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        job_match = re.match(r"^\s*-?\s*job_name:\s*['\"]?([^'\"]+?)['\"]?\s*$", line)
+        if job_match:
+            job = job_match.group(1).strip()
+            jobs.add(job)
+            in_targets = False
+            continue
+        inline_targets = re.match(r"^\s*-?\s*targets:\s*\[(.*)\]\s*$", line)
+        if inline_targets:
+            for item in inline_targets.group(1).split(","):
+                target = item.strip().strip("\"'")
+                if target:
+                    targets.add((job, target))
+            in_targets = False
+            continue
+        if re.match(r"^\s*-?\s*targets:\s*$", line):
+            in_targets = True
+            continue
+        if in_targets:
+            target_match = re.match(r"^\s*-\s+['\"]?([^'\"]+?)['\"]?\s*$", line)
+            if target_match:
+                targets.add((job, target_match.group(1).strip()))
+                continue
+            in_targets = False
+        service_match = re.match(r"^\s*service:\s*['\"]?([^'\"]+?)['\"]?\s*$", line)
+        if service_match:
+            services.add(service_match.group(1).strip())
+    return frozenset(jobs), frozenset(targets), frozenset(services)
+
+
+def scrape_mentions(text: str, ctx: Context) -> list[str]:
+    jobs, targets, services = scrape_identity(text)
+    hay = " ".join([*jobs, *services, *(target for _, target in targets)]).lower()
+    return [word for word in needles(ctx) if word.lower() in hay]
 
 
 def gh_out(args: list[str], retries: int = 1) -> str:
@@ -185,6 +284,33 @@ def gh_out(args: list[str], retries: int = 1) -> str:
             last = exc
             time.sleep(min(8, 2 ** attempt))
     raise last or RuntimeError("gh failed")
+
+
+def gh_run(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["gh", *args], text=True, capture_output=True, check=False)
+
+
+def search_code(query: str) -> list[str]:
+    hits: list[str] = []
+    page = 1
+    while page <= 10:
+        parsed = json.loads(
+            gh_out(
+                ["api", "-X", "GET", "search/code", "-f", f"q={query} user:feocco", "-F", "per_page=100", "-F", f"page={page}"],
+                retries=6,
+            )
+            or "{}"
+        )
+        items = parsed.get("items") if isinstance(parsed, dict) else parsed
+        rows = items if isinstance(items, list) else []
+        for item in rows:
+            repo = str((item.get("repository") or {}).get("full_name") or (item.get("repository") or {}).get("nameWithOwner") or "")
+            if repo and not repo.endswith("/homelab-config"):
+                hits.append(f"{repo}:{item.get('path') or ''}")
+        if len(rows) < 100:
+            break
+        page += 1
+    return hits
 
 
 def grafana_match(uid: str, title: str, ctx: Context) -> bool:
@@ -299,6 +425,8 @@ def find_path(ctx: Context, row: dict[str, Any]) -> list[Finding]:
                 keys = [line.split("=", 1)[0].strip() for line in path.read_text().splitlines() if "=" in line and not line.strip().startswith("#")]
                 add(findings, row["name"], f"{path.name} keys: {', '.join(keys) or '(empty file)'}", "remove")
         return finish(findings, row)
+    if kind == "box-secrets" and not ctx.secrets_root.is_dir():
+        return unchecked(row, f"unchecked: root missing: {ctx.secrets_root}")
     if kind in {"box-secrets", "deploy-state", "image-history"}:
         paths = walk(ctx.secrets_root) if kind == "box-secrets" else list((ctx.runtime / ".homelab-deploy-state").glob("*/image-history/*.json")) if kind == "image-history" else walk(ctx.runtime / ".homelab-deploy-state")
         for path in paths:
@@ -393,11 +521,11 @@ def find_http(ctx: Context, row: dict[str, Any]) -> list[Finding]:
     if kind == "authentik":
         payload = live_json(ctx, "authentik.json")
         if payload is None:
-            token = os.environ.get("AUTHENTIK_TOKEN", "")
+            token = secret_value(ctx, "AUTHENTIK_TOKEN")
             if ctx.offline or not token:
                 return unchecked(row, "not checked (no Authentik token on this machine)")
             try:
-                base = os.environ.get("AUTHENTIK_URL", "https://auth.home.feocco.com").rstrip("/")
+                base = (secret_value(ctx, "AUTHENTIK_URL") or "https://auth.home.feocco.com").rstrip("/")
                 blob = ""
                 for path in ("/api/v3/core/applications/?page_size=100", "/api/v3/providers/oauth2/?page_size=100", "/api/v3/core/groups/?page_size=100"):
                     blob += json.dumps(http_json(base + path, token)).lower()
@@ -430,12 +558,14 @@ def find_http(ctx: Context, row: dict[str, Any]) -> list[Finding]:
         payload = live_json(ctx, "grafana-rules.json")
         rules = payload if isinstance(payload, list) else list((payload or {}).get("rules") or [])
         if payload is None:
-            url = os.environ.get("GRAFANA_URL", "").rstrip("/")
-            token = os.environ.get("GRAFANA_TOKEN") or os.environ.get("GRAFANA_ADMIN_PASSWORD") or ""
-            if ctx.offline or not url or not token:
+            url = (secret_value(ctx, "GRAFANA_URL") or "http://127.0.0.1:3000").rstrip("/")
+            token = secret_value(ctx, "GRAFANA_TOKEN")
+            password = secret_value(ctx, "GRAFANA_ADMIN_PASSWORD")
+            user = secret_value(ctx, "GRAFANA_ADMIN_USER") or "admin"
+            if ctx.offline or (not token and not password):
                 return unchecked(row, "Grafana API not reachable")
             try:
-                parsed = http_json(url + "/api/v1/provisioning/alert-rules", token)
+                parsed = http_json(url + "/api/v1/provisioning/alert-rules", token=token, basic=None if token else (user, password))
                 rules = parsed if isinstance(parsed, list) else []
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
                 return unchecked(row, "Grafana API not reachable")
@@ -445,7 +575,16 @@ def find_http(ctx: Context, row: dict[str, Any]) -> list[Finding]:
         return finish(findings, row)
     payload = live_json(ctx, "ha.json")
     if payload is None:
-        return finish(findings, row, "no Home Assistant fixture or live dump")
+        if ctx.offline:
+            return unchecked(row, "no Home Assistant fixture or live dump")
+        url = secret_value(ctx, "HA_URL").rstrip("/")
+        token = secret_value(ctx, "HA_LONG_LIVED_TOKEN", "HA_TOKEN")
+        if not url or not token:
+            return unchecked(row, "no Home Assistant fixture or live dump")
+        try:
+            payload = http_json(url + "/api/states", token)
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+            return unchecked(row, f"Home Assistant API not reachable ({exc.__class__.__name__})")
     matched = [name for name in ctx.related if name.lower() in json.dumps(payload).lower()]
     if matched:
         add(findings, row["name"], ", ".join(matched), "delete")
@@ -462,15 +601,13 @@ def find_prometheus_loaded(ctx: Context, row: dict[str, Any]) -> list[Finding]:
             loaded = None
     if not loaded:
         return unchecked(row, "loaded config not reachable")
-    found = hits_in(str(loaded), needles(ctx))
+    found = scrape_mentions(str(loaded), ctx)
     if found:
         add(findings, row["name"], "loaded config still names " + ", ".join(found), "reload")
     disk = ctx.runtime / "services/homelab-monitor/prometheus/prometheus.yml"
     disk = disk if disk.is_file() else ctx.repo / "services/homelab-monitor/prometheus/prometheus.yml"
-    if disk.is_file():
-        norm = lambda text: "\n".join(line.rstrip() for line in str(text).replace("\r\n", "\n").splitlines() if line.strip())
-        if norm(loaded) != norm(disk.read_text(encoding="utf-8")):
-            add(findings, row["name"], f"loaded config differs from {disk}", "reload")
+    if disk.is_file() and scrape_identity(str(loaded)) != scrape_identity(disk.read_text(encoding="utf-8")):
+        add(findings, row["name"], f"loaded config differs from {disk}", "reload")
     return finish(findings, row, "loaded config matches runtime file")
 
 
@@ -510,12 +647,17 @@ def find_gh(ctx: Context, row: dict[str, Any]) -> list[Finding]:
         elif ctx.offline:
             return unchecked(row, "offline and no ghcr.json fixture")
         else:
+            completed = gh_run(["api", "users/feocco/packages?package_type=container&per_page=100"])
+            err = f"{completed.stderr}\n{completed.stdout}"
+            if completed.returncode:
+                if "403" in err or "read:packages" in err.lower():
+                    return unchecked(row, "unchecked: token lacks read:packages")
+                return unchecked(row, "GHCR package list unavailable")
             try:
-                parsed = json.loads(gh_out(["api", "users/feocco/packages?package_type=container&per_page=100"]) or "[]")
+                parsed = json.loads(completed.stdout or "[]")
                 names = [str(item.get("name") or "") for item in parsed] if isinstance(parsed, list) else []
-            except (subprocess.CalledProcessError, FileNotFoundError, json.JSONDecodeError, RuntimeError):
-                add(findings, row["name"], "GHCR package list unavailable; delete needs a packages-scoped token or a manual step", "manual")
-                return findings
+            except json.JSONDecodeError:
+                return unchecked(row, "GHCR package list unavailable")
         for name in names:
             if any(rel == name or name.startswith(rel) for rel in ctx.related):
                 add(findings, row["name"], name, "delete")
@@ -552,13 +694,9 @@ def find_gh(ctx: Context, row: dict[str, Any]) -> list[Finding]:
         return finish(findings, row, "offline")
     if payload is None:
         try:
-            parsed = json.loads(gh_out(["search", "code", ctx.service, "--owner", "feocco", "--limit", "20", "--json", "repository,path"], retries=6) or "[]")
+            hits.extend(search_code(ctx.service))
         except (subprocess.CalledProcessError, FileNotFoundError, json.JSONDecodeError, RuntimeError) as exc:
             return unchecked(row, f"gh search code unavailable ({exc.__class__.__name__})")
-        for item in parsed:
-            repo = (item.get("repository") or {}).get("nameWithOwner") or ""
-            if not repo.endswith("/homelab-config"):
-                hits.append(f"{repo}:{item.get('path') or ''}")
     for hit in hits:
         repo = hit.split(":", 1)[0]
         if repo in RETAINED_REPOS or hit in RETAINED_PATHS:
@@ -921,7 +1059,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     repo = Path(args.repo).resolve() if args.repo else Path(__file__).resolve().parent.parent.parent
     runtime = Path(args.runtime_dir).resolve() if args.runtime_dir else Path(os.environ.get("HOMELAB_RUNTIME_DIR") or Path.home() / "homelab-config-runtime")
-    ctx = Context(args.service, repo, runtime, args.host, "apply" if args.apply else "verify" if args.verify else "plan", bool(args.keep_data), Path(args.backup_dir).resolve() if args.backup_dir else None, Path(args.archive_to).resolve() if args.archive_to else None, bool(args.offline), Path(args.live_dir).resolve() if args.live_dir else None, Path(args.overlay_root) if args.overlay_root else Path.home() / "homelab-private-config", Path(args.secrets_root) if args.secrets_root else Path.home() / "homelab-box-secrets", Path(args.home).resolve() if args.home else Path.home(), bool(args.remove_dev_checkouts))
+    ctx = Context(args.service, repo, runtime, args.host, "apply" if args.apply else "verify" if args.verify else "plan", bool(args.keep_data), Path(args.backup_dir).resolve() if args.backup_dir else None, Path(args.archive_to).resolve() if args.archive_to else None, bool(args.offline), Path(args.live_dir).resolve() if args.live_dir else None, Path(args.overlay_root) if args.overlay_root else Path.home() / "homelab-private-config", Path(args.secrets_root) if args.secrets_root else default_secrets_root(), Path(args.home).resolve() if args.home else Path.home(), bool(args.remove_dev_checkouts))
     if args.apply:
         related_names(ctx)
         if any(name in catalog.parse_host_services(path) and catalog.parse_host_services(path)[name].get("enabled") is not False for path in (ctx.repo / "hosts").glob("*/services.yaml") for name in ctx.related):
@@ -946,8 +1084,11 @@ def main(argv: list[str] | None = None) -> int:
             print(label + ":", file=sys.stderr)
             for item in rows:
                 print(f"  {item.surface}: {item.found}", file=sys.stderr)
-    if leftovers or (missing and not ctx.offline):
+    if leftovers:
         return 1
+    if missing:
+        print(f"verify: unchecked surfaces remain for {ctx.service}")
+        return 0
     print(f"verify: zero traces for {ctx.service}")
     return 0
 

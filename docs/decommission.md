@@ -18,9 +18,9 @@ you pass `--apply`.
 
 2. Read the table. Each row is one surface, what the tool found, and the
    action it would take. `unchecked` means the path or live API was not
-   reachable from this machine. A missing runtime root, backup data dir, or
-   host home is `unchecked`. `none` means the path was checked and empty.
-   Do not treat `unchecked` as gone.
+   reachable from this machine. A missing runtime root, backup data dir,
+   host home, or box-secrets root is `unchecked`. `none` means the path was
+   checked and empty. Do not treat `unchecked` as gone.
 
 3. Take a backup directory the tool can write. `--apply` refuses unless that
    backup exists, its size and checksum are recorded, and a restore smoke
@@ -38,7 +38,9 @@ compose-down leftover stacks.
 
 4. Verify. `--verify` exits non-zero and names each leftover. It also lists
    every unchecked surface, even when leftovers remain, so one run shows the
-   full picture. Unchecked is not clean.
+   full picture. Unchecked is not a leftover and is not a pass. If leftovers
+   are gone and some surfaces stay unchecked, `--verify` exits 0 and prints
+   `verify: unchecked surfaces remain`.
 
 ```bash
 ./scripts/homelab-decommission <service> --verify
@@ -57,6 +59,7 @@ it:
 - Authentik blueprints and live objects
 - DNS (`route_dns` names plus a DoH lookup)
 - Prometheus scrape and blackbox targets, and the loaded Prometheus config
+  compared by job names, targets, and service labels
 - Grafana rules in provisioning files and in the Grafana DB
 - SRE, smoke-signal, log-watcher, and Homepage catalogs
 - generated and hand-written docs pages
@@ -64,10 +67,14 @@ it:
 - host overlay key names (never values) and box secret files
 - runtime dirs, deploy state, image history, named volumes, containers,
   local images, dangling images, and homelab-backup copies
-- GHCR package. A token without packages scope is reported as a manual step
-- app repo state, open PRs, other-repo hits owned by those repos, Home
-  Assistant entities, and developer checkouts under `~/Documents` and
-  `~/.cursor/projects`
+- GHCR package. A token without `read:packages` is `unchecked`
+- app repo state, open PRs, other-repo hits from a paged code search, Home
+  Assistant entities from `/api/states`, and developer checkouts under
+  `~/Documents` and `~/.cursor/projects`
+
+Live Authentik, Grafana, and Home Assistant reads take tokens from the
+environment, then `$HOME/homelab-private-config/<host>/`, then runtime
+`services/*/.env`. The tool never prints those values.
 - runtime SRE catalog drift and Homepage catalog leftovers
 
 `--apply` runs in this order: stop and back up, catalog, live objects,
