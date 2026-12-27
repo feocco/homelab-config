@@ -3,7 +3,7 @@
 Backups of every store declared under `storage:` in a service's `ops.yaml`.
 The same `backup.py` runs in two containers:
 
-- `homelab-backup` (Mac mini, `BACKUP_ROLE=mac`) takes the backups.
+- `homelab-backup` (Mac mini, `BACKUP_ROLE=mac`) takes the backups into `/Volumes/MaclabData/backups/homelab-backup/data`. With `BACKUP_REQUIRE_TARGET_MARKER=1` it refuses to run unless `.maclabdata-target` is present. Host deploy checks that the marker holds the MaclabData VolumeUUID and that `/Volumes/MaclabData` is a mount point.
 - `homelab-backup-nas` (NAS, `BACKUP_ROLE=nas`) holds the primary copy,
   sends the weekly off-site archive to S3 (zstd -19 for databases and text, zstd -3 for media that does not compress), and runs the restore drills.
 

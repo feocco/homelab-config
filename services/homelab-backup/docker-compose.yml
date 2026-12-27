@@ -10,6 +10,7 @@ services:
       - .env
     environment:
       BACKUP_STORES_FILE: /src/stores.json
+      BACKUP_REQUIRE_TARGET_MARKER: "1"
     command:
       - python
       - /src/backup.py
@@ -18,7 +19,7 @@ services:
       # Mount the directory, not single files: the deploy sync re-extracts files
       # (new inodes), which leaves single-file bind mounts stale or unreadable.
       - .:/src:ro
-      - ./data:/app/data
+      - /Volumes/MaclabData/backups/homelab-backup/data:/app/data
       # Postgres dumps run `docker exec <db> pg_dump` and restore drills start
       # a scratch Postgres with no network, both through the Docker API.
       - /var/run/docker.sock:/var/run/docker.sock:ro
