@@ -56,6 +56,7 @@ APP_DIR = Path(__file__).resolve().parent
 STORES_FILE = Path(os.environ.get("BACKUP_STORES_FILE", APP_DIR / "stores.json"))
 DATA_DIR = Path(os.environ.get("BACKUP_DATA_DIR", "/app/data"))
 STATE_FILE = DATA_DIR / "state.json"
+TARGET_MARKER = ".maclabdata-target"
 KEEP_LOCAL = int(os.environ.get("BACKUP_KEEP_LOCAL", "3"))
 GFS = tuple(int(x) for x in os.environ.get("BACKUP_GFS", "14,8,12").split(","))
 NIGHTLY_LEVEL = int(os.environ.get("BACKUP_ZSTD_LEVEL", "3"))
@@ -93,6 +94,12 @@ def load_stores() -> list[dict]:
 
 def store_id(store: dict) -> str:
     return f"{store['service']}/{store['name']}"
+
+
+def target_marker_present() -> bool:
+    if ROLE != "mac" or os.environ.get("BACKUP_REQUIRE_TARGET_MARKER") != "1":
+        return True
+    return (DATA_DIR / TARGET_MARKER).is_file()
 
 
 def load_state() -> dict:
@@ -391,6 +398,10 @@ def take_backup(store: dict) -> dict:
 
 
 def run_stores(stores: list[dict], label: str) -> dict:
+    if not target_marker_present():
+        error = f"missing {TARGET_MARKER} in {DATA_DIR}"
+        log(f"{label} FAILED target: {error}")
+        return {"target": {"ok": False, "error": error}}
     state = load_state()
     summary = {}
     for store in stores:
@@ -454,6 +465,8 @@ class PullHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         path = urllib.parse.urlparse(self.path).path
         if path == "/health":
+            if not target_marker_present():
+                return self._json(503, {"ok": False, "role": ROLE, "stores": len(load_stores()), "error": f"missing {TARGET_MARKER}"})
             return self._json(200, {"ok": True, "role": ROLE, "stores": len(load_stores())})
         if not self._authorized():
             return self._json(401, {"error": "unauthorized"})
