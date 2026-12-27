@@ -993,7 +993,7 @@ def inventory_other_repos(ctx: Context) -> list[Finding]:
     elif not ctx.offline:
         last_error = None
         parsed = None
-        for attempt in range(4):
+        for attempt in range(8):
             try:
                 out = subprocess.check_output(
                     ["gh", "search", "code", ctx.service, "--owner", "feocco", "--limit", "20", "--json", "repository,path"],
@@ -1004,7 +1004,7 @@ def inventory_other_repos(ctx: Context) -> list[Finding]:
                 break
             except (subprocess.CalledProcessError, FileNotFoundError, json.JSONDecodeError) as exc:
                 last_error = exc
-                time.sleep(2 ** attempt)
+                time.sleep(min(30, 3 * (2 ** attempt)))
         if parsed is None:
             add(findings, "other-repos", f"gh search code unavailable ({last_error.__class__.__name__})", "unchecked", leftover=False)
             return findings

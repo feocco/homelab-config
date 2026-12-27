@@ -291,7 +291,16 @@ def main() -> int:
         fake_bin = ghcr_root / "bin"
         fake_bin.mkdir()
         gh = fake_bin / "gh"
-        gh.write_text("#!/usr/bin/env bash\necho 'HTTP 403' >&2\nexit 1\n")
+        gh.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ \"$*\" == *packages* ]]; then echo 'HTTP 403' >&2; exit 1; fi\n"
+            "if [[ \"$1\" == search ]]; then echo '[]'; exit 0; fi\n"
+            "if [[ \"$1\" == api && \"$*\" == *repos/* ]]; then echo '{\"archived\":true}'; exit 0; fi\n"
+            "if [[ \"$1\" == pr ]]; then echo '[]'; exit 0; fi\n"
+            "if [[ \"$1\" == secret ]]; then exit 0; fi\n"
+            "echo 'HTTP 403' >&2\n"
+            "exit 1\n"
+        )
         gh.chmod(0o755)
         ghcr_plan = run(
             [SERVICE, "--repo", str(ghcr_paths["repo"]), "--runtime-dir", str(ghcr_paths["runtime"]),
