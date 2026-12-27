@@ -35,11 +35,13 @@ mkdir -p "${runtime}/services/homelab-functions/config" "${source_dir}"
 # Missing overlay is optional: deploy continues and no runtime file appears.
 missing_out="$("${SCRIPT}" --deploy-base-dir "${runtime}" --host macmini)"
 [[ "${missing_out}" == *"overlay is absent"* ]] || fail "missing overlay should skip: ${missing_out}"
+[[ "${missing_out}" == *"no registry: feedback falls back to Engineer Bot"* ]] || fail "missing overlay should name the Engineer Bot fallback: ${missing_out}"
 [[ ! -e "${runtime}/services/homelab-functions/config/feedback-routes.json" ]] || fail "missing overlay must not create a runtime file"
 
 # Dry-run names the overlay without writing.
 dry_out="$("${SCRIPT}" --deploy-base-dir "${runtime}" --host macmini --dry-run)"
 [[ "${dry_out}" == *"Would skip Homelab Functions feedback routes"* ]] || fail "dry-run should report a missing overlay"
+[[ "${dry_out}" == *"no registry: feedback falls back to Engineer Bot"* ]] || fail "dry-run should name the Engineer Bot fallback"
 
 # A mode other than 600 is refused. Contents stay off stdout.
 printf '%s\n' '{"example-bot":{"owner":"Example Bot","url":"https://hooks.example.test/feedback","key":"replace_me"}}' \
@@ -75,10 +77,46 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   fi
 fi
 
+# Invalid JSON must fail, keep the existing runtime copy, and hide contents.
+printf '%s\n' '{"example-bot":{"owner":"Example Bot","url":"https://hooks.example.test/feedback","key":"replace_me"' \
+  > "${source_dir}/feedback-routes.json"
+chmod 600 "${source_dir}/feedback-routes.json"
+if "${SCRIPT}" --deploy-base-dir "${runtime}" --host macmini >"${tmp_dir}/invalid.out" 2>"${tmp_dir}/invalid.err"; then
+  fail "invalid JSON overlay should be refused"
+fi
+grep -q 'failed validation' "${tmp_dir}/invalid.err" || fail "invalid JSON should name validation failure"
+grep -q 'Keeping any existing runtime copy' "${tmp_dir}/invalid.err" || fail "invalid JSON should keep the existing runtime copy"
+cmp -s <(printf '%s\n' '{"example-bot":{"owner":"Example Bot","url":"https://hooks.example.test/feedback","key":"replace_me"}}') "${dest}" \
+  || fail "invalid overlay must leave the previous runtime copy in place"
+if grep -q 'replace_me' "${tmp_dir}/invalid.out" "${tmp_dir}/invalid.err"; then
+  fail "invalid overlay refusal must not print registry contents"
+fi
+
+# Schema failure: http URLs are refused and the runtime copy stays.
+printf '%s\n' '{"example-bot":{"owner":"Example Bot","url":"http://hooks.example.test/feedback","key":"replace_me"}}' \
+  > "${source_dir}/feedback-routes.json"
+chmod 600 "${source_dir}/feedback-routes.json"
+if "${SCRIPT}" --deploy-base-dir "${runtime}" --host macmini >"${tmp_dir}/schema.out" 2>"${tmp_dir}/schema.err"; then
+  fail "http webhook URL should be refused"
+fi
+grep -q 'url must be https' "${tmp_dir}/schema.err" || fail "schema refusal should name https URLs"
+cmp -s <(printf '%s\n' '{"example-bot":{"owner":"Example Bot","url":"https://hooks.example.test/feedback","key":"replace_me"}}') "${dest}" \
+  || fail "schema failure must leave the previous runtime copy in place"
+if grep -q 'replace_me' "${tmp_dir}/schema.out" "${tmp_dir}/schema.err"; then
+  fail "schema refusal must not print registry contents"
+fi
+
+# Restore a valid overlay so later cases start from a known runtime copy.
+printf '%s\n' '{"example-bot":{"owner":"Example Bot","url":"https://hooks.example.test/feedback","key":"replace_me"}}' \
+  > "${source_dir}/feedback-routes.json"
+chmod 600 "${source_dir}/feedback-routes.json"
+"${SCRIPT}" --deploy-base-dir "${runtime}" --host macmini >/dev/null
+
 # Removing the overlay on a later deploy drops the runtime copy.
 rm -f "${source_dir}/feedback-routes.json"
 remove_out="$("${SCRIPT}" --deploy-base-dir "${runtime}" --host macmini)"
 [[ "${remove_out}" == *"Removed stale Homelab Functions feedback routes"* ]] || fail "absent overlay should remove the runtime copy"
+[[ "${remove_out}" == *"no registry: feedback falls back to Engineer Bot"* ]] || fail "absent overlay should name the Engineer Bot fallback"
 [[ ! -e "${dest}" ]] || fail "runtime copy should be gone after the overlay disappears"
 
 # HOMELAB_PRIVATE_CONFIG_DIR overrides the runtime-parent lookup.

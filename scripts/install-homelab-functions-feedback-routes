@@ -10,10 +10,12 @@ set -euo pipefail
 #   <deploy-base-dir>/services/homelab-functions/config/feedback-routes.json
 #
 # The source file must be a regular file with mode 600. A missing source
-# removes any stale runtime copy and leaves deploy going. File contents are
-# never printed. The runtime copy stays mode 600. The homelab-functions image
-# and Compose file leave the process as root, which can read that copy through
-# the existing ./config:/app/config:ro mount.
+# is a non-fatal skip: deploy continues and feedback falls back to Engineer
+# Bot. A present file is validated as JSON with the expected schema before
+# it is copied. Validation failure keeps any existing runtime copy and exits
+# non-zero. File contents are never printed. The runtime copy stays mode 600.
+# The homelab-functions image and Compose file leave the process as root,
+# which can read that copy through the existing ./config:/app/config:ro mount.
 
 usage() {
   cat <<'EOF'
@@ -25,6 +27,7 @@ EOF
 HOST="macmini"
 DEPLOY_BASE_DIR=""
 DRY_RUN="false"
+ABSENT_LINE="no registry: feedback falls back to Engineer Bot"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -62,6 +65,88 @@ file_mode() {
   stat -c %a "$1" 2>/dev/null || stat -f %OLp "$1"
 }
 
+# Validate JSON and the documented schema. Print only a reason, never file
+# contents. Extra keys are ignored, matching the app loader.
+validate_registry() {
+  local path="$1"
+  local reason=""
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "Refusing Homelab Functions feedback routes: python3 is required to validate the registry" >&2
+    return 2
+  fi
+  if ! reason="$(python3 - "${path}" <<'PY'
+import json
+import sys
+from urllib.parse import urlsplit
+
+path = sys.argv[1]
+
+
+def unique_object(pairs):
+    seen = {}
+    for key, value in pairs:
+        if key in seen:
+            raise ValueError("duplicate id")
+        seen[key] = value
+    return seen
+
+
+def optional_text(value):
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise TypeError("field must be a string")
+    return value.strip()
+
+
+try:
+    with open(path, encoding="utf-8") as handle:
+        raw = handle.read()
+    payload = json.loads(raw, object_pairs_hook=unique_object)
+except OSError:
+    print("unreadable")
+    raise SystemExit(2)
+except (ValueError, TypeError, json.JSONDecodeError):
+    print("invalid json")
+    raise SystemExit(2)
+
+if not isinstance(payload, dict):
+    print("registry must be an object")
+    raise SystemExit(2)
+
+for route_id, entry in payload.items():
+    if not isinstance(route_id, str) or not route_id.strip():
+        print("id must be a non-empty string")
+        raise SystemExit(2)
+    if not isinstance(entry, dict):
+        print("route must be an object")
+        raise SystemExit(2)
+    owner = entry.get("owner")
+    if not isinstance(owner, str) or not owner.strip():
+        print("owner is required")
+        raise SystemExit(2)
+    try:
+        url = optional_text(entry.get("url"))
+        key = optional_text(entry.get("key"))
+    except TypeError:
+        print("url and key must be strings")
+        raise SystemExit(2)
+    if url:
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or not parsed.netloc:
+            print("url must be https")
+            raise SystemExit(2)
+        if not key:
+            print("key is required when url is set")
+            raise SystemExit(2)
+PY
+  )"; then
+    echo "Refusing Homelab Functions feedback routes: private overlay file failed validation (${reason:-invalid})" >&2
+    echo "Keeping any existing runtime copy" >&2
+    return 2
+  fi
+}
+
 # The Mac mini deploy runner overrides HOME before compose up. Resolve the
 # private overlay from the runtime tree parent, which stays the real host home.
 private_root="${HOMELAB_PRIVATE_CONFIG_DIR:-$(dirname "${DEPLOY_BASE_DIR}")/homelab-private-config}"
@@ -69,22 +154,19 @@ source_file="${private_root}/${HOST}/homelab-functions/feedback-routes.json"
 dest_dir="${DEPLOY_BASE_DIR}/services/homelab-functions/config"
 dest_file="${dest_dir}/feedback-routes.json"
 
-if [[ "${DRY_RUN}" == "true" ]]; then
-  if [[ -f "${source_file}" ]]; then
-    echo "Would install Homelab Functions feedback routes from the host private overlay"
-  else
-    echo "Would skip Homelab Functions feedback routes; private overlay file is absent"
-  fi
-  exit 0
-fi
-
 if [[ ! -e "${source_file}" ]]; then
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    echo "Would skip Homelab Functions feedback routes; private overlay file is absent"
+    echo "${ABSENT_LINE}"
+    exit 0
+  fi
   if [[ -e "${dest_file}" ]]; then
     rm -f "${dest_file}"
     echo "Removed stale Homelab Functions feedback routes; private overlay file is absent"
   else
     echo "Homelab Functions feedback routes overlay is absent; leaving /app/config without that file"
   fi
+  echo "${ABSENT_LINE}"
   exit 0
 fi
 
@@ -97,6 +179,13 @@ mode="$(file_mode "${source_file}")"
 if [[ "${mode}" != "600" ]]; then
   echo "Refusing Homelab Functions feedback routes: private overlay file must be mode 600" >&2
   exit 2
+fi
+
+validate_registry "${source_file}"
+
+if [[ "${DRY_RUN}" == "true" ]]; then
+  echo "Would install Homelab Functions feedback routes from the host private overlay"
+  exit 0
 fi
 
 mkdir -p "${dest_dir}"
