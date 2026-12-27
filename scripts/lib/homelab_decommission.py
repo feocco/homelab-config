@@ -155,9 +155,16 @@ def walk(root: Path) -> list[Path]:
     if not root.exists():
         return []
     out: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root):
+    failed: list[OSError] = []
+
+    def onerror(err: OSError) -> None:
+        failed.append(err)
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=onerror):
         dirnames[:] = [name for name in dirnames if name not in {".git", "__pycache__", "node_modules"}]
         out.extend(Path(dirpath) / name for name in filenames)
+    if failed:
+        raise failed[0]
     return out
 
 
@@ -428,7 +435,12 @@ def find_path(ctx: Context, row: dict[str, Any]) -> list[Finding]:
     if kind == "box-secrets" and not ctx.secrets_root.is_dir():
         return unchecked(row, f"root missing: {ctx.secrets_root}")
     if kind in {"box-secrets", "deploy-state", "image-history"}:
-        paths = walk(ctx.secrets_root) if kind == "box-secrets" else list((ctx.runtime / ".homelab-deploy-state").glob("*/image-history/*.json")) if kind == "image-history" else walk(ctx.runtime / ".homelab-deploy-state")
+        root = ctx.secrets_root if kind == "box-secrets" else ctx.runtime / ".homelab-deploy-state"
+        try:
+            walked = walk(root)
+        except OSError as exc:
+            return unchecked(row, f"unreadable: {root} ({exc.__class__.__name__})")
+        paths = [path for path in walked if path.parent.name == "image-history" and path.suffix == ".json"] if kind == "image-history" else walked
         for path in paths:
             hit = any(name in str(path) for name in ctx.related) if kind == "box-secrets" else any(path.stem == name or path.stem.startswith(name + "-") for name in ctx.related) if kind == "image-history" else "image-history" not in path.parts and any(path.name.startswith(name) for name in ctx.related)
             if hit:
@@ -534,12 +546,51 @@ def split_short_volume(entry: str) -> tuple[str, str] | None:
     return (source, target) if source and target else None
 
 
+def compose_service_lines(compose: Path, service: str) -> list[str] | None:
+    lines = compose.read_text(encoding="utf-8").splitlines()
+    in_services = False
+    services_indent = -1
+    collecting = False
+    service_indent = -1
+    found = False
+    out: list[str] = []
+    for raw in lines:
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip():
+            if collecting:
+                out.append(raw)
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        if not in_services:
+            if stripped == "services:":
+                in_services = True
+                services_indent = indent
+            continue
+        if indent <= services_indent:
+            break
+        if collecting and indent <= service_indent:
+            collecting = False
+        if collecting:
+            out.append(raw)
+            continue
+        if stripped.endswith(":") and " " not in stripped[:-1] and strip_compose_quotes(stripped[:-1]) == service:
+            found = True
+            collecting = True
+            service_indent = indent
+            out.append(raw)
+    return out if found else None
+
+
 def compose_app_data_source(compose: Path) -> str | None:
+    block = compose_service_lines(compose, "homelab-backup")
+    if block is None:
+        return None
     in_volumes = False
     volumes_indent = 0
     long_source = ""
     long_target = ""
-    for raw in compose.read_text(encoding="utf-8").splitlines():
+    for raw in block:
         line = raw.split("#", 1)[0].rstrip()
         if not line.strip():
             continue
@@ -585,6 +636,8 @@ def resolve_backup_bind(ctx: Context) -> tuple[Path | None, str]:
     if compose is None:
         return None, f"runtime compose missing: {backup_service_dir(ctx)}"
     try:
+        if compose_service_lines(compose, "homelab-backup") is None:
+            return None, f"homelab-backup service missing: {compose}"
         source = compose_app_data_source(compose)
     except OSError as exc:
         return None, f"runtime compose unreadable: {compose} ({exc.__class__.__name__})"
@@ -611,11 +664,15 @@ def scan_backup_dir(ctx: Context, row_name: str, data: Path) -> list[Finding]:
         if related_child(path.name, ctx.related):
             add(findings, row_name, str(path), "remove")
     state = data / "state.json"
-    try:
-        payload = json.loads(state.read_text(encoding="utf-8")) if state.is_file() else {}
-    except (OSError, json.JSONDecodeError):
-        payload = {}
-    if isinstance(payload, dict):
+    if state.exists():
+        try:
+            payload = json.loads(state.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            findings.append(Finding(row_name, f"backup state unreadable: {state} ({exc.__class__.__name__})", "unchecked", False))
+            return findings
+        if not isinstance(payload, dict):
+            findings.append(Finding(row_name, f"backup state is not a JSON object: {state}", "unchecked", False))
+            return findings
         for key in payload:
             if any(name in str(key) for name in ctx.related):
                 add(findings, row_name, f"{state}: key {key}", "remove")
@@ -718,6 +775,8 @@ def find_http(ctx: Context, row: dict[str, Any]) -> list[Finding]:
         return finish(findings, row)
     if kind == "dns":
         fixture = live_json(ctx, "dns.json")
+        if fixture is None and ctx.offline:
+            return unchecked(row, "offline and no dns.json fixture")
         for name in ctx.related:
             host = f"{name}.home.feocco.com"
             if isinstance(fixture, dict) and host in fixture:
@@ -803,15 +862,22 @@ def find_gh(ctx: Context, row: dict[str, Any]) -> list[Finding]:
         fixture = live_json(ctx, "actions-secrets.txt")
         names_file = os.environ.get("HOMELAB_ACTIONS_SECRET_NAMES_FILE")
         names: list[str] = []
+        names_checked = False
         if isinstance(fixture, str):
             names = [line.strip() for line in fixture.splitlines() if line.strip()]
+            names_checked = True
         elif names_file and Path(names_file).is_file():
             names = [line.strip() for line in Path(names_file).read_text().splitlines() if line.strip()]
+            names_checked = True
         elif not ctx.offline:
             try:
                 names = [line.strip() for line in gh_out(["secret", "list", "-R", "feocco/homelab-config", "--json", "name", "-q", ".[].name"]).splitlines() if line.strip()]
+                names_checked = True
             except (subprocess.CalledProcessError, FileNotFoundError, RuntimeError):
                 add(findings, row["name"], "gh secret list unavailable", "unchecked", leftover=False)
+                names_checked = True
+        if not names_checked:
+            add(findings, row["name"], "offline and no actions-secrets fixture", "unchecked", leftover=False)
         token = ctx.service.replace("-", "_").upper()
         for name in names:
             if name.startswith(token + "__") or any(rel.replace("-", "_").upper() in name for rel in ctx.related):
@@ -871,7 +937,7 @@ def find_gh(ctx: Context, row: dict[str, Any]) -> list[Finding]:
     payload = live_json(ctx, "code-search.json")
     hits = [str(item) for item in payload] if isinstance(payload, list) else []
     if payload is None and ctx.offline:
-        return finish(findings, row, "offline")
+        return unchecked(row, "offline and no code-search.json fixture")
     if payload is None:
         try:
             hits.extend(search_code(ctx.service))
@@ -1226,14 +1292,25 @@ def apply(ctx: Context) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="homelab-decommission")
+    parser = argparse.ArgumentParser(prog="homelab-decommission", description="Plan, apply, or verify retirement of one homelab service.")
     parser.add_argument("service")
-    for flag in ("--plan", "--apply", "--verify", "--remove", "--keep-data", "--offline", "--remove-dev-checkouts"):
+    for flag in ("--plan", "--apply", "--verify", "--remove", "--keep-data", "--remove-dev-checkouts"):
         parser.add_argument(flag, action="store_true")
+    parser.add_argument("--offline", action="store_true", help="Skip live API and gh lookups. Read --live-dir fixtures instead. A missing fixture is unchecked.")
     for opt in ("--backup-dir", "--archive-to", "--repo", "--runtime-dir", "--live-dir", "--overlay-root", "--secrets-root", "--home"):
         parser.add_argument(opt, default="")
     parser.add_argument("--host", default="macmini")
     args = parser.parse_args(argv)
+    try:
+        return run_mode(args)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(f"decommission failed: {exc.__class__.__name__}", file=sys.stderr)
+        return 2
+
+
+def run_mode(args: argparse.Namespace) -> int:
     if (args.apply and args.verify) or (args.keep_data and args.remove):
         print("choose one mode", file=sys.stderr)
         return 2

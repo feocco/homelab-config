@@ -7,9 +7,13 @@
   homelab-decommission <service> --verify
 
 --verify exits 0 when every surface was checked and no leftovers remain.
-It exits 1 when leftovers remain. It exits 2 when leftovers are gone and at
-least one surface is unchecked, and it lists each unchecked surface with the
-reason. Exit 2 is incomplete, not a pass.
+It exits 1 when leftovers remain, even if some surfaces are unchecked, and
+it lists both. It exits 2 when leftovers are gone and at least one surface
+is unchecked, and it lists each unchecked surface with the reason. An
+unexpected exception also exits 2. Exit 2 is incomplete, not a pass.
+
+--offline skips live API and gh lookups and reads --live-dir fixtures.
+A missing fixture is unchecked.
 
 --remove is the default end state. --keep-data archives runtime data, records
 the backup in hosts/retired-services.yaml, then removes every other trace.

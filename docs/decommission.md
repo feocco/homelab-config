@@ -19,12 +19,17 @@ you pass `--apply`.
 2. Read the table. Each row is one surface, what the tool found, and the
    action it would take. `unchecked` means the path or live API was not
    reachable from this machine. A missing runtime root, declared backup
-   data dir, host home, or box-secrets root is `unchecked`. `none` means
-   the path was checked and empty. Do not treat `unchecked` as gone.
-   Backup copies come from the host-side `/app/data` bind in the runtime
-   `services/homelab-backup` compose file, resolved the same way deploy
-   resolves it. If `services/homelab-backup/data` still exists at a
-   different path, that leftover dir is a separate surface.
+   data dir, host home, or box-secrets root is `unchecked`. An unreadable
+   secrets root, secrets subfolder, or deploy-state folder is also
+   `unchecked`. `none` means the path was checked and empty. Do not treat
+   `unchecked` as gone.
+   Backup copies come from the `homelab-backup` service `/app/data` bind
+   in the runtime compose file, resolved the same way deploy resolves it.
+   Another service's `/app/data` bind does not count. A missing
+   `homelab-backup` service is `unchecked`. If
+   `services/homelab-backup/data` still exists at a different path, that
+   leftover dir is a separate surface. A `state.json` that is corrupt,
+   unreadable, or not a JSON object is `unchecked`.
 
 3. Take a backup directory the tool can write. `--apply` refuses unless that
    backup exists, its size and checksum are recorded, and a restore smoke
@@ -42,12 +47,17 @@ compose-down leftover stacks.
 
 4. Verify. `--verify` uses three exit codes. Exit 0 means every surface was
    checked and no leftovers remain. It prints `verify: zero traces`. Exit 1
-   means leftovers remain, and the tool names each leftover. Exit 2 means
+   means leftovers remain, and the tool names each leftover. Unchecked
+   surfaces are listed in the same run. Leftovers win, so the exit is 1
+   even when a declared path is missing or unreadable. Exit 2 means
    leftovers are gone and at least one surface is unchecked. It prints
    `verify: incomplete` and lists each unchecked surface with the reason.
-   The tool also lists every unchecked surface when leftovers remain, so one
-   run shows the full picture. Unchecked is not gone. Exit 2 is incomplete,
-   not a pass.
+   An unexpected exception also exits 2. Unchecked is not gone. Exit 2 is
+   incomplete, not a pass.
+
+`--offline` skips live API and `gh` lookups and reads `--live-dir`
+fixtures instead. With `--offline`, a missing DNS, Actions secrets, or
+code-search fixture is `unchecked`.
 
 ```bash
 ./scripts/homelab-decommission <service> --verify

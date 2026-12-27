@@ -331,6 +331,7 @@ def main() -> int:
                "verify does not treat GHCR 403 as a leftover", ghcr_verify)
         expect("ghcr-package" in ghcr_verify.stderr and "read:packages" in ghcr_verify.stderr,
                "verify lists the GHCR 403 as unchecked", ghcr_verify)
+        expect(ghcr_verify.returncode == 1, "GHCR 403 verify exits 1 while leftovers remain", ghcr_verify)
 
         absent = seed(Path(raw) / "absent")
         missing_runtime = Path(raw) / "absent" / "missing-runtime"
@@ -614,6 +615,137 @@ def main() -> int:
         expect(clean_verify.returncode == 0, "clean verify exits 0", clean_verify)
         expect("verify: zero traces" in clean_verify.stdout, "clean verify reports zero traces", clean_verify)
         expect("unchecked:" not in clean_verify.stderr, "clean verify has no unchecked surfaces", clean_verify)
+
+        def prepared(name: str) -> dict[str, Path]:
+            paths = seed(Path(raw) / name)
+            applied = run([*common(paths), "--apply", "--backup-dir", str(paths["backup"])])
+            expect(applied.returncode == 0, f"{name} apply clears fixture leftovers", applied)
+            clear_verify_leftovers(paths)
+            return paths
+
+        unread = prepared("unreadable-folders")
+        locked = [
+            unread["secrets"] / SERVICE,
+            unread["secrets"],
+            unread["runtime"] / ".homelab-deploy-state",
+        ]
+        try:
+            os.chmod(unread["secrets"] / SERVICE, 0)
+            sub_verify = run([*common(unread), "--verify"])
+            expect(sub_verify.returncode == 2, "unreadable secrets subfolder verify exits 2", sub_verify)
+            expect(re.search(r"^box-secrets\s+.*\bunchecked\b", sub_verify.stdout, re.M),
+                   "unreadable secrets subfolder is unchecked", sub_verify)
+            expect(not re.search(r"^box-secrets\s+none\b", sub_verify.stdout, re.M),
+                   "unreadable secrets subfolder is not none", sub_verify)
+            os.chmod(unread["secrets"] / SERVICE, 0o755)
+            os.chmod(unread["secrets"], 0)
+            root_verify = run([*common(unread), "--verify"])
+            expect(root_verify.returncode == 2, "unreadable secrets root verify exits 2", root_verify)
+            expect(re.search(r"^box-secrets\s+.*\bunchecked\b", root_verify.stdout, re.M),
+                   "unreadable secrets root is unchecked", root_verify)
+            expect(not re.search(r"^box-secrets\s+none\b", root_verify.stdout, re.M),
+                   "unreadable secrets root is not none", root_verify)
+            os.chmod(unread["secrets"], 0o755)
+            (unread["runtime"] / ".homelab-deploy-state" / "macmini").mkdir(parents=True)
+            write(unread["runtime"] / ".homelab-deploy-state" / "macmini" / f"{SERVICE}.json", "{}\n")
+            write(unread["runtime"] / ".homelab-deploy-state" / "macmini" / "image-history" / f"{SERVICE}.json", "{}\n")
+            os.chmod(unread["runtime"] / ".homelab-deploy-state", 0)
+            state_verify = run([*common(unread), "--verify"])
+            expect(state_verify.returncode == 2, "unreadable deploy-state verify exits 2", state_verify)
+            for surface in ("deploy-state", "image-history"):
+                expect(re.search(rf"^{surface}\s+.*\bunchecked\b", state_verify.stdout, re.M),
+                       f"unreadable deploy-state marks {surface} unchecked", state_verify)
+                expect(not re.search(rf"^{surface}\s+none\b", state_verify.stdout, re.M),
+                       f"unreadable deploy-state does not mark {surface} none", state_verify)
+        finally:
+            for path in locked:
+                if path.exists():
+                    os.chmod(path, 0o755)
+
+        leftover_unread = seed(Path(raw) / "leftover-unreadable")
+        os.chmod(leftover_unread["secrets"], 0)
+        try:
+            leftover_verify = run([*common(leftover_unread), "--verify"])
+            expect(leftover_verify.returncode == 1,
+                   "leftovers still exit 1 when a declared path is unreadable", leftover_verify)
+            expect("unchecked:" in leftover_verify.stderr and "box-secrets" in leftover_verify.stderr,
+                   "leftover verify still lists the unreadable surface", leftover_verify)
+        finally:
+            os.chmod(leftover_unread["secrets"], 0o755)
+
+        offline_missing = prepared("offline-no-fixture")
+        for name in ("dns.json", "actions-secrets.txt", "code-search.json"):
+            (offline_missing["live"] / name).unlink()
+        offline_verify = run([*common(offline_missing), "--verify"])
+        expect(offline_verify.returncode == 2, "offline verify with no fixture exits 2", offline_verify)
+        for surface, banned in (
+            ("dns", "no A record"),
+            ("actions-secrets", "no matching secret names"),
+            ("other-repos", "offline"),
+        ):
+            expect(re.search(rf"^{surface}\s+.*\bunchecked\b", offline_verify.stdout, re.M),
+                   f"offline missing fixture marks {surface} unchecked", offline_verify)
+            expect(not re.search(rf"^{surface}\s+{re.escape(banned)}\s+none\b", offline_verify.stdout, re.M),
+                   f"offline missing fixture does not treat {surface} as none", offline_verify)
+
+        for label, body, mode in (
+            ("corrupt", "{not json\n", 0o644),
+            ("list", "[]\n", 0o644),
+            ("unreadable", "{}\n", 0),
+        ):
+            bad_state = prepared(f"state-{label}")
+            state_path = bad_state["runtime"] / "services" / "homelab-backup" / "data" / "state.json"
+            write(state_path, body)
+            os.chmod(state_path, mode)
+            try:
+                state_json_verify = run([*common(bad_state), "--verify"])
+                expect(state_json_verify.returncode == 2, f"{label} state.json verify exits 2", state_json_verify)
+                expect(re.search(r"^backup-copies\s+.*\bunchecked\b", state_json_verify.stdout, re.M),
+                       f"{label} state.json marks backup-copies unchecked", state_json_verify)
+                expect(not re.search(r"^backup-copies\s+none\b", state_json_verify.stdout, re.M),
+                       f"{label} state.json is not none", state_json_verify)
+            finally:
+                if state_path.exists():
+                    os.chmod(state_path, 0o644)
+
+        other_bind = prepared("other-app-data-bind")
+        other_data = other_bind["runtime"] / "services" / "other-svc" / "data"
+        other_data.mkdir(parents=True)
+        write(other_data / f"{SERVICE}-db" / "dump", "other\n")
+        write(
+            other_bind["runtime"] / "services" / "homelab-backup" / "docker-compose.yml",
+            "services:\n  other-svc:\n    volumes:\n      - ../other-svc/data:/app/data\n",
+        )
+        other_verify = run([*common(other_bind), "--verify"])
+        expect(other_verify.returncode == 2, "missing homelab-backup service verify exits 2", other_verify)
+        expect(re.search(r"^backup-copies\s+.*\bunchecked\b", other_verify.stdout, re.M),
+               "missing homelab-backup service marks backup-copies unchecked", other_verify)
+        expect(f"{SERVICE}-db" not in other_verify.stdout,
+               "another service /app/data bind is not counted as backup copies", other_verify)
+        expect(not re.search(r"^backup-copies\s+none\b", other_verify.stdout, re.M),
+               "missing homelab-backup service is not none", other_verify)
+
+        scoped = prepared("scoped-app-data-bind")
+        decoy = Path(raw) / "scoped-app-data-bind" / "decoy-data"
+        decoy.mkdir(parents=True)
+        write(
+            scoped["runtime"] / "services" / "homelab-backup" / "docker-compose.yml",
+            "services:\n"
+            f"  other-svc:\n    volumes:\n      - {decoy}:/app/data\n"
+            "  homelab-backup:\n    volumes:\n      - ./data:/app/data\n",
+        )
+        write(scoped["runtime"] / "services" / "homelab-backup" / "data" / f"{SERVICE}-db" / "dump", "real\n")
+        scoped_verify = run([*common(scoped), "--verify"])
+        expect(scoped_verify.returncode == 1, "homelab-backup bind leftover still exits 1", scoped_verify)
+        expect(str(scoped["runtime"] / "services" / "homelab-backup" / "data" / f"{SERVICE}-db") in scoped_verify.stdout,
+               "backup-copies reads the homelab-backup /app/data bind", scoped_verify)
+        expect(str(decoy) not in scoped_verify.stdout,
+               "another service /app/data bind is ignored when homelab-backup is present", scoped_verify)
+
+        boom = prepared("unexpected-exception")
+        write(boom["live"] / "dns.json", "{not json\n")
+        boom_verify = run([*common(boom), "--verify"])
+        expect(boom_verify.returncode == 2, "unexpected exception verify exits 2", boom_verify)
 
         creds = seed(Path(raw) / "creds")
         (creds["live"] / "authentik.json").unlink()
