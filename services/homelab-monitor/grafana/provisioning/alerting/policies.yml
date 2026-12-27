@@ -12,12 +12,11 @@ policies:
     repeat_interval: 4h
     routes:
       # The 80 percent root warning fires at the current 81.5 percent reading.
-      # Mute it so Grafana keeps the alert visible without paging the phone.
-      - receiver: homelab-phone
+      # Send it to the investigator. It has no investigate label, so the phone
+      # fallback does not match it and the parent phone receiver does not run.
+      - receiver: homelab-investigate
         matchers:
           - rule_uid = homelab_root_disk_warn
-        mute_time_intervals:
-          - homelab-root-disk-warn-quiet
         continue: false
       # Availability alerts are investigated before the phone rings. The
       # fallback waits 10 minutes and pages only if that notification never
