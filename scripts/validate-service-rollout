@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import plistlib
 import re
 import socket
 import subprocess
@@ -38,6 +39,37 @@ REQUIRED_FIELDS = {
 
 VALID_KINDS = {"app", "worker", "proxy", "infra", "multi-container"}
 VALID_API_FRAMEWORKS = {"aiohttp", "fastapi", "node-http-server", "python-http-server", "other", "none"}
+
+
+def homelab_backup_volume_uuid(volume: pathlib.Path) -> str:
+    override = os.environ.get("HOMELAB_BACKUP_VOLUME_UUID")
+    if override:
+        return override
+    raw = subprocess.check_output(["diskutil", "info", "-plist", str(volume)])
+    return str(plistlib.loads(raw)["VolumeUUID"])
+
+
+def homelab_backup_marker_status(
+    volume: pathlib.Path | None = None,
+    marker: pathlib.Path | None = None,
+    data_volume: pathlib.Path | None = None,
+    uuid_fn=homelab_backup_volume_uuid,
+    stat_fn=os.stat,
+) -> tuple[bool | None, str]:
+    volume = volume or pathlib.Path(os.environ.get("HOMELAB_BACKUP_MACLAB_VOLUME", "/Volumes/MaclabData"))
+    marker = marker or pathlib.Path(os.environ.get("HOMELAB_BACKUP_MARKER", str(volume / "backups/homelab-backup/data/.maclabdata-target")))
+    data_volume = data_volume or pathlib.Path(os.environ.get("HOMELAB_BACKUP_DATA_VOLUME", "/System/Volumes/Data"))
+    if "HOMELAB_BACKUP_MACLAB_VOLUME" not in os.environ and not volume.exists():
+        return None, "MaclabData volume check skipped; /Volumes/MaclabData is not present"
+    try:
+        mounted = volume.exists() and data_volume.exists() and stat_fn(volume).st_dev != stat_fn(data_volume).st_dev
+        uuid = uuid_fn(volume)
+        matched = marker.is_file() and marker.read_text().strip() == uuid
+    except (OSError, subprocess.CalledProcessError, KeyError, plistlib.InvalidFileException):
+        return False, "MaclabData marker is missing or not on the SSD; copy, verify, and create .maclabdata-target before deploy"
+    if mounted and matched:
+        return True, "MaclabData marker matches the volume UUID and the path is a mount point"
+    return False, "MaclabData marker is missing or not on the SSD; copy, verify, and create .maclabdata-target before deploy"
 
 
 def clean_scalar(value: str):
@@ -1068,13 +1100,14 @@ class Validator:
             else:
                 self.fail("monitoring/SRE", "SRE metadata is missing")
 
-        if self.service == "homelab-backup" and self.host == "macmini" and pathlib.Path("/Volumes").is_dir():
-            marker = pathlib.Path("/Volumes/MaclabData/backups/homelab-backup/data/.maclabdata-target")
-            ready = marker.is_file() and marker.stat().st_dev != pathlib.Path("/").stat().st_dev
-            if ready:
-                self.pass_("runtime config", "MaclabData backup marker is on a different device than /")
+        if self.service == "homelab-backup" and self.host == "macmini":
+            ok, detail = homelab_backup_marker_status()
+            if ok is None:
+                self.pass_("runtime config", detail)
+            elif ok:
+                self.pass_("runtime config", detail)
             else:
-                self.fail("runtime config", "MaclabData marker is missing or not on the SSD; copy, verify, and create .maclabdata-target before deploy")
+                self.fail("runtime config", detail)
 
     def check_live(self) -> None:
         manifest = self.load_manifest()

@@ -10,6 +10,7 @@ services:
       - .env
     environment:
       BACKUP_STORES_FILE: /src/stores.json
+      BACKUP_REQUIRE_TARGET_MARKER: "1"
     command:
       - python
       - /src/backup.py

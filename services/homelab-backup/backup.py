@@ -97,7 +97,9 @@ def store_id(store: dict) -> str:
 
 
 def target_marker_present() -> bool:
-    return ROLE != "mac" or (DATA_DIR / TARGET_MARKER).is_file()
+    if ROLE != "mac" or os.environ.get("BACKUP_REQUIRE_TARGET_MARKER") != "1":
+        return True
+    return (DATA_DIR / TARGET_MARKER).is_file()
 
 
 def load_state() -> dict:
