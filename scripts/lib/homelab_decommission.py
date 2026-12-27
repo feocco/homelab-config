@@ -224,7 +224,7 @@ def default_secrets_root() -> Path:
     for key in ("HOMELAB_BOX_SECRETS", "AUTHENTIK_SA_SECRETS_ROOT"):
         if os.environ.get(key):
             return Path(os.environ[key])
-    for path in (Path.home() / "homelab-box-secrets", Path.home() / "agent-data" / "secrets", Path("/home/box/agent-data/secrets")):
+    for path in (Path.home() / "homelab-box-secrets", Path.home() / "agent-data" / "secrets"):
         if path.is_dir():
             return path
     return Path.home() / "homelab-box-secrets"
