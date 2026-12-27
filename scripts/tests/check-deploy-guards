@@ -616,7 +616,16 @@ if not match:
     raise SystemExit("node_exporter dry-run args are missing mount-points-exclude")
 exclude = re.compile(match.group(1))
 keep = ["/", "/System/Volumes/Data", "/Volumes/MaclabData"]
-drop = ["/dev", "/Volumes", "/Volumes/Macintosh HD", "/Volumes/Time Machine", "/Volumes/Maclab"]
+drop = [
+    "/dev",
+    "/Volumes",
+    "/Volumes/Macintosh HD",
+    "/Volumes/Time Machine",
+    "/Volumes/Maclab",
+    "/Volumes/MaclabData 1",
+    "/Volumes/MaclabData/",
+    "/Volumes/maclabdata",
+]
 for path in keep:
     if exclude.search(path):
         raise SystemExit(f"MaclabData exclude must keep {path}")
