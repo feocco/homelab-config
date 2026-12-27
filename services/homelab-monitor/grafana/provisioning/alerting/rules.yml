@@ -313,6 +313,51 @@ groups:
           investigate: availability
           rule_uid: homelab_root_disk_full
 
+      - uid: homelab_root_disk_warn
+        title: Mac mini root disk above 80 percent
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: max(100 * (1 - node_filesystem_avail_bytes{mountpoint=~"/|/System/Volumes/Data"} / node_filesystem_size_bytes{mountpoint=~"/|/System/Volumes/Data"})) > 80
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: __expr__
+            model:
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              reducer: last
+              refId: C
+              type: reduce
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        annotations:
+          summary: Mac mini root filesystem is above 80 percent.
+          description: Joe asked not to run the internal disk at 80 percent or more. This uses the same avail/size formula as the 85 percent rule. Live Prometheus already reads about 81.5 percent, so this warning is expected to fire until backups move off the internal disk.
+        labels:
+          severity: warning
+          investigate: availability
+          rule_uid: homelab_root_disk_warn
+
       - uid: homelab_ssd_disk_full
         title: Mac mini external SSD high
         condition: C
@@ -327,7 +372,7 @@ groups:
                 type: prometheus
                 uid: prometheus
               editorMode: code
-              expr: 100 * (1 - homelab_external_volume_avail_bytes{volume="MaclabData"} / homelab_external_volume_size_bytes{volume="MaclabData"}) > 85
+              expr: 100 * (1 - node_filesystem_avail_bytes{mountpoint="/Volumes/MaclabData"} / node_filesystem_size_bytes{mountpoint="/Volumes/MaclabData"}) > 85
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -372,7 +417,7 @@ groups:
                 type: prometheus
                 uid: prometheus
               editorMode: code
-              expr: homelab_external_volume_mounted{volume="MaclabData"} == bool 0 or absent(homelab_external_volume_mounted{volume="MaclabData"})
+              expr: count(node_filesystem_size_bytes{mountpoint="/Volumes/MaclabData"}) == bool 0 or absent(node_filesystem_size_bytes{mountpoint="/Volumes/MaclabData"})
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -392,19 +437,19 @@ groups:
               reducer: last
               refId: C
               type: reduce
-        noDataState: Alerting
+        noDataState: OK
         execErrState: Error
         for: 10m
         annotations:
           summary: Mac mini external SSD is not mounted.
-          description: MaclabData is missing or the mounted gauge is absent. Check the external SSD cable, APFS volume, and the SSD metrics LaunchAgent.
+          description: node_exporter has no MaclabData filesystem series. Check the external SSD cable and APFS volume. A healthy mount returns 0, so this rule stays quiet while the disk is present.
         labels:
           severity: critical
           investigate: availability
           rule_uid: homelab_ssd_missing
 
-      - uid: homelab_ssd_metrics_stale
-        title: Mac mini external SSD metrics stale
+      - uid: homelab_ssd_readonly
+        title: Mac mini external SSD read-only
         condition: C
         data:
           - refId: A
@@ -417,7 +462,7 @@ groups:
                 type: prometheus
                 uid: prometheus
               editorMode: code
-              expr: time() - homelab_external_volume_metrics_timestamp_seconds > 600
+              expr: node_filesystem_readonly{mountpoint="/Volumes/MaclabData"} == bool 1
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -437,16 +482,16 @@ groups:
               reducer: last
               refId: C
               type: reduce
-        noDataState: Alerting
+        noDataState: OK
         execErrState: Error
         for: 5m
         annotations:
-          summary: Mac mini external SSD metrics have not updated for more than 10 minutes.
-          description: The SSD metrics LaunchAgent writes a timestamp every 60 seconds. A stale timestamp means the agent, textfile collector, or node_exporter scrape is stuck.
+          summary: Mac mini external SSD is mounted read-only.
+          description: MaclabData is present but read-only, so backups and other writes to the SSD will fail.
         labels:
           severity: critical
           investigate: availability
-          rule_uid: homelab_ssd_metrics_stale
+          rule_uid: homelab_ssd_readonly
 
       - uid: homelab_container_oom
         title: Container OOM killed

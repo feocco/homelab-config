@@ -20,7 +20,11 @@ AVAILABILITY = (
     "homelab_target_down",
     "homelab_container_oom",
     "homelab_container_restart",
+    "homelab_root_disk_warn",
     "homelab_root_disk_full",
+    "homelab_ssd_disk_full",
+    "homelab_ssd_missing",
+    "homelab_ssd_readonly",
 )
 LEFT_ALONE = ("homelab_cpu_pressure",)
 

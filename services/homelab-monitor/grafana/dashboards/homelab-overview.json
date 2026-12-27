@@ -368,7 +368,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "100 * (1 - homelab_external_volume_avail_bytes{volume=\"MaclabData\"} / homelab_external_volume_size_bytes{volume=\"MaclabData\"})",
+          "expr": "100 * (1 - node_filesystem_avail_bytes{mountpoint=\"/Volumes/MaclabData\"} / node_filesystem_size_bytes{mountpoint=\"/Volumes/MaclabData\"})",
           "legendFormat": "ssd",
           "range": false,
           "refId": "A"
@@ -450,7 +450,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "homelab_external_volume_mounted{volume=\"MaclabData\"}",
+          "expr": "count(node_filesystem_size_bytes{mountpoint=\"/Volumes/MaclabData\"}) or vector(0)",
           "legendFormat": "mounted",
           "range": false,
           "refId": "A"
