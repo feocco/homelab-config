@@ -545,12 +545,18 @@ reload_prometheus_if_config_changed() {
 
 monitor_container_running() {
   local name="$1"
-  docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "${name}"
+  local names
+  names="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
+  grep -qx "${name}" <<< "${names}"
+}
+
+monitor_service_enabled() {
+  grep -qx homelab-monitor <<< "$(enabled_service_names)"
 }
 
 reload_prometheus_after_runtime_sync() {
   [[ "${DRY_RUN}" == "true" ]] && return 0
-  enabled_service_names | grep -qx homelab-monitor || return 0
+  monitor_service_enabled || return 0
   monitor_container_running homelab-monitor-prometheus || return 0
   local service_dir="${DEPLOY_BASE_DIR}/services/homelab-monitor"
   reload_prometheus_if_config_changed "${service_dir}" || exit 1
@@ -558,7 +564,7 @@ reload_prometheus_after_runtime_sync() {
 
 reload_grafana_after_runtime_sync() {
   [[ "${DRY_RUN}" == "true" ]] && return 0
-  enabled_service_names | grep -qx homelab-monitor || return 0
+  monitor_service_enabled || return 0
   monitor_container_running homelab-monitor-grafana || return 0
   local service_dir="${DEPLOY_BASE_DIR}/services/homelab-monitor"
   reload_grafana_if_provisioning_changed "${service_dir}" || exit 1
