@@ -51,6 +51,51 @@ groups:
           investigate: availability
           rule_uid: homelab_target_down
 
+      - uid: homelab_backup_freshness
+        title: Homelab backup last success stale
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: (time() - homelab_backup_last_success_timestamp_seconds) > 93600
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: __expr__
+            model:
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              reducer: last
+              refId: C
+              type: reduce
+        noDataState: Alerting
+        execErrState: Error
+        for: 5m
+        annotations:
+          summary: The Mac mini backup has no successful run in about 26 hours.
+          description: Check homelab-backup health, the MaclabData marker, and the last nightly run. A missing metric pages because the scrape or the first successful backup is gone.
+        labels:
+          severity: critical
+          investigate: availability
+          rule_uid: homelab_backup_freshness
+
       - uid: homelab_http_probe_down
         title: HTTP service probe down
         condition: C

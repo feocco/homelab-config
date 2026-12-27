@@ -4,6 +4,11 @@ Backups of every store declared under `storage:` in a service's `ops.yaml`.
 The same `backup.py` runs in two containers:
 
 - `homelab-backup` (Mac mini, `BACKUP_ROLE=mac`) takes the backups.
+  Nightly copies live in `/Volumes/MaclabData/backups/homelab-backup/data`.
+  The container refuses to run, and `/health` returns 503, unless that
+  directory contains the marker file `.maclabdata-target`. Prometheus
+  scrapes `/metrics` for `homelab_backup_last_success_timestamp_seconds`;
+  Grafana pages when that stamp is older than about 26 hours.
 - `homelab-backup-nas` (NAS, `BACKUP_ROLE=nas`) holds the primary copy,
   sends the weekly off-site archive to S3 (zstd -19 for databases and text, zstd -3 for media that does not compress), and runs the restore drills.
 
