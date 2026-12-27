@@ -15,6 +15,7 @@ from typing import Any
 REPO = Path(__file__).resolve().parents[2]
 SCRIPTS = REPO / "scripts" / "tests"
 PROM = Path("services/homelab-monitor/prometheus/prometheus.yml")
+SRE = Path("services/homelab-sre-agent/config/services.yaml")
 HOMEPAGE_PROBE = """\
       - targets:
           - http://host.docker.internal:7576/
@@ -28,64 +29,75 @@ RENDER = r"""
 import importlib.machinery, importlib.util, json, sys, yaml
 from pathlib import Path
 mode, root = sys.argv[1], Path(sys.argv[2])
-if mode == "blackbox":
-    payload = yaml.safe_load((root / "services/homelab-monitor/prometheus/prometheus.yml").read_text())
-    probes = []
-    for job in payload.get("scrape_configs") or []:
-        params = job.get("params") or {}
-        modules = params.get("module") if isinstance(params, dict) else None
-        if job.get("metrics_path") != "/probe" and not modules:
-            continue
-        module = str(modules[0] if isinstance(modules, list) and modules else (modules or ""))
-        for static in job.get("static_configs") or []:
-            labels = {str(k): str(v) for k, v in (static.get("labels") or {}).items()}
-            for target in static.get("targets") or []:
-                probes.append({"job": str(job.get("job_name") or ""), "labels": labels, "module": module, "target": str(target)})
-    probes.sort(key=lambda item: (item["job"], item["target"], item["module"], json.dumps(item["labels"], sort_keys=True)))
-    print(json.dumps(probes, sort_keys=True))
-elif mode == "grafana_restart":
-    path = Path(sys.argv[3]) / "check-blackbox-targets"
-    loader = importlib.machinery.SourceFileLoader("check_blackbox_targets", str(path))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    helper = importlib.util.module_from_spec(spec)
-    loader.exec_module(helper)
-    text = (root / "services/homelab-monitor/grafana/provisioning/alerting/rules.yml").read_text()
-    print(json.dumps(sorted(helper.restart_names(text))))
-elif mode == "tailnet_client_probe":
-    lines = (root / "services/tailnet-client-probe/targets.txt").read_text().splitlines()
-    print(json.dumps(sorted(line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#"))))
-elif mode == "tailscale_serve":
-    handlers = []
-    for path in sorted(root.glob("hosts/*/tailscale-serve.yaml")):
-        payload = yaml.safe_load(path.read_text()) or {}
-        host = path.parent.name
-        for name, raw in (payload.get("services") or {}).items():
-            entry = raw if isinstance(raw, dict) else {}
-            handlers.append({"enabled": bool(entry.get("enabled")), "host": host, "http_port": entry.get("http_port"), "kind": "legacy", "name": str(name), "target": entry.get("target") or ""})
-        for name, raw in (payload.get("named_services") or {}).items():
-            entry = raw if isinstance(raw, dict) else {}
-            handlers.append({"enabled": bool(entry.get("enabled")), "host": host, "kind": "named", "name": str(name), "service": entry.get("service") or "", "tailvip": entry.get("tailvip") or "", "target": entry.get("target") or "", "tcp_port": entry.get("tcp_port")})
-    handlers.sort(key=lambda item: (item["host"], item["kind"], item["name"]))
-    print(json.dumps(handlers, sort_keys=True))
-else:
-    raise SystemExit(f"unknown consumer {mode}")
+try:
+    if mode == "blackbox":
+        payload = yaml.safe_load((root / "services/homelab-monitor/prometheus/prometheus.yml").read_text())
+        probes = []
+        for job in payload.get("scrape_configs") or []:
+            params = job.get("params") or {}
+            modules = params.get("module") if isinstance(params, dict) else None
+            if job.get("metrics_path") != "/probe" and not modules:
+                continue
+            module = str(modules[0] if isinstance(modules, list) and modules else (modules or ""))
+            for static in job.get("static_configs") or []:
+                labels = {str(k): str(v) for k, v in (static.get("labels") or {}).items()}
+                for target in static.get("targets") or []:
+                    probes.append({"job": str(job.get("job_name") or ""), "labels": labels, "module": module, "target": str(target)})
+        probes.sort(key=lambda item: (item["job"], item["target"], item["module"], json.dumps(item["labels"], sort_keys=True)))
+        print(json.dumps(probes, sort_keys=True))
+    elif mode == "grafana_restart":
+        path = Path(sys.argv[3]) / "check-blackbox-targets"
+        loader = importlib.machinery.SourceFileLoader("check_blackbox_targets", str(path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        helper = importlib.util.module_from_spec(spec)
+        loader.exec_module(helper)
+        text = (root / "services/homelab-monitor/grafana/provisioning/alerting/rules.yml").read_text()
+        print(json.dumps(sorted(helper.restart_names(text))))
+    elif mode == "tailnet_client_probe":
+        lines = (root / "services/tailnet-client-probe/targets.txt").read_text().splitlines()
+        print(json.dumps(sorted(line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#"))))
+    elif mode == "tailscale_serve":
+        handlers = []
+        for path in sorted(root.glob("hosts/*/tailscale-serve.yaml")):
+            payload = yaml.safe_load(path.read_text()) or {}
+            host = path.parent.name
+            for name, raw in (payload.get("services") or {}).items():
+                entry = raw if isinstance(raw, dict) else {}
+                handlers.append({"enabled": bool(entry.get("enabled")), "host": host, "http_port": entry.get("http_port"), "kind": "legacy", "name": str(name), "target": entry.get("target") or ""})
+            for name, raw in (payload.get("named_services") or {}).items():
+                entry = raw if isinstance(raw, dict) else {}
+                handlers.append({"enabled": bool(entry.get("enabled")), "host": host, "kind": "named", "name": str(name), "service": entry.get("service") or "", "tailvip": entry.get("tailvip") or "", "target": entry.get("target") or "", "tcp_port": entry.get("tcp_port")})
+        handlers.sort(key=lambda item: (item["host"], item["kind"], item["name"]))
+        print(json.dumps(handlers, sort_keys=True))
+    else:
+        raise SystemExit(f"unknown consumer {mode}")
+except Exception as exc:
+    raise SystemExit(f"{mode}: {exc.__class__.__name__}: {exc}") from None
 """
 
-# One row per consumer: render command plus optional JSON key.
 CONSUMERS = (
-    ("sre_catalog", [str(SCRIPTS / "check-sre-services-catalog"), "--dump-resolved", "{root}/services/homelab-sre-agent/config/services.yaml"], "services"),
-    ("blackbox", [sys.executable, "-c", RENDER, "blackbox", "{root}"], None),
-    ("grafana_restart", [sys.executable, "-c", RENDER, "grafana_restart", "{root}", str(SCRIPTS)], None),
-    ("tailnet_client_probe", [sys.executable, "-c", RENDER, "tailnet_client_probe", "{root}"], None),
-    ("tailscale_serve", [sys.executable, "-c", RENDER, "tailscale_serve", "{root}"], None),
+    ("sre_catalog", [str(SCRIPTS / "check-sre-services-catalog"), "--dump-resolved", "{root}/services/homelab-sre-agent/config/services.yaml"]),
+    ("blackbox", [sys.executable, "-c", RENDER, "blackbox", "{root}"]),
+    ("grafana_restart", [sys.executable, "-c", RENDER, "grafana_restart", "{root}", str(SCRIPTS)]),
+    ("tailnet_client_probe", [sys.executable, "-c", RENDER, "tailnet_client_probe", "{root}"]),
+    ("tailscale_serve", [sys.executable, "-c", RENDER, "tailscale_serve", "{root}"]),
 )
+
+
+def short_error(text: str, fallback: str) -> str:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return fallback
+    if lines[0].startswith("FAIL "):
+        return lines[0][5:]
+    return lines[-1] if any(line.startswith("Traceback") for line in lines) else lines[0]
 
 
 def run(argv: list[str], root: Path) -> Any:
     cmd = [part.replace("{root}", str(root)) for part in argv]
     proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
     if proc.returncode != 0:
-        raise ValueError((proc.stderr or proc.stdout or f"{cmd[0]} failed").strip())
+        raise ValueError(short_error(proc.stderr or proc.stdout, f"{cmd[0]} failed"))
     try:
         return json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
@@ -101,6 +113,8 @@ def diff_values(name: str, baseline: Any, candidate: Any) -> list[str]:
         diffs = [f"{name} missing {item}" for item in left if item not in right]
         diffs.extend(f"{name} extra {item}" for item in right if item not in left)
         return diffs or [f"{name} order differs"]
+    if isinstance(baseline, dict) and isinstance(candidate, dict):
+        return [f"{name} {key} differs" for key in sorted(set(baseline) | set(candidate)) if baseline.get(key) != candidate.get(key)]
     return [f"{name} differs"]
 
 
@@ -111,12 +125,9 @@ def compare_resolved(baseline_root: Path, candidate_root: Path) -> list[str]:
     )
     diffs = [f"compose_logging {line}" for line in logging.stderr.splitlines() if line and not line.startswith("Resolved")]
     if logging.returncode != 0 and not diffs:
-        diffs.append(f"compose_logging {(logging.stderr or logging.stdout).strip()}")
-    for name, cmd, key in CONSUMERS:
-        left, right = run(cmd, baseline_root), run(cmd, candidate_root)
-        if key:
-            left, right = left.get(key), right.get(key)
-        diffs.extend(diff_values(name, left, right))
+        diffs.append(f"compose_logging {short_error(logging.stderr or logging.stdout, 'compare failed')}")
+    for name, cmd in CONSUMERS:
+        diffs.extend(diff_values(name, run(cmd, baseline_root), run(cmd, candidate_root)))
     return diffs
 
 
@@ -124,17 +135,28 @@ def self_test() -> None:
     identity = compare_resolved(REPO, REPO)
     if identity:
         raise AssertionError(f"self-test identity drifted: {identity}")
+    ignore = shutil.ignore_patterns(".git", "__pycache__", "artifacts", ".homelab-deploy-state")
     with tempfile.TemporaryDirectory() as tmp:
-        candidate = Path(tmp) / "candidate"
-        shutil.copytree(REPO, candidate, ignore=shutil.ignore_patterns(".git", "__pycache__", "artifacts", ".homelab-deploy-state"))
-        prom = candidate / PROM
+        probe, issue = Path(tmp) / "probe", Path(tmp) / "issue"
+        shutil.copytree(REPO, probe, ignore=ignore)
+        prom = probe / PROM
         text = prom.read_text(encoding="utf-8")
         if HOMEPAGE_PROBE not in text:
             raise AssertionError("self-test homepage probe block missing from prometheus.yml")
         prom.write_text(text.replace(HOMEPAGE_PROBE, "", 1), encoding="utf-8")
-        diffs = compare_resolved(REPO, candidate)
+        diffs = compare_resolved(REPO, probe)
         if not any("blackbox" in item and "homepage" in item for item in diffs):
             raise AssertionError(f"self-test probe removal diffs: {diffs}")
+        shutil.copytree(REPO, issue, ignore=ignore)
+        catalog = issue / SRE
+        old = "defaults:\n  issue_repo: feocco/homelab-config\n"
+        catalog_text = catalog.read_text(encoding="utf-8")
+        if old not in catalog_text:
+            raise AssertionError("self-test defaults.issue_repo block missing from SRE catalog")
+        catalog.write_text(catalog_text.replace(old, "defaults:\n  issue_repo: feocco/other-repo\n", 1), encoding="utf-8")
+        diffs = compare_resolved(REPO, issue)
+        if not any("sre_catalog" in item and "default_issue_repo" in item for item in diffs):
+            raise AssertionError(f"self-test issue_repo mutation diffs: {diffs}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -145,10 +167,8 @@ def main(argv: list[str] | None = None) -> int:
         self_test()
         print("check-consumer-drift self-test passed")
         return 0
-    baseline_root = Path(args.compare_resolved[0]).resolve()
-    candidate_root = Path(args.compare_resolved[1]).resolve()
     try:
-        diffs = compare_resolved(baseline_root, candidate_root)
+        diffs = compare_resolved(Path(args.compare_resolved[0]).resolve(), Path(args.compare_resolved[1]).resolve())
     except ValueError as exc:
         print(f"FAIL {exc}", file=sys.stderr)
         return 1
@@ -156,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Resolved consumer config mismatch:", file=sys.stderr)
         print("\n".join(diffs), file=sys.stderr)
         return 1
-    print(f"Resolved consumer config matches: {baseline_root} == {candidate_root}")
+    print(f"Resolved consumer config matches: {args.compare_resolved[0]} == {args.compare_resolved[1]}")
     return 0
 
 
