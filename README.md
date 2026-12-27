@@ -53,7 +53,7 @@ ops.yaml ──► generate-caddy-config / generate-homepage-config / catalog
 
 High-level map: [`docs/overview.md`](docs/overview.md).  
 Deployment truth model: [`docs/deployment-source-of-truth.md`](docs/deployment-source-of-truth.md).  
-Source inventory: [`docs/source-of-truth.md`](docs/source-of-truth.md).
+Service inventory: `services/*/ops.yaml`, read by `./scripts/generate-service-catalog`.
 
 ## Workflow (conceptual)
 

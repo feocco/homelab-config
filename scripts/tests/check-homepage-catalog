@@ -164,8 +164,10 @@ assert_contains "${homepage_tmp}/services.yaml" 'https://nasfeo:5001/'
 assert_contains "${homepage_tmp}/services.yaml" 'UniFi Devices'
 assert_contains "${homepage_tmp}/services.yaml" 'https://unifi.ui.com/'
 assert_contains "${homepage_tmp}/services.yaml" 'https://home.feocco.com/'
-assert_contains "${homepage_tmp}/services.yaml" 'Source-of-Truth Map'
-assert_contains "${homepage_tmp}/services.yaml" 'https://github.com/feocco/homelab-config/blob/main/docs/source-of-truth.md'
+if grep -q 'docs/source-of-truth.md' "${homepage_tmp}/services.yaml"; then
+  echo "Homepage must not link to deleted docs/source-of-truth.md" >&2
+  exit 1
+fi
 assert_contains "${homepage_tmp}/services.yaml" 'Homelab Docs'
 assert_contains "${homepage_tmp}/services.yaml" 'https://docs.home.feocco.com/'
 assert_contains "${homepage_tmp}/services.yaml" 'Service Catalog'

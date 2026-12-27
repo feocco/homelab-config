@@ -18,7 +18,6 @@ target = pathlib.Path(sys.argv[2])
 text = source.read_text()
 for old, new in {
     "(overview.md)": "(docs/overview.md)",
-    "(source-of-truth.md)": "(docs/source-of-truth.md)",
     "(generated/service-index.md)": "(services/index.md)",
     "(docs/generated/service-index.md)": "(services/index.md)",
     "(service-api-conventions.md)": "(docs/service-api-conventions.md)",
