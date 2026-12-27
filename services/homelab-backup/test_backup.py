@@ -2,10 +2,14 @@
 import datetime as dt
 import http.server
 import io
+import importlib.machinery
 import importlib.util
 import json
 import os
+import plistlib
+import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -13,7 +17,7 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ENV_KEYS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "BACKUP_S3_BUCKET", "HOMELAB_FUNCTIONS_TOKEN", "BACKUP_PULL_TOKEN", "BACKUP_PULL_URL", "BACKUP_AGE_RECIPIENT", "BACKUP_AGE_IDENTITY")
+ENV_KEYS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "BACKUP_S3_BUCKET", "HOMELAB_FUNCTIONS_TOKEN", "BACKUP_PULL_TOKEN", "BACKUP_PULL_URL", "BACKUP_AGE_RECIPIENT", "BACKUP_AGE_IDENTITY", "BACKUP_REQUIRE_TARGET_MARKER")
 
 try:
     import pyrage
@@ -66,9 +70,12 @@ class Fixture(unittest.TestCase):
         ]}))
         self.data = self.root / "mac-data"
         self.data.mkdir()
+        (self.data / ".maclabdata-target").write_text("volume-uuid")
         self.backup = load(self.data, self.stores)
+        os.environ["BACKUP_REQUIRE_TARGET_MARKER"] = "1"
 
     def tearDown(self):
+        os.environ.pop("BACKUP_REQUIRE_TARGET_MARKER", None)
         self.live.close()
         self.tmp.cleanup()
 
@@ -170,6 +177,85 @@ class MacMini(Fixture):
         (directory / "20261129T083000Z.manifest.json").write_text(json.dumps({"store": "svc/live", "kind": "sqlite", "created_utc": "20261129T083000Z", "file": artifact.name, "bytes": artifact.stat().st_size, "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(), "counts": {"actions": 0, "notifications": 3}}))
         self.assertTrue(self.backup.run_drill(only="svc/live")["svc/live"]["ok"])
 
+    def test_missing_marker_writes_nothing_and_health_is_503(self):
+        (self.data / ".maclabdata-target").unlink()
+        self.assertFalse(self.backup.run_stores(self.backup.load_stores(), "backup")["target"]["ok"])
+        self.assertEqual(list(self.data.iterdir()), [])
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.backup.PullHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            import urllib.error
+            import urllib.request
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}/health")
+            self.assertEqual(caught.exception.code, 503)
+            caught.exception.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_marker_check_off_keeps_old_behavior(self):
+        os.environ.pop("BACKUP_REQUIRE_TARGET_MARKER", None)
+        self.backup = load(self.data, self.stores, name="backup_marker_off")
+        (self.data / ".maclabdata-target").unlink()
+        self.assertTrue(self.backup.run_stores(self.backup.load_stores(), "backup")["svc/live"]["ok"])
+
+
+class MarkerGate(unittest.TestCase):
+    def load_validator(self):
+        loader = importlib.machinery.SourceFileLoader("validate_service_rollout", str(HERE.parents[1] / "scripts/validate-service-rollout"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_gate_refuses_mismatched_uuid_and_unmounted_path(self):
+        module = self.load_validator()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        volume = root / "MaclabData"
+        data_volume = root / "Data"
+        marker = volume / ".maclabdata-target"
+        volume.mkdir()
+        data_volume.mkdir()
+        marker.write_text("other-uuid\n")
+        same = os.stat(volume)
+        ok, _ = module.homelab_backup_marker_status(volume, marker, data_volume, uuid_fn=lambda _v: "volume-uuid", stat_fn=lambda _p: same)
+        self.assertFalse(ok)
+        marker.write_text("volume-uuid\n")
+        ok, _ = module.homelab_backup_marker_status(volume, marker, data_volume, uuid_fn=lambda _v: "volume-uuid", stat_fn=lambda _p: same)
+        self.assertFalse(ok)
+        other = os.stat_result((same.st_mode, same.st_ino, same.st_dev + 1, same.st_nlink, same.st_uid, same.st_gid, same.st_size, same.st_atime, same.st_mtime, same.st_ctime))
+        ok, _ = module.homelab_backup_marker_status(volume, marker, data_volume, uuid_fn=lambda _v: "volume-uuid", stat_fn=lambda path: other if path == volume else same)
+        self.assertTrue(ok)
+
+    def test_gate_refuses_absent_volume(self):
+        module = self.load_validator()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        missing = root / "MaclabData"
+        data_volume = root / "Data"
+        data_volume.mkdir()
+        ok, detail = module.homelab_backup_marker_status(missing, missing / ".maclabdata-target", data_volume)
+        self.assertFalse(ok)
+        self.assertIn("not mounted", detail)
+
+    def test_cutover_reads_volume_uuid_from_a_pipe(self):
+        script = (HERE.parents[1] / "scripts/cutover-homelab-backup-store").read_text()
+        match = re.search(r"python3 -c '([^']+)'", script)
+        self.assertIsNotNone(match)
+        payload = plistlib.dumps({"VolumeUUID": "00000000-0000-4000-8000-000000000001"})
+        reader, writer = os.pipe()
+        os.write(writer, payload)
+        os.close(writer)
+        with os.fdopen(reader, "rb") as pipe:
+            self.assertFalse(pipe.seekable())
+            proc = subprocess.run(["python3", "-c", match.group(1)], stdin=pipe, capture_output=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+        self.assertEqual(proc.stdout.decode().strip(), "00000000-0000-4000-8000-000000000001")
+
 
 class FilesSchedule(Fixture):
     monday = dt.datetime(2026, 1, 5)
@@ -230,6 +316,7 @@ class PullToNas(Fixture):
         nas_stores = self.root / "stores-nas.json"
         nas_stores.write_text(json.dumps({"stores": [{"service": "probe", "name": "data", "kind": "files", "path": str(probe)}]}))
         self.nas = load(self.nas_data, nas_stores, role="nas", name="backup_nas_under_test")
+        os.environ["BACKUP_REQUIRE_TARGET_MARKER"] = "1"
         os.environ["BACKUP_PULL_TOKEN"] = "test-token"
         os.environ["BACKUP_PULL_URL"] = self.url
 
