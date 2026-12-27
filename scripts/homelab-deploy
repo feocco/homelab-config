@@ -359,12 +359,165 @@ reload_grafana_if_provisioning_changed() {
     return 0
   fi
   echo "Grafana provisioning changed; restarting homelab-monitor-grafana to load it."
-  if ! compose restart grafana; then
+  if ! (cd "${service_dir}" && compose restart grafana); then
     echo "Could not restart homelab-monitor-grafana; Grafana still runs the old provisioning." >&2
     return 1
   fi
   mkdir -p "${state_dir}"
   printf '%s\n' "${current}" > "${stamp}"
+}
+
+prometheus_config_hash() {
+  python3 - "$1" <<'PY'
+import hashlib, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+digest = hashlib.sha256()
+for name in ("prometheus/prometheus.yml", "blackbox/blackbox.yml"):
+    path = root / name
+    digest.update(name.encode())
+    digest.update(b"\0")
+    if path.is_file():
+        digest.update(path.read_bytes())
+print(digest.hexdigest())
+PY
+}
+
+prometheus_http() {
+  local method="$1"
+  local path="$2"
+  local url="http://127.0.0.1:${PROMETHEUS_HTTP_PORT:-9090}${path}"
+  if command -v curl >/dev/null 2>&1; then
+    if [[ "${method}" == "POST" ]]; then
+      curl -fsS -X POST "${url}"
+    else
+      curl -fsS "${url}"
+    fi
+    return
+  fi
+  if [[ "${method}" == "POST" ]]; then
+    docker exec homelab-monitor-prometheus wget -qO- --post-data= "http://127.0.0.1:9090${path}"
+  else
+    docker exec homelab-monitor-prometheus wget -qO- "http://127.0.0.1:9090${path}"
+  fi
+}
+
+prometheus_loaded_yaml() {
+  prometheus_http GET /api/v1/status/config
+}
+
+check_prometheus_loaded_matches_runtime() {
+  local service_dir="$1"
+  local runtime_file="${service_dir}/prometheus/prometheus.yml"
+  local loaded
+  [[ -f "${runtime_file}" ]] || return 0
+  loaded="$(prometheus_loaded_yaml)" || {
+    echo "Could not read loaded Prometheus config from homelab-monitor-prometheus." >&2
+    return 1
+  }
+  python3 - "${runtime_file}" "${loaded}" <<'PY'
+import json, sys
+from pathlib import Path
+
+try:
+    import yaml
+except ImportError:
+    print(
+        "PyYAML is required: python -m pip install --require-hashes -r scripts/requirements-workflow-policy.txt",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+
+def load_cfg(text):
+    doc = yaml.safe_load(text) or {}
+    return doc if isinstance(doc, dict) else {}
+
+def scrape_jobs(cfg):
+    jobs = []
+    for job in cfg.get("scrape_configs") or []:
+        groups = []
+        for static in job.get("static_configs") or []:
+            labels = tuple(sorted((str(key), str(value)) for key, value in (static.get("labels") or {}).items()))
+            groups.append((tuple(str(target) for target in (static.get("targets") or [])), labels))
+        jobs.append((job.get("job_name"), tuple(groups)))
+    return jobs
+
+def alerting_targets(cfg):
+    targets = []
+    for manager in ((cfg.get("alerting") or {}).get("alertmanagers") or []):
+        for static in manager.get("static_configs") or []:
+            targets.extend(str(target) for target in (static.get("targets") or []))
+    return targets
+
+runtime_cfg = load_cfg(Path(sys.argv[1]).read_text(encoding="utf-8"))
+raw = sys.argv[2]
+try:
+    loaded_text = str(json.loads(raw).get("data", {}).get("yaml") or "")
+except json.JSONDecodeError:
+    loaded_text = raw
+loaded_cfg = load_cfg(loaded_text)
+matched = scrape_jobs(runtime_cfg) == scrape_jobs(loaded_cfg)
+if "rule_files" in runtime_cfg:
+    matched = matched and list(runtime_cfg.get("rule_files") or []) == list(loaded_cfg.get("rule_files") or [])
+if "alerting" in runtime_cfg:
+    matched = matched and alerting_targets(runtime_cfg) == alerting_targets(loaded_cfg)
+if not matched:
+    print("Loaded Prometheus config does not match the runtime prometheus.yml.", file=sys.stderr)
+    raise SystemExit(1)
+print("Loaded Prometheus config matches the runtime file.")
+PY
+}
+
+# Prometheus reads prometheus.yml at start and after POST /-/reload. The file is
+# a bind mount, so a scrape-target change does not recreate the container.
+reload_prometheus_if_config_changed() {
+  local service_dir="$1"
+  local state_dir="${DEPLOY_BASE_DIR}/.homelab-deploy-state/${HOST}"
+  local stamp="${state_dir}/homelab-monitor-prometheus-config.sha256"
+  local current previous
+
+  [[ -f "${service_dir}/prometheus/prometheus.yml" ]] || return 0
+  current="$(prometheus_config_hash "${service_dir}")"
+  previous="$(cat "${stamp}" 2>/dev/null || true)"
+  if [[ "${current}" == "${previous}" ]]; then
+    echo "Prometheus config unchanged; not reloading homelab-monitor-prometheus."
+    check_prometheus_loaded_matches_runtime "${service_dir}" || return 1
+    return 0
+  fi
+  echo "Prometheus config changed; reloading homelab-monitor-prometheus."
+  if ! prometheus_http POST /-/reload >/dev/null; then
+    echo "Could not reload homelab-monitor-prometheus; Prometheus still runs the old scrape config." >&2
+    return 1
+  fi
+  check_prometheus_loaded_matches_runtime "${service_dir}" || return 1
+  mkdir -p "${state_dir}"
+  printf '%s\n' "${current}" > "${stamp}"
+}
+
+monitor_container_running() {
+  local name="$1"
+  docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "${name}"
+}
+
+reload_prometheus_after_runtime_sync() {
+  [[ "${DRY_RUN}" == "true" ]] && return 0
+  enabled_service_names | grep -qx homelab-monitor || return 0
+  monitor_container_running homelab-monitor-prometheus || return 0
+  local service_dir="${DEPLOY_BASE_DIR}/services/homelab-monitor"
+  reload_prometheus_if_config_changed "${service_dir}" || exit 1
+}
+
+reload_grafana_after_runtime_sync() {
+  [[ "${DRY_RUN}" == "true" ]] && return 0
+  enabled_service_names | grep -qx homelab-monitor || return 0
+  monitor_container_running homelab-monitor-grafana || return 0
+  local service_dir="${DEPLOY_BASE_DIR}/services/homelab-monitor"
+  reload_grafana_if_provisioning_changed "${service_dir}" || exit 1
+}
+
+reload_monitor_after_runtime_sync() {
+  reload_prometheus_after_runtime_sync
+  reload_grafana_after_runtime_sync
 }
 
 write_deploy_state() {
@@ -700,6 +853,23 @@ caddy_config_changed() {
   return "${rc}"
 }
 
+homepage_config_changed() {
+  local path current candidate rc
+  enabled_service_names | grep -qx homepage || return 1
+  path="$(service_entries | awk -F'|' '$1 == "homepage" { print $2 }')"
+  [[ -n "${path}" ]] || return 1
+  current="${DEPLOY_BASE_DIR}/${path}/config/services.yaml"
+  candidate="$(mktemp -d)"
+  if ! "${DEPLOY_BASE_DIR}/scripts/generate-homepage-config" \
+    --base-dir "${DEPLOY_BASE_DIR}" --output "${candidate}" >/dev/null 2>&1; then
+    rm -rf "${candidate}"
+    return 0
+  fi
+  if [[ -f "${current}" ]] && cmp -s "${candidate}/services.yaml" "${current}"; then rc=1; else rc=0; fi
+  rm -rf "${candidate}"
+  return "${rc}"
+}
+
 prepare_service() {
   local service="$1"
   local service_dir="$2"
@@ -892,7 +1062,7 @@ deploy_service() {
       echo "Docker socket group for ${service}: ${DOCKER_SOCKET_GID}"
     fi
     up_args=(up -d --remove-orphans)
-    if [[ "${FORCE_RECREATE}" == "true" ]]; then
+    if [[ "${FORCE_RECREATE}" == "true" || "${service}" == "homepage" ]]; then
       up_args=(up -d --force-recreate --remove-orphans)
     fi
     if ! compose "${up_args[@]}"; then
@@ -904,6 +1074,7 @@ deploy_service() {
     docker ps --filter "name=${service}"
     if [[ "${service}" == "homelab-monitor" ]]; then
       reload_grafana_if_provisioning_changed "${service_dir}" || exit 1
+      reload_prometheus_if_config_changed "${service_dir}" || exit 1
     fi
     if [[ "${service}" == "caddy" ]]; then
       # The Caddyfile is a bind mount, so a config-only change does not
@@ -980,6 +1151,7 @@ case "${MODE}" in
       require_deploy_allowed
     fi
     stop_removed_services
+    reload_monitor_after_runtime_sync
     ;;
   all)
     require_deploy_allowed
@@ -987,6 +1159,7 @@ case "${MODE}" in
     while read -r service; do
       [[ -n "${service}" ]] && deploy_service "${service}"
     done < <(enabled_service_names)
+    reload_monitor_after_runtime_sync
     ;;
   changed)
     require_deploy_allowed
@@ -999,17 +1172,24 @@ case "${MODE}" in
       echo "Generated Caddyfile differs from the deployed one; adding caddy."
       targets="$(printf '%s\ncaddy\n' "${targets}" | sed '/^$/d')"
     fi
+    if homepage_config_changed && ! grep -qx homepage <<< "${targets}"; then
+      echo "Generated Homepage catalog differs from the deployed one; adding homepage."
+      targets="$(printf '%s\nhomepage\n' "${targets}" | sed '/^$/d')"
+    fi
     if [[ -z "${targets}" ]]; then
+      reload_monitor_after_runtime_sync
       echo "No enabled services to deploy on ${HOST}."
       exit 0
     fi
     while read -r service; do
       [[ -n "${service}" ]] && deploy_service "${service}"
     done <<< "${targets}"
+    reload_monitor_after_runtime_sync
     ;;
   service)
     require_deploy_allowed
     deploy_service "${SERVICE}"
+    reload_monitor_after_runtime_sync
     ;;
   *)
     usage >&2

@@ -65,6 +65,14 @@ Source inventory: [`docs/source-of-truth.md`](docs/source-of-truth.md).
 4. Generators refresh derived config; Compose brings the service up; optional
    live validation checks the declared outcome.
 
+## Monitor reload
+
+A `homelab-monitor` deploy reloads Prometheus when scrape config changes and
+restarts Grafana when provisioning changes, including `deleteRules`. The same
+reload runs after any other service deploy. Runtime sync copies git-owned
+`services/*/config` files so the SRE catalog cannot stay stale. Homepage is
+force-recreated on deploy.
+
 ## Non-goals
 
 - Not a public install guide or reusable product.
