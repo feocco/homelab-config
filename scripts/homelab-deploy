@@ -298,6 +298,17 @@ workflow_policy_python_ready() {
   "${python}" -c 'import yaml' >/dev/null 2>&1
 }
 
+workflow_policy_cache_root() {
+  local user_home
+  if [[ -n "${XDG_CACHE_HOME:-}" ]]; then
+    printf '%s\n' "${XDG_CACHE_HOME}/homelab-verify"
+    return 0
+  fi
+  user_home="$(python3 -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')" || return 1
+  [[ -n "${user_home}" ]] || return 1
+  printf '%s\n' "${user_home}/.cache/homelab-verify"
+}
+
 ensure_workflow_policy_python() {
   local cache_root venv pyver
   if ! command -v python3 >/dev/null 2>&1; then
@@ -305,7 +316,7 @@ ensure_workflow_policy_python() {
     return 1
   fi
   pyver="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')" || return 1
-  cache_root="${XDG_CACHE_HOME:-${HOME}/.cache}/homelab-verify"
+  cache_root="$(workflow_policy_cache_root)" || return 1
   venv="${cache_root}/pyyaml-venv-${pyver}"
   if workflow_policy_python_ready "${venv}/bin/python"; then
     HOMELAB_PYTHON="${venv}/bin/python"

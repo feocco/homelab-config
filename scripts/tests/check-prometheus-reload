@@ -197,7 +197,7 @@ class Fixture:
         path.write_text(body)
         path.chmod(0o755)
 
-    def deploy(self, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    def deploy(self, env: dict[str, str | None] | None = None) -> subprocess.CompletedProcess[str]:
         subprocess.run(["git", "-C", str(self.repo), "add", "."], check=True)
         subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "--allow-empty", "-m", "fixture"], check=True)
         environment = {k: v for k, v in os.environ.items() if k not in ("GITHUB_REF_NAME", "DOCKER_SOCKET_GID")}
@@ -209,6 +209,9 @@ class Fixture:
             HOMELAB_CONFIG_DIR=str(self.repo),
         )
         environment.update(env or {})
+        for key, value in list(environment.items()):
+            if value is None:
+                environment.pop(key)
         return subprocess.run(
             [str(self.repo / "scripts" / "homelab-deploy"), "--host", "macmini", "homelab-monitor",
              "--deploy-base-dir", str(self.runtime)],
@@ -345,6 +348,29 @@ def main() -> int:
         expect(
             result.returncode == 0 and recovered.reloads == 1 and recovered.stamp.exists(),
             "a python3 without PyYAML still deploys through the cached workflow-policy venv",
+            result,
+        )
+
+        persistent = Fixture(Path(raw) / "home-override")
+        scratch_home = Path(raw) / "docker-home"
+        scratch_home.mkdir()
+        result = persistent.deploy(env={
+            "HOME": str(scratch_home),
+            "XDG_CACHE_HOME": None,
+        })
+        moved = list(scratch_home.glob(".cache/homelab-verify/pyyaml-venv-*"))
+        user_home = Path(subprocess.check_output(
+            ["python3", "-c", "import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)"],
+            text=True,
+        ).strip())
+        pyver = subprocess.check_output(
+            ["python3", "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
+            text=True,
+        ).strip()
+        kept = user_home / ".cache" / "homelab-verify" / f"pyyaml-venv-{pyver}" / "bin" / "python"
+        expect(
+            result.returncode == 0 and persistent.reloads == 1 and not moved and kept.exists(),
+            "a HOME override does not move the workflow-policy venv cache",
             result,
         )
     print("PASS: deploys reload Prometheus when scrape config changed")
