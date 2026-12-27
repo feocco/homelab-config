@@ -170,4 +170,30 @@ if "${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${second}" --since-marker 
 fi
 [[ -f "${dest}/docs/reports/setup-status.md" ]] || fail "over-max deleted before aborting"
 
+# Git-owned services/*/config must update even though tar skips that tree.
+repo="${work}/config-repo"
+dest="${work}/config-dest"
+marker="${dest}/.deployed-sha"
+new_repo "${repo}"
+mkdir -p "${repo}/services/homelab-sre-agent/config" "${repo}/services/homepage/config"
+echo "streaming-sessions: stale" > "${repo}/services/homelab-sre-agent/config/services.yaml"
+echo "keep-generated" > "${repo}/services/homepage/config/.gitkeep"
+git -C "${repo}" add -A && git -C "${repo}" commit -q -m catalog
+old="$(git -C "${repo}" rev-parse HEAD)"
+"${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${old}" --since-marker "${marker}" >/dev/null
+echo "${old}" > "${marker}"
+echo "generated-homepage" > "${dest}/services/homepage/config/services.yaml"
+echo "plant-monitor: current" > "${repo}/services/homelab-sre-agent/config/services.yaml"
+git -C "${repo}" add -A && git -C "${repo}" commit -q -m refresh
+new="$(git -C "${repo}" rev-parse HEAD)"
+"${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${new}" --since-marker "${marker}" >/dev/null
+[[ "$(cat "${dest}/services/homelab-sre-agent/config/services.yaml")" == "plant-monitor: current" ]] || fail "git-owned SRE catalog was not updated"
+[[ "$(cat "${dest}/services/homepage/config/services.yaml")" == "generated-homepage" ]] || fail "generated homepage config was overwritten"
+echo "${new}" > "${marker}"
+git -C "${repo}" rm -q services/homelab-sre-agent/config/services.yaml
+git -C "${repo}" commit -q -m drop-catalog
+dropped="$(git -C "${repo}" rev-parse HEAD)"
+"${SYNC}" --repo "${repo}" --dest "${dest}" --sha "${dropped}" --since-marker "${marker}" >/dev/null
+[[ ! -e "${dest}/services/homelab-sre-agent/config/services.yaml" ]] || fail "retired git-owned config was not pruned"
+
 echo "ok sync-runtime-checkout"
