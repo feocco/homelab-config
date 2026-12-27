@@ -14,7 +14,6 @@ ensure_dry="$(mktemp)"
 "${REPO_DIR}/scripts/ensure-macmini-node-exporter" --dry-run > "${ensure_dry}"
 for needle in \
   "--web.listen-address=127.0.0.1:9100" \
-  "--collector.filesystem.mount-points-exclude=^/(dev|Volumes)(\$|/)" \
   "--no-collector.thermal"
 do
   if ! grep -Fq -- "${needle}" "${ensure_dry}"; then
@@ -603,3 +602,140 @@ if ok or "::warning::" not in out:
     sys.exit("deploy.yml: a host without buildx must warn that the Caddy build falls back to the legacy builder")
 print("ok deploy Docker config keeps the host buildx plugin visible (BuildKit), and warns when it is missing")
 PY_BUILDX
+
+python3 - "${REPO_DIR}" <<'PY_SSD'
+import re, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+import yaml
+
+repo = Path(sys.argv[1])
+ensure = (repo / "scripts" / "ensure-macmini-node-exporter").read_text(encoding="utf-8")
+match = re.search(r"mount-points-exclude=([^'\n]+)", ensure)
+if not match:
+    raise SystemExit("node_exporter dry-run args are missing mount-points-exclude")
+exclude = re.compile(match.group(1))
+keep = ["/", "/System/Volumes/Data", "/Volumes/MaclabData"]
+drop = ["/dev", "/Volumes", "/Volumes/Macintosh HD", "/Volumes/Time Machine", "/Volumes/Maclab"]
+for path in keep:
+    if exclude.search(path):
+        raise SystemExit(f"MaclabData exclude must keep {path}")
+for path in drop:
+    if not exclude.search(path):
+        raise SystemExit(f"MaclabData exclude must drop {path}")
+
+rules_doc = yaml.safe_load(
+    (repo / "services/homelab-monitor/grafana/provisioning/alerting/rules.yml").read_text(encoding="utf-8")
+)
+rules = {}
+for group in rules_doc.get("groups") or []:
+    for rule in group.get("rules") or []:
+        uid = rule.get("uid")
+        if uid:
+            rules[uid] = rule
+
+needed = (
+    "homelab_root_disk_full",
+    "homelab_root_disk_warn",
+    "homelab_ssd_disk_full",
+    "homelab_ssd_missing",
+    "homelab_ssd_readonly",
+)
+exprs = {}
+for uid in needed:
+    rule = rules.get(uid)
+    if not rule:
+        raise SystemExit(f"missing Grafana rule {uid}")
+    expr = None
+    for item in rule.get("data") or []:
+        model = item.get("model") or {}
+        if item.get("datasourceUid") == "prometheus" and model.get("expr"):
+            expr = model["expr"]
+            break
+    if not expr:
+        raise SystemExit(f"{uid} has no Prometheus expr")
+    exprs[uid] = expr
+
+def promtool_test(workdir: Path) -> subprocess.CompletedProcess[str]:
+    if shutil.which("promtool"):
+        cmd = ["promtool", "test", "rules", "tests.yml"]
+    elif shutil.which("docker"):
+        cmd = ["docker", "run", "--rm", "--entrypoint", "promtool", "-v", f"{workdir}:/t:ro", "-w", "/t",
+               "prom/prometheus:v3.11.3", "test", "rules", "tests.yml"]
+    else:
+        raise SystemExit("promtool or docker is required to evaluate SSD alert expressions")
+    return subprocess.run(cmd, cwd=workdir, text=True, capture_output=True, check=False)
+
+tests = {
+    "rule_files": ["rules.yml"],
+    "evaluation_interval": "1m",
+    "tests": [
+        {
+            "interval": "1m",
+            "input_series": [
+                {"series": 'node_filesystem_avail_bytes{mountpoint="/Volumes/MaclabData"}', "values": "50 50"},
+                {"series": 'node_filesystem_size_bytes{mountpoint="/Volumes/MaclabData"}', "values": "100 100"},
+                {"series": 'node_filesystem_readonly{mountpoint="/Volumes/MaclabData"}', "values": "0 0"},
+                {"series": 'node_filesystem_avail_bytes{mountpoint="/System/Volumes/Data"}', "values": "18.5 18.5"},
+                {"series": 'node_filesystem_size_bytes{mountpoint="/System/Volumes/Data"}', "values": "100 100"},
+            ],
+            "promql_expr_test": [
+                {"expr": exprs["homelab_ssd_missing"], "eval_time": "1m", "exp_samples": [{"value": 0}]},
+                {"expr": exprs["homelab_ssd_disk_full"], "eval_time": "1m", "exp_samples": []},
+                {
+                    "expr": exprs["homelab_ssd_readonly"],
+                    "eval_time": "1m",
+                    "exp_samples": [{"labels": '{mountpoint="/Volumes/MaclabData"}', "value": 0}],
+                },
+                {"expr": exprs["homelab_root_disk_warn"], "eval_time": "1m", "exp_samples": [{"value": 81.5}]},
+                {"expr": exprs["homelab_root_disk_full"], "eval_time": "1m", "exp_samples": []},
+            ],
+        },
+        {
+            "interval": "1m",
+            "input_series": [
+                {"series": 'node_filesystem_avail_bytes{mountpoint="/System/Volumes/Data"}', "values": "18.5 18.5"},
+                {"series": 'node_filesystem_size_bytes{mountpoint="/System/Volumes/Data"}', "values": "100 100"},
+            ],
+            "promql_expr_test": [
+                {
+                    "expr": exprs["homelab_ssd_missing"],
+                    "eval_time": "1m",
+                    "exp_samples": [{"labels": '{mountpoint="/Volumes/MaclabData"}', "value": 1}],
+                },
+            ],
+        },
+        {
+            "interval": "1m",
+            "input_series": [
+                {"series": 'node_filesystem_avail_bytes{mountpoint="/System/Volumes/Data"}', "values": "30 30"},
+                {"series": 'node_filesystem_size_bytes{mountpoint="/System/Volumes/Data"}', "values": "100 100"},
+            ],
+            "promql_expr_test": [
+                {"expr": exprs["homelab_root_disk_warn"], "eval_time": "1m", "exp_samples": []},
+                {"expr": exprs["homelab_root_disk_full"], "eval_time": "1m", "exp_samples": []},
+            ],
+        },
+    ],
+}
+
+with tempfile.TemporaryDirectory() as tmp:
+    workdir = Path(tmp)
+    rule_yaml = {
+        "groups": [{
+            "name": "ssd",
+            "rules": [
+                {"alert": uid, "expr": expr, "for": "0m"}
+                for uid, expr in exprs.items()
+            ],
+        }]
+    }
+    (workdir / "rules.yml").write_text(yaml.safe_dump(rule_yaml, sort_keys=False), encoding="utf-8")
+    (workdir / "tests.yml").write_text(yaml.safe_dump(tests, sort_keys=False), encoding="utf-8")
+    workdir.chmod(0o755)
+    result = promtool_test(workdir)
+print(result.stdout + result.stderr, end="")
+if result.returncode != 0:
+    raise SystemExit("SSD and root-disk alert expressions did not evaluate as expected")
+print("ssd monitoring checks passed")
+PY_SSD

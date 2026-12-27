@@ -3,12 +3,15 @@ set -euo pipefail
 
 DRY_RUN="false"
 
-# Bind loopback only so metrics stay off the LAN. Exclude /Volumes so a Time
-# Machine SMB mount cannot stall scrapes past Prometheus's 10s timeout.
+# Bind loopback only so metrics stay off the LAN. Exclude /dev and every
+# /Volumes mount except MaclabData so a Time Machine SMB mount cannot stall
+# scrapes, while the external SSD still exports node_filesystem_* .
 # Disable thermal: on this hardware it only logs "no CPU power status".
+# RE2 has no lookahead, so the exclude lists every /Volumes name that is not
+# exactly MaclabData.
 NODE_EXPORTER_ARGS=(
   '--web.listen-address=127.0.0.1:9100'
-  '--collector.filesystem.mount-points-exclude=^/(dev|Volumes)($|/)'
+  '--collector.filesystem.mount-points-exclude=^/dev($|/)|^/Volumes$|^/Volumes/[^M]|^/Volumes/M$|^/Volumes/M[^a]|^/Volumes/Ma$|^/Volumes/Ma[^c]|^/Volumes/Mac$|^/Volumes/Mac[^l]|^/Volumes/Macl$|^/Volumes/Macl[^a]|^/Volumes/Macla$|^/Volumes/Macla[^b]|^/Volumes/Maclab$|^/Volumes/Maclab[^D]|^/Volumes/MaclabD$|^/Volumes/MaclabD[^a]|^/Volumes/MaclabDa$|^/Volumes/MaclabDa[^t]|^/Volumes/MaclabDat$|^/Volumes/MaclabDat[^a]|^/Volumes/MaclabData.'
   '--no-collector.thermal'
 )
 
@@ -19,8 +22,8 @@ Usage:
 
 Installs and starts Homebrew node_exporter on macOS, bound to 127.0.0.1:9100
 for scraping from Docker containers through host.docker.internal. Filesystem
-metrics skip /Volumes so a Time Machine or other network mount cannot stall
-scrapes, and the thermal collector is off because it fails closed on this host.
+metrics skip /dev and every /Volumes mount except MaclabData, and the thermal
+collector is off because it fails closed on this host.
 USAGE
 }
 

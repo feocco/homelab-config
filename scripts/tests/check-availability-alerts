@@ -9,6 +9,7 @@ REPO = Path(__file__).resolve().parents[2]
 MONITOR = REPO / "services" / "homelab-monitor"
 RULES = MONITOR / "grafana" / "provisioning" / "alerting" / "rules.yml"
 POLICIES = MONITOR / "grafana" / "provisioning" / "alerting" / "policies.yml"
+MUTES = MONITOR / "grafana" / "provisioning" / "alerting" / "mute-timings.yml"
 CONTACTS = MONITOR / "grafana" / "provisioning" / "alerting" / "contact-points.yml"
 TEMPLATES = MONITOR / "grafana" / "provisioning" / "alerting" / "templates.yml"
 COMPOSE = MONITOR / "docker-compose.yml"
@@ -21,8 +22,12 @@ AVAILABILITY = (
     "homelab_container_oom",
     "homelab_container_restart",
     "homelab_root_disk_full",
+    "homelab_ssd_disk_full",
+    "homelab_ssd_missing",
+    "homelab_ssd_readonly",
 )
 LEFT_ALONE = ("homelab_cpu_pressure",)
+INVESTIGATE_ONLY = ("homelab_root_disk_warn",)
 
 
 def rule_body(text: str, uid: str) -> str:
@@ -44,13 +49,46 @@ def main() -> int:
     for uid in LEFT_ALONE:
         if "investigate: availability" in rule_body(rules, uid):
             errors.append(f"{uid} must keep paging immediately")
+    for uid in INVESTIGATE_ONLY:
+        body = rule_body(rules, uid)
+        if "investigate: availability" in body:
+            errors.append(f"{uid} must stay off the availability page path")
+        if f"rule_uid: {uid}" not in body:
+            errors.append(f"{uid} is missing its rule_uid label")
 
     policies = POLICIES.read_text(encoding="utf-8")
     root, _, routes = policies.partition("routes:")
     if "receiver: homelab-phone" not in root:
         errors.append("default receiver must stay homelab-phone")
-    investigate, _, fallback = routes.partition("receiver: homelab-phone-fallback")
-    if "receiver: homelab-investigate" not in investigate:
+    route_blocks = ["- receiver:" + part for part in routes.split("- receiver:")[1:]]
+    warn_routes = [block for block in route_blocks if "rule_uid = homelab_root_disk_warn" in block]
+    if len(warn_routes) != 1:
+        errors.append("root disk warn must match exactly one route")
+        warn_route = ""
+    else:
+        warn_route = warn_routes[0]
+    if not warn_route.startswith("- receiver: homelab-investigate"):
+        errors.append("root disk warn must go to homelab-investigate")
+    if "homelab-phone" in warn_route:
+        errors.append("root disk warn must not name a phone receiver")
+    if "mute_time_intervals" in warn_route or "homelab-root-disk-warn-quiet" in policies:
+        errors.append("root disk warn must not use an all-day mute")
+    if "continue: false" not in warn_route:
+        errors.append("root disk warn route must not continue to the phone")
+    if MUTES.exists():
+        errors.append("root disk warn must not add a mute timing file")
+    availability_routes = [
+        block for block in route_blocks if "investigate = availability" in block
+    ]
+    investigate = next(
+        (block for block in availability_routes if block.startswith("- receiver: homelab-investigate")),
+        "",
+    )
+    fallback = next(
+        (block for block in availability_routes if block.startswith("- receiver: homelab-phone-fallback")),
+        "",
+    )
+    if not investigate:
         errors.append("availability alerts need the investigate route")
     if "group_wait: 0s" not in investigate and "group_wait: 1s" not in investigate:
         errors.append("investigate route must not wait")
@@ -99,7 +137,10 @@ def main() -> int:
     if errors:
         print("\n".join(errors))
         return 1
-    print(f"availability alerts: ok ({len(AVAILABILITY)} investigated, cpu left immediate)")
+    print(
+        f"availability alerts: ok ({len(AVAILABILITY)} investigated, "
+        "cpu left immediate, root warn investigate-only)"
+    )
     return 0
 
 
