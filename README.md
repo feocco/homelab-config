@@ -65,6 +65,14 @@ Source inventory: [`docs/source-of-truth.md`](docs/source-of-truth.md).
 4. Generators refresh derived config; Compose brings the service up; optional
    live validation checks the declared outcome.
 
+## Monitor reload
+
+A `homelab-monitor` deploy reloads Prometheus when scrape config changes and
+restarts Grafana when provisioning changes, including `deleteRules`. The same
+reload runs after any other service deploy. Runtime sync copies git-owned
+`services/*/config` files so the SRE catalog cannot stay stale. Homepage is
+force-recreated on deploy.
+
 ## Decommission
 
 Retiring a service is the reverse of onboarding. Run
@@ -72,10 +80,6 @@ Retiring a service is the reverse of onboarding. Run
 `--apply` with a verified backup, then `--verify`. `--plan` is the default
 and is read-only. `--remove` leaves zero traces. `--keep-data` archives
 runtime data first. Details: [`docs/decommission.md`](docs/decommission.md).
-
-A `homelab-monitor` deploy reloads Prometheus when scrape config changes and
-Grafana provisioning can delete retired alert rules. `--verify` fails if the
-loaded Prometheus config still names the service.
 
 ## Non-goals
 
