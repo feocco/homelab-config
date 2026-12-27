@@ -36,11 +36,14 @@ runtime data to `--archive-to`, records the backup in
 `hosts/<host>/retired-services.yaml` stays. Deploy uses that list to
 compose-down leftover stacks.
 
-4. Verify. `--verify` exits non-zero and names each leftover. It also lists
-   every unchecked surface, even when leftovers remain, so one run shows the
-   full picture. Unchecked is not a leftover and is not a complete result.
-   If leftovers are gone and some surfaces stay unchecked, `--verify` exits 0
-   and prints `verify: incomplete`. That line means the result is incomplete.
+4. Verify. `--verify` uses three exit codes. Exit 0 means every surface was
+   checked and no leftovers remain. It prints `verify: zero traces`. Exit 1
+   means leftovers remain, and the tool names each leftover. Exit 2 means
+   leftovers are gone and at least one surface is unchecked. It prints
+   `verify: incomplete` and lists each unchecked surface with the reason.
+   The tool also lists every unchecked surface when leftovers remain, so one
+   run shows the full picture. Unchecked is not gone. Exit 2 is incomplete,
+   not a pass.
 
 ```bash
 ./scripts/homelab-decommission <service> --verify

@@ -141,7 +141,7 @@ def main() -> int:
             expect(surface in plan.stdout, f"plan names surface {surface}", plan)
 
         verify = run([*common(paths), "--verify"])
-        expect(verify.returncode != 0, "verify fails while leftovers remain", verify)
+        expect(verify.returncode == 1, "verify exits 1 while leftovers remain", verify)
         expect("prometheus-loaded" in verify.stderr or "prometheus-file" in verify.stderr,
                "verify names the stale probe leftover", verify)
         expect("grafana-db" in verify.stderr, "verify names the DB-only Grafana rule", verify)
@@ -162,7 +162,7 @@ def main() -> int:
             {"uid": "demo_svc_db_only", "title": "demo-svc leftover rule"},
         ]))
         seeded = run([*common(paths), "--verify"])
-        expect(seeded.returncode != 0, "verify fails on a seeded leftover", seeded)
+        expect(seeded.returncode == 1, "verify exits 1 on a seeded leftover", seeded)
         expect("prometheus-loaded" in seeded.stderr, "seeded stale probe is named", seeded)
         expect("grafana-db" in seeded.stderr, "seeded DB-only Grafana rule is named", seeded)
 
@@ -231,7 +231,7 @@ def main() -> int:
         expect("retired-services.yaml" in extra_plan.stdout and "keep" in extra_plan.stdout,
                "plan keeps the retired-services deploy control", extra_plan)
         extra_verify = run([*common(extra), "--home", str(Path(raw)), "--verify"])
-        expect(extra_verify.returncode != 0, "extended verify fails on leftovers", extra_verify)
+        expect(extra_verify.returncode == 1, "extended verify exits 1 on leftovers", extra_verify)
         expect("retired-manifest" not in extra_verify.stderr, "verify does not treat retired-services.yaml as leftover", extra_verify)
         extra_apply = run([*common(extra), "--home", str(Path(raw)), "--apply", "--backup-dir", str(extra["backup"])])
         expect(extra_apply.returncode == 0, "extended apply succeeds", extra_apply)
@@ -359,7 +359,7 @@ def main() -> int:
                 absent_plan,
             )
         absent_verify = run([*absent_args, "--verify"])
-        expect(absent_verify.returncode != 0, "absent-runtime verify fails", absent_verify)
+        expect(absent_verify.returncode == 1, "absent-runtime verify exits 1 while leftovers remain", absent_verify)
         expect("unchecked" in absent_verify.stdout, "absent-runtime verify names unchecked surfaces", absent_verify)
         expect("unchecked:" in absent_verify.stderr and "runtime-dir" in absent_verify.stderr,
                "verify lists unchecked surfaces even when leftovers remain", absent_verify)
@@ -512,12 +512,32 @@ def main() -> int:
         (clean["overlay"] / "macmini" / f"{SERVICE}.env").unlink(missing_ok=True)
         (clean["live"] / "ha.json").unlink()
         unchecked_verify = run([*common(clean), "--verify"])
-        expect(unchecked_verify.returncode == 0, "verify exits 0 when only unchecked surfaces remain", unchecked_verify)
+        expect(unchecked_verify.returncode == 2, "verify exits 2 when only unchecked surfaces remain", unchecked_verify)
         expect("unchecked:" in unchecked_verify.stderr and "ha-entities" in unchecked_verify.stderr,
                "verify names remaining unchecked surfaces", unchecked_verify)
+        expect("ha-entities:" in unchecked_verify.stderr and "Home Assistant" in unchecked_verify.stderr,
+               "verify lists the unchecked surface with the reason", unchecked_verify)
         expect("verify: incomplete" in unchecked_verify.stdout,
                "unchecked-only verify says the result is incomplete", unchecked_verify)
+        expect("ha-entities:" in unchecked_verify.stdout and "Home Assistant" in unchecked_verify.stdout,
+               "incomplete stdout lists the unchecked surface with the reason", unchecked_verify)
         expect("zero traces" not in unchecked_verify.stdout, "unchecked is not reported as a pass", unchecked_verify)
+
+        done = seed(Path(raw) / "clean-verify")
+        done_apply = run([*common(done), "--apply", "--backup-dir", str(done["backup"])])
+        expect(done_apply.returncode == 0, "apply clears fixture leftovers before clean verify", done_apply)
+        write(done["live"] / "prometheus-loaded.yml", "scrape_configs: []\n")
+        write(done["live"] / "grafana-rules.json", "[]\n")
+        write(done["repo"] / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml", "scrape_configs: []\n")
+        write(done["runtime"] / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml", "scrape_configs: []\n")
+        write(done["repo"] / "services" / "authentik" / "blueprints" / "70-oidc-apps.yaml", "entries: []\n")
+        write(done["repo"] / "services" / "authentik" / "oidc-apps.yaml", "apps: []\n")
+        write(done["repo"] / "services" / "homepage" / "manual-links.yaml", "links: []\n")
+        (done["overlay"] / "macmini" / f"{SERVICE}.env").unlink(missing_ok=True)
+        clean_verify = run([*common(done), "--verify"])
+        expect(clean_verify.returncode == 0, "clean verify exits 0", clean_verify)
+        expect("verify: zero traces" in clean_verify.stdout, "clean verify reports zero traces", clean_verify)
+        expect("unchecked:" not in clean_verify.stderr, "clean verify has no unchecked surfaces", clean_verify)
 
         creds = seed(Path(raw) / "creds")
         (creds["live"] / "authentik.json").unlink()

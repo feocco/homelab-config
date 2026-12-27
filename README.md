@@ -78,7 +78,9 @@ force-recreated on deploy.
 Retiring a service is the reverse of onboarding. Run
 `./scripts/homelab-decommission <service> --plan`, read the table, then
 `--apply` with a verified backup, then `--verify`. `--plan` is the default
-and is read-only. `--remove` leaves zero traces. `--keep-data` archives
+and is read-only. `--verify` exits 0 only when every surface was checked
+and no leftovers remain. Leftovers exit 1. Unchecked surfaces with no
+leftovers exit 2. `--remove` leaves zero traces. `--keep-data` archives
 runtime data first. Details: [`docs/decommission.md`](docs/decommission.md).
 
 ## Non-goals
