@@ -49,11 +49,6 @@ links:
     href: https://github.com/feocco/homelab-config
     description: Runtime source of truth
     icon: github.png
-  - name: Source-of-Truth Map
-    group: Sources of Truth
-    href: https://github.com/feocco/homelab-config/blob/main/docs/source-of-truth.md
-    description: Domain inventory and current gaps
-    icon: mdi-sitemap
   - name: Service Catalog
     group: Sources of Truth
     href: https://docs.home.feocco.com/services/

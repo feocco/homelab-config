@@ -70,7 +70,7 @@ runtime sync protect list is widened; #138 showed those paths can otherwise
 be deleted. A name that is still enabled in `services.yaml` is ignored. This
 does not stop other off-catalog containers that are not listed.
 
-Inventory and domain map: `docs/source-of-truth.md`.  
+Service inventory: `services/*/ops.yaml`, read by `./scripts/generate-service-catalog`.  
 API card conventions: `docs/service-api-conventions.md`.  
 HTTPS route rollout: `docs/https-route-rollout-goal.md`.
 
