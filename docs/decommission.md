@@ -36,7 +36,9 @@ runtime data to `--archive-to`, records the backup in
 `hosts/<host>/retired-services.yaml` stays. Deploy uses that list to
 compose-down leftover stacks.
 
-4. Verify. `--verify` exits non-zero and names each leftover.
+4. Verify. `--verify` exits non-zero and names each leftover. It also lists
+   every unchecked surface, even when leftovers remain, so one run shows the
+   full picture. Unchecked is not clean.
 
 ```bash
 ./scripts/homelab-decommission <service> --verify
@@ -94,6 +96,10 @@ These git mentions stay on purpose:
   absence test stay as history in those other repos. `--plan` names them.
   `--verify` does not fail on those retained hits. `--apply` does not edit
   other repos.
+
+Merge the deploy reload PR before this decommission lever. That PR reloads
+Prometheus, restarts Grafana, copies git-owned runtime config, and recreates
+Homepage.
 
 ## Why deploy reloads Prometheus and deletes Grafana rules
 

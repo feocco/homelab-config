@@ -346,6 +346,8 @@ def main() -> int:
         absent_verify = run([*absent_args, "--verify"])
         expect(absent_verify.returncode != 0, "absent-runtime verify fails", absent_verify)
         expect("unchecked" in absent_verify.stdout, "absent-runtime verify names unchecked surfaces", absent_verify)
+        expect("unchecked:" in absent_verify.stderr and "runtime-dir" in absent_verify.stderr,
+               "verify lists unchecked surfaces even when leftovers remain", absent_verify)
 
         no_backup = seed(Path(raw) / "no-backup")
         shutil.rmtree(no_backup["runtime"] / "services" / "homelab-backup" / "data")
