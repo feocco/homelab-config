@@ -426,7 +426,7 @@ def find_path(ctx: Context, row: dict[str, Any]) -> list[Finding]:
                 add(findings, row["name"], f"{path.name} keys: {', '.join(keys) or '(empty file)'}", "remove")
         return finish(findings, row)
     if kind == "box-secrets" and not ctx.secrets_root.is_dir():
-        return unchecked(row, f"unchecked: root missing: {ctx.secrets_root}")
+        return unchecked(row, f"root missing: {ctx.secrets_root}")
     if kind in {"box-secrets", "deploy-state", "image-history"}:
         paths = walk(ctx.secrets_root) if kind == "box-secrets" else list((ctx.runtime / ".homelab-deploy-state").glob("*/image-history/*.json")) if kind == "image-history" else walk(ctx.runtime / ".homelab-deploy-state")
         for path in paths:
