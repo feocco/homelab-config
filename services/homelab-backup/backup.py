@@ -97,9 +97,11 @@ def store_id(store: dict) -> str:
 
 
 def target_marker_present() -> bool:
-    """Mac copies need the MaclabData marker. Docker creates a missing bind
-    source as an empty directory. The NAS role keeps its own data dir."""
-    return ROLE != "mac" or (DATA_DIR / TARGET_MARKER).is_file()
+    marker = DATA_DIR / TARGET_MARKER
+    try:
+        return ROLE != "mac" or (marker.is_file() and marker.stat().st_dev != Path("/").stat().st_dev)
+    except OSError:
+        return False
 
 
 def load_state() -> dict:

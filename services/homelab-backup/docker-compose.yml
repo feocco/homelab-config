@@ -18,8 +18,6 @@ services:
       # Mount the directory, not single files: the deploy sync re-extracts files
       # (new inodes), which leaves single-file bind mounts stale or unreadable.
       - .:/src:ro
-      # Nightly copies live on MaclabData. The marker file stops a run if
-      # Docker created an empty directory because the volume was not mounted.
       - /Volumes/MaclabData/backups/homelab-backup/data:/app/data
       # Postgres dumps run `docker exec <db> pg_dump` and restore drills start
       # a scratch Postgres with no network, both through the Docker API.
