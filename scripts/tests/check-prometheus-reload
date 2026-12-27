@@ -149,6 +149,11 @@ class Fixture:
             path.mkdir(parents=True)
         shutil.copy(SCRIPT, self.repo / "scripts" / "homelab-deploy")
         shutil.copy(REPO / "scripts" / "lib-service-secrets", self.repo / "scripts" / "lib-service-secrets")
+        shutil.copy(REPO / "scripts" / "verify-venv.sh", self.repo / "scripts" / "verify-venv.sh")
+        shutil.copy(
+            REPO / "scripts" / "requirements-workflow-policy.txt",
+            self.repo / "scripts" / "requirements-workflow-policy.txt",
+        )
         validator = self.repo / "scripts" / "validate-service-rollout"
         validator.write_text("#!/usr/bin/env bash\nexit 0\n")
         validator.chmod(0o755)
@@ -329,6 +334,17 @@ def main() -> int:
         expect(
             result.returncode != 0 and blocked.reloads == 0 and not restarted and not blocked.stamp.exists(),
             "a python3 without PyYAML fails in preflight before Grafana or Prometheus restart",
+            result,
+        )
+
+        recovered = Fixture(Path(raw) / "noyaml-venv")
+        write_noyaml_python3(recovered.bin, noyaml / "bin" / "python", block_venv=False)
+        result = recovered.deploy(env={
+            "PATH": f"{recovered.bin}:{os.environ['PATH']}",
+        })
+        expect(
+            result.returncode == 0 and recovered.reloads == 1 and recovered.stamp.exists(),
+            "a python3 without PyYAML still deploys through the cached workflow-policy venv",
             result,
         )
     print("PASS: deploys reload Prometheus when scrape config changed")

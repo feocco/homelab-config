@@ -153,6 +153,8 @@ mkdir -p \
   "${guard_fakebin}"
 cp "${REPO_DIR}/scripts/homelab-deploy" "${guard_repo}/scripts/homelab-deploy"
 cp "${REPO_DIR}/scripts/lib-service-secrets" "${guard_repo}/scripts/lib-service-secrets"
+cp "${REPO_DIR}/scripts/verify-venv.sh" "${guard_repo}/scripts/verify-venv.sh"
+cp "${REPO_DIR}/scripts/requirements-workflow-policy.txt" "${guard_repo}/scripts/requirements-workflow-policy.txt"
 chmod +x "${guard_repo}/scripts/homelab-deploy"
 install_passing_validator "${guard_repo}"
 cat > "${guard_repo}/hosts/macmini/services.yaml" <<EOF
@@ -292,6 +294,8 @@ mkdir -p \
   "${pull_fakebin}"
 cp "${REPO_DIR}/scripts/homelab-deploy" "${pull_repo}/scripts/homelab-deploy"
 cp "${REPO_DIR}/scripts/lib-service-secrets" "${pull_repo}/scripts/lib-service-secrets"
+cp "${REPO_DIR}/scripts/verify-venv.sh" "${pull_repo}/scripts/verify-venv.sh"
+cp "${REPO_DIR}/scripts/requirements-workflow-policy.txt" "${pull_repo}/scripts/requirements-workflow-policy.txt"
 chmod +x "${pull_repo}/scripts/homelab-deploy"
 install_passing_validator "${pull_repo}"
 cat > "${pull_repo}/hosts/macmini/services.yaml" <<EOF
@@ -382,6 +386,8 @@ mkdir -p \
   "${identity_fakebin}"
 cp "${REPO_DIR}/scripts/homelab-deploy" "${identity_repo}/scripts/homelab-deploy"
 cp "${REPO_DIR}/scripts/lib-service-secrets" "${identity_repo}/scripts/lib-service-secrets"
+cp "${REPO_DIR}/scripts/verify-venv.sh" "${identity_repo}/scripts/verify-venv.sh"
+cp "${REPO_DIR}/scripts/requirements-workflow-policy.txt" "${identity_repo}/scripts/requirements-workflow-policy.txt"
 chmod +x "${identity_repo}/scripts/homelab-deploy"
 install_passing_validator "${identity_repo}"
 cat > "${identity_repo}/hosts/macmini/services.yaml" <<EOF
@@ -446,6 +452,8 @@ mkdir -p \
   "${caddy_auth_config}"
 cp "${REPO_DIR}/scripts/homelab-deploy" "${caddy_repo}/scripts/homelab-deploy"
 cp "${REPO_DIR}/scripts/lib-service-secrets" "${caddy_repo}/scripts/lib-service-secrets"
+cp "${REPO_DIR}/scripts/verify-venv.sh" "${caddy_repo}/scripts/verify-venv.sh"
+cp "${REPO_DIR}/scripts/requirements-workflow-policy.txt" "${caddy_repo}/scripts/requirements-workflow-policy.txt"
 chmod +x "${caddy_repo}/scripts/homelab-deploy"
 install_passing_validator "${caddy_repo}"
 cat > "${caddy_repo}/hosts/macmini/services.yaml" <<EOF
