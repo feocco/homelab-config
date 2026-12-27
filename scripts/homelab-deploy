@@ -367,6 +367,99 @@ reload_grafana_if_provisioning_changed() {
   printf '%s\n' "${current}" > "${stamp}"
 }
 
+prometheus_config_hash() {
+  python3 - "$1" <<'PY'
+import hashlib, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+digest = hashlib.sha256()
+for name in ("prometheus/prometheus.yml", "blackbox/blackbox.yml"):
+    path = root / name
+    digest.update(name.encode())
+    digest.update(b"\0")
+    if path.is_file():
+        digest.update(path.read_bytes())
+print(digest.hexdigest())
+PY
+}
+
+prometheus_http() {
+  local method="$1"
+  local path="$2"
+  local url="http://127.0.0.1:${PROMETHEUS_HTTP_PORT:-9090}${path}"
+  if command -v curl >/dev/null 2>&1; then
+    if [[ "${method}" == "POST" ]]; then
+      curl -fsS -X POST "${url}"
+    else
+      curl -fsS "${url}"
+    fi
+    return
+  fi
+  if [[ "${method}" == "POST" ]]; then
+    docker exec homelab-monitor-prometheus wget -qO- --post-data= "http://127.0.0.1:9090${path}"
+  else
+    docker exec homelab-monitor-prometheus wget -qO- "http://127.0.0.1:9090${path}"
+  fi
+}
+
+prometheus_loaded_yaml() {
+  prometheus_http GET /api/v1/status/config
+}
+
+check_prometheus_loaded_matches_runtime() {
+  local service_dir="$1"
+  local runtime_file="${service_dir}/prometheus/prometheus.yml"
+  local loaded
+  [[ -f "${runtime_file}" ]] || return 0
+  loaded="$(prometheus_loaded_yaml)" || {
+    echo "Could not read loaded Prometheus config from homelab-monitor-prometheus." >&2
+    return 1
+  }
+  python3 - "${runtime_file}" "${loaded}" <<'PY'
+import json, sys
+from pathlib import Path
+runtime = Path(sys.argv[1]).read_text(encoding="utf-8")
+raw = sys.argv[2]
+try:
+    payload = json.loads(raw)
+    loaded = str(payload.get("data", {}).get("yaml") or "")
+except json.JSONDecodeError:
+    loaded = raw
+def norm(text: str) -> str:
+    return "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").splitlines() if line.strip())
+if norm(runtime) != norm(loaded):
+    print("Loaded Prometheus config does not match the runtime prometheus.yml.", file=sys.stderr)
+    raise SystemExit(1)
+print("Loaded Prometheus config matches the runtime file.")
+PY
+}
+
+# Prometheus reads prometheus.yml at start and after POST /-/reload. The file is
+# a bind mount, so a scrape-target change does not recreate the container.
+reload_prometheus_if_config_changed() {
+  local service_dir="$1"
+  local state_dir="${DEPLOY_BASE_DIR}/.homelab-deploy-state/${HOST}"
+  local stamp="${state_dir}/homelab-monitor-prometheus-config.sha256"
+  local current previous
+
+  [[ -f "${service_dir}/prometheus/prometheus.yml" ]] || return 0
+  current="$(prometheus_config_hash "${service_dir}")"
+  previous="$(cat "${stamp}" 2>/dev/null || true)"
+  if [[ "${current}" == "${previous}" ]]; then
+    echo "Prometheus config unchanged; not reloading homelab-monitor-prometheus."
+    check_prometheus_loaded_matches_runtime "${service_dir}" || return 1
+    return 0
+  fi
+  echo "Prometheus config changed; reloading homelab-monitor-prometheus."
+  if ! prometheus_http POST /-/reload >/dev/null; then
+    echo "Could not reload homelab-monitor-prometheus; Prometheus still runs the old scrape config." >&2
+    return 1
+  fi
+  check_prometheus_loaded_matches_runtime "${service_dir}" || return 1
+  mkdir -p "${state_dir}"
+  printf '%s\n' "${current}" > "${stamp}"
+}
+
 write_deploy_state() {
   local service="$1"
   local state_dir="${DEPLOY_BASE_DIR}/.homelab-deploy-state/${HOST}"
@@ -897,6 +990,7 @@ deploy_service() {
     docker ps --filter "name=${service}"
     if [[ "${service}" == "homelab-monitor" ]]; then
       reload_grafana_if_provisioning_changed "${service_dir}" || exit 1
+      reload_prometheus_if_config_changed "${service_dir}" || exit 1
     fi
     if [[ "${service}" == "caddy" ]]; then
       # The Caddyfile is a bind mount, so a config-only change does not

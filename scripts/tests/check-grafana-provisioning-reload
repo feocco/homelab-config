@@ -44,9 +44,26 @@ class Fixture:
         if service == "homelab-monitor":
             self.rules.parent.mkdir(parents=True)
             self.rules.write_text("groups: []\n")
+            prom = self.service_dir / "prometheus"
+            prom.mkdir(parents=True)
+            (prom / "prometheus.yml").write_text("scrape_configs: []\n")
         self.write_tool("docker-compose", '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$COMPOSE_LOG"\n'
                         'if [ "$1" = restart ] && [ -n "${RESTART_FAIL:-}" ]; then exit 1; fi\nexit 0\n')
         self.write_tool("docker", '#!/usr/bin/env bash\ncase "$1" in ps) echo "CONTAINER ID";; esac\nexit 0\n')
+        prom_file = self.service_dir / "prometheus" / "prometheus.yml"
+        self.write_tool(
+            "curl",
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            "args = ' '.join(sys.argv[1:])\n"
+            "if '/-/reload' in args:\n"
+            "    raise SystemExit(0)\n"
+            "if '/api/v1/status/config' in args:\n"
+            f"    text = pathlib.Path({str(prom_file)!r}).read_text()\n"
+            "    print(json.dumps({'status': 'success', 'data': {'yaml': text}}))\n"
+            "    raise SystemExit(0)\n"
+            "raise SystemExit(0)\n",
+        )
         for args in (["init", "-q", "-b", "main"], ["config", "user.email", "test@example.invalid"],
                      ["config", "user.name", "Grafana Reload Test"]):
             subprocess.run(["git", "-C", str(self.repo), *args], check=True)

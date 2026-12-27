@@ -65,6 +65,18 @@ Source inventory: [`docs/source-of-truth.md`](docs/source-of-truth.md).
 4. Generators refresh derived config; Compose brings the service up; optional
    live validation checks the declared outcome.
 
+## Decommission
+
+Retiring a service is the reverse of onboarding. Run
+`./scripts/homelab-decommission <service> --plan`, read the table, then
+`--apply` with a verified backup, then `--verify`. `--plan` is the default
+and is read-only. `--remove` leaves zero traces. `--keep-data` archives
+runtime data first. Details: [`docs/decommission.md`](docs/decommission.md).
+
+A `homelab-monitor` deploy reloads Prometheus when scrape config changes and
+Grafana provisioning can delete retired alert rules. `--verify` fails if the
+loaded Prometheus config still names the service.
+
 ## Non-goals
 
 - Not a public install guide or reusable product.

@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Fixture checks for scripts/homelab-decommission.
+
+Each surface can leave a leftover. --verify must fail on a seeded leftover,
+including a stale Prometheus probe target and a DB-only Grafana rule.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+TOOL = REPO / "scripts" / "homelab-decommission"
+SERVICE = "demo-svc"
+
+
+def write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def run(args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    environment = os.environ.copy()
+    if env:
+        environment.update(env)
+    return subprocess.run([str(TOOL), *args], text=True, capture_output=True, env=environment, check=False)
+
+
+def expect(condition: bool, label: str, result: subprocess.CompletedProcess[str] | None = None) -> None:
+    if not condition:
+        if result:
+            print(result.stdout, result.stderr, file=sys.stderr)
+        print(f"FAIL: {label}", file=sys.stderr)
+        raise SystemExit(1)
+    print(f"decommission: {label}")
+
+
+def seed(root: Path) -> dict[str, Path]:
+    repo = root / "repo"
+    runtime = root / "runtime"
+    live = root / "live"
+    backup = root / "backup"
+    overlay = root / "overlay"
+    secrets = root / "secrets"
+    for path in (repo, runtime, live, backup, overlay, secrets):
+        path.mkdir(parents=True)
+
+    write(repo / "services" / SERVICE / "ops.yaml", "service: demo-svc\nroute_hostname: demo-svc.home.feocco.com\ndashboard_name: Demo\n")
+    write(repo / "services" / SERVICE / "docker-compose.yml", "services:\n  demo-svc:\n    image: ghcr.io/feocco/demo-svc:latest\n")
+    write(repo / "hosts" / "macmini" / "services.yaml", "services:\n  other:\n    enabled: true\n")
+    write(repo / "hosts" / "macmini" / "retired-services.yaml", "services:\n  - demo-svc\n")
+    write(repo / "hosts" / "macmini" / "tailscale-serve.yaml", "services:\n  demo-svc:\n    enabled: true\n    http_port: 8110\n")
+    write(repo / "services" / "caddy" / "retired-routes.yaml", "redirects:\n  - hostname: demo-svc.home.feocco.com\n    to: https://home.feocco.com\n")
+    write(repo / "services" / "authentik" / "blueprints" / "70-oidc-apps.yaml", "entries:\n  - slug: demo-svc\n")
+    write(repo / "services" / "authentik" / "oidc-apps.yaml", "apps:\n  - slug: demo-svc\n")
+    write(repo / "services" / "authentik" / "service-accounts.yaml", "accounts: []\n")
+    write(
+        repo / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml",
+        "scrape_configs:\n  - job_name: blackbox-http\n    static_configs:\n      - targets:\n          - http://host.docker.internal:8110/health\n        labels:\n          service: demo-svc\n",
+    )
+    write(
+        repo / "services" / "homelab-monitor" / "grafana" / "provisioning" / "alerting" / "rules.yml",
+        "apiVersion: 1\ngroups: []\n",
+    )
+    write(repo / "services" / "homelab-sre-agent" / "config" / "services.yaml", "services:\n  demo-svc:\n    sre:\n      enabled: true\n")
+    write(repo / "services" / "homelab-functions" / "config" / "smoke-signal-targets.json", '{"targets":[{"service":"demo-svc"}]}\n')
+    write(repo / "services" / "homelab-log-watcher" / ".env.config", "LOG_WATCHER_IGNORED_CONTAINERS=demo-svc\n")
+    write(repo / "services" / "homepage" / "manual-links.yaml", "links:\n  - name: demo-svc\n")
+    write(repo / "docs" / "generated" / "services" / "demo-svc.md", "# Demo\n")
+    write(repo / "docs" / "verification-gaps.md", "| feocco/demo-svc | Retired. |\n")
+    write(repo / ".github" / "workflows" / "deploy.yml", "options:\n  - demo-svc\n")
+    write(repo / "service-secrets.yaml", "services:\n  demo-svc:\n    env:\n      - API_TOKEN\n")
+    (repo / "scripts").mkdir(exist_ok=True)
+    shutil.copy(REPO / "scripts" / "generate-docs-service-index", repo / "scripts" / "generate-docs-service-index")
+    (repo / "scripts" / "lib").mkdir(exist_ok=True)
+    shutil.copy(REPO / "scripts" / "lib" / "homelab_catalog.py", repo / "scripts" / "lib" / "homelab_catalog.py")
+
+    write(runtime / "services" / SERVICE / "data" / "state.txt", "keep-me\n")
+    write(runtime / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml",
+          (repo / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml").read_text())
+    write(overlay / "macmini" / f"{SERVICE}.env", "DEMO_SVC_TOKEN=not-a-real-secret\n")
+    write(secrets / SERVICE / "oidc.env", "OIDC_CLIENT_SECRET=not-a-real-secret\n")
+
+    write(live / "dns.json", json.dumps({"demo-svc.home.feocco.com": "answers:100.64.0.9"}))
+    write(live / "prometheus-loaded.yml",
+          "scrape_configs:\n  - job_name: blackbox-http\n    static_configs:\n      - targets:\n          - http://host.docker.internal:8110/health\n        labels:\n          service: demo-svc\n")
+    write(live / "grafana-rules.json", json.dumps([
+        {"uid": "homelab_kafka_gc_pressure", "title": "Streaming Sessions Kafka GC pressure"},
+        {"uid": "demo_svc_down", "title": "demo-svc down"},
+    ]))
+    write(live / "docker.json", json.dumps({
+        "containers": ["demo-svc-api"],
+        "volumes": ["demo-svc_data"],
+        "images": ["ghcr.io/feocco/demo-svc:latest"],
+    }))
+    write(live / "authentik.json", json.dumps({"apps": [{"slug": "demo-svc"}]}))
+    write(live / "ghcr.json", json.dumps(["demo-svc"]))
+    write(live / "repo.json", json.dumps({"archived": False}))
+    write(live / "prs.json", json.dumps([]))
+    write(live / "code-search.json", json.dumps([]))
+    write(live / "ha.json", json.dumps({"entities": []}))
+    write(live / "actions-secrets.txt", "DEMO_SVC__API_TOKEN\n")
+    return {
+        "repo": repo,
+        "runtime": runtime,
+        "live": live,
+        "backup": backup,
+        "overlay": overlay,
+        "secrets": secrets,
+    }
+
+
+def common(paths: dict[str, Path]) -> list[str]:
+    return [
+        SERVICE,
+        "--repo", str(paths["repo"]),
+        "--runtime-dir", str(paths["runtime"]),
+        "--live-dir", str(paths["live"]),
+        "--overlay-root", str(paths["overlay"]),
+        "--secrets-root", str(paths["secrets"]),
+        "--offline",
+        "--host", "macmini",
+    ]
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory() as raw:
+        paths = seed(Path(raw))
+        plan = run([*common(paths), "--plan"])
+        expect(plan.returncode == 0, "plan is read-only and exits 0", plan)
+        for surface in (
+            "service-dir", "tailscale-serve", "caddy", "prometheus-file", "prometheus-loaded",
+            "grafana-db", "sre-catalog", "runtime-dir", "named-volumes", "containers",
+            "ghcr-package", "docs-generated", "docs-handwritten",
+        ):
+            expect(surface in plan.stdout, f"plan names surface {surface}", plan)
+
+        verify = run([*common(paths), "--verify"])
+        expect(verify.returncode != 0, "verify fails while leftovers remain", verify)
+        expect("prometheus-loaded" in verify.stderr or "prometheus-file" in verify.stderr,
+               "verify names the stale probe leftover", verify)
+        expect("grafana-db" in verify.stderr, "verify names the DB-only Grafana rule", verify)
+
+        refused = run([*common(paths), "--apply"])
+        expect(refused.returncode != 0, "apply without a backup refuses", refused)
+
+        applied = run([*common(paths), "--apply", "--backup-dir", str(paths["backup"])])
+        expect(applied.returncode == 0, "apply succeeds after a verified backup", applied)
+        expect((paths["backup"] / f"{SERVICE}.tar.gz").is_file(), "backup archive exists")
+        record = json.loads((paths["backup"] / f"{SERVICE}.backup.json").read_text())
+        expect(record.get("restore_smoke") == "ok" and record.get("sha256") and record.get("size"),
+               "backup records size, checksum, and restore smoke")
+
+        # Seed leftovers the post-check must catch: stale loaded probe and DB-only rule.
+        write(paths["live"] / "prometheus-loaded.yml",
+              "scrape_configs:\n  - job_name: blackbox-http\n    static_configs:\n      - targets:\n          - http://host.docker.internal:8110/health\n        labels:\n          service: demo-svc\n")
+        write(paths["live"] / "grafana-rules.json", json.dumps([
+            {"uid": "demo_svc_db_only", "title": "demo-svc leftover rule"},
+        ]))
+        seeded = run([*common(paths), "--verify"])
+        expect(seeded.returncode != 0, "verify fails on a seeded leftover", seeded)
+        expect("prometheus-loaded" in seeded.stderr, "seeded stale probe is named", seeded)
+        expect("grafana-db" in seeded.stderr, "seeded DB-only Grafana rule is named", seeded)
+
+        # Clear the seeded leftovers and confirm a second apply is idempotent.
+        write(paths["live"] / "prometheus-loaded.yml", "scrape_configs: []\n")
+        write(paths["live"] / "grafana-rules.json", "[]\n")
+        write(
+            paths["repo"] / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml",
+            "scrape_configs: []\n",
+        )
+        write(
+            paths["runtime"] / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml",
+            "scrape_configs: []\n",
+        )
+        again = run([*common(paths), "--apply", "--backup-dir", str(paths["backup"])])
+        expect(again.returncode == 0, "second apply is idempotent", again)
+
+        keep_root = Path(raw) / "keep"
+        keep_paths = seed(keep_root)
+        archive_to = keep_root / "archive"
+        kept = run([
+            *common(keep_paths), "--apply", "--keep-data",
+            "--backup-dir", str(keep_paths["backup"]),
+            "--archive-to", str(archive_to),
+        ])
+        expect(kept.returncode == 0, "keep-data apply archives runtime data", kept)
+        expect((archive_to / SERVICE / "data" / "state.txt").is_file(), "keep-data copied runtime data")
+        manifest = keep_paths["repo"] / "hosts" / "retired-services.yaml"
+        expect(manifest.is_file() and SERVICE in manifest.read_text(), "keep-data records the archive manifest")
+
+        enabled = seed(Path(raw) / "enabled")
+        write(enabled["repo"] / "hosts" / "macmini" / "services.yaml",
+              f"services:\n  {SERVICE}:\n    enabled: true\n")
+        blocked = run([*common(enabled), "--apply", "--backup-dir", str(enabled["backup"])])
+        expect(blocked.returncode != 0, "apply refuses a service that is still enabled", blocked)
+
+    rules = (REPO / "services" / "homelab-monitor" / "grafana" / "provisioning" / "alerting" / "rules.yml").read_text()
+    expect("deleteRules:" in rules and "uid: homelab_kafka_gc_pressure" in rules,
+           "tracked Grafana provisioning deletes homelab_kafka_gc_pressure")
+    print("PASS: homelab-decommission fixtures cover plan, backup gate, leftovers, and keep-data")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Decommission a retired homelab service.
+
+  homelab-decommission <service>              # --plan, read-only (default)
+  homelab-decommission <service> --plan
+  homelab-decommission <service> --apply --backup-dir DIR [--keep-data --archive-to DIR]
+  homelab-decommission <service> --verify
+
+--remove is the default end state. --keep-data archives runtime data, records
+the backup in hosts/retired-services.yaml, then removes every other trace.
+Every destructive step needs a verified backup (exists, size, checksum, restore
+smoke test). Git edits stay in the working tree for a normal pull request.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+LIB = Path(__file__).resolve().parent / "lib"
+sys.path.insert(0, str(LIB))
+
+from homelab_decommission import main  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main())
