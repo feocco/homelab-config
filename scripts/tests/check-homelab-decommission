@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -310,6 +311,65 @@ def main() -> int:
         )
         expect("ghcr-package" in ghcr_plan.stdout and "manual" in ghcr_plan.stdout,
                "plan reports GHCR as a manual or packages-token step", ghcr_plan)
+
+        absent = seed(Path(raw) / "absent")
+        missing_runtime = Path(raw) / "absent" / "missing-runtime"
+        missing_home = Path(raw) / "absent" / "missing-home"
+        absent_args = [
+            SERVICE,
+            "--repo", str(absent["repo"]),
+            "--runtime-dir", str(missing_runtime),
+            "--live-dir", str(absent["live"]),
+            "--overlay-root", str(absent["overlay"]),
+            "--secrets-root", str(absent["secrets"]),
+            "--home", str(missing_home),
+            "--offline",
+            "--host", "macmini",
+        ]
+        absent_plan = run([*absent_args, "--plan"])
+        expect(absent_plan.returncode == 0, "absent-runtime plan exits 0", absent_plan)
+        for surface in (
+            "runtime-dir", "deploy-state", "image-history", "backup-copies",
+            "developer-checkouts", "sre-runtime", "homepage-runtime",
+        ):
+            expect(
+                re.search(rf"^{surface}\s+.*\bunchecked\b", absent_plan.stdout, re.M),
+                f"absent runtime plan marks {surface} unchecked",
+                absent_plan,
+            )
+            expect(
+                not re.search(rf"^{surface}\s+none\b", absent_plan.stdout, re.M),
+                f"absent runtime plan does not mark {surface} none",
+                absent_plan,
+            )
+        absent_verify = run([*absent_args, "--verify"])
+        expect(absent_verify.returncode != 0, "absent-runtime verify fails", absent_verify)
+        expect("unchecked" in absent_verify.stdout, "absent-runtime verify names unchecked surfaces", absent_verify)
+
+        history = seed(Path(raw) / "history")
+        write(history["live"] / "code-search.json", json.dumps([
+            "feocco/homelab-changelog:CHANGELOG.md",
+            "feocco/homelab-changelog:audit/2026-11-29.md",
+            "feocco/deploy-gate:logs/streaming-sessions.txt",
+            "feocco/homelab-incident-worker:test/health-auth-config.test.ts",
+            "feocco/other-app:README.md",
+        ]))
+        history_plan = run([*common(history), "--plan"])
+        expect("homelab-changelog:CHANGELOG.md" in history_plan.stdout, "plan names changelog history", history_plan)
+        expect("deploy-gate:logs/streaming-sessions.txt" in history_plan.stdout, "plan names deploy-gate history", history_plan)
+        expect("health-auth-config.test.ts" in history_plan.stdout, "plan names incident-worker history", history_plan)
+        expect("other-app:README.md" in history_plan.stdout and "handoff" in history_plan.stdout,
+               "plan still hands off unexpected other-repo hits", history_plan)
+        history_verify = run([*common(history), "--verify"])
+        expect("homelab-changelog:CHANGELOG.md" in history_verify.stdout, "verify still names changelog history", history_verify)
+        expect("other-repos: feocco/homelab-changelog" not in history_verify.stderr,
+               "verify does not fail on retained changelog history", history_verify)
+        expect("other-repos: feocco/deploy-gate" not in history_verify.stderr,
+               "verify does not fail on retained deploy-gate history", history_verify)
+        expect("health-auth-config.test.ts" not in history_verify.stderr,
+               "verify does not fail on retained incident-worker history", history_verify)
+        expect("other-repos: feocco/other-app:README.md" in history_verify.stderr,
+               "verify still fails on unexpected other-repo leftovers", history_verify)
 
     rules = (REPO / "services" / "homelab-monitor" / "grafana" / "provisioning" / "alerting" / "rules.yml").read_text()
     expect("deleteRules:" in rules and "uid: homelab_kafka_gc_pressure" in rules,

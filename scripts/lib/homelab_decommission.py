@@ -84,6 +84,14 @@ SKIP_DOC_NAMES = {
 
 LEFTOVER_ACTIONS = {"remove", "archive", "reload", "delete", "draft-pr", "handoff", "manual"}
 
+RETAINED_OTHER_REPO_PATHS = {
+    "feocco/homelab-incident-worker:test/health-auth-config.test.ts",
+}
+RETAINED_OTHER_REPOS = {
+    "feocco/homelab-changelog",
+    "feocco/deploy-gate",
+}
+
 
 @dataclass
 class Finding:
@@ -198,6 +206,19 @@ def add(findings: list[Finding], surface: str, found: str, action: str, leftover
 
 def none_found(findings: list[Finding], surface: str, detail: str = "none") -> None:
     add(findings, surface, detail, "none", leftover=False)
+
+
+def unchecked(findings: list[Finding], surface: str, detail: str) -> None:
+    add(findings, surface, detail, "unchecked", leftover=False)
+
+
+def runtime_present(ctx: Context) -> bool:
+    return ctx.runtime.is_dir()
+
+
+def retained_other_repo_hit(hit: str) -> bool:
+    repo = hit.split(":", 1)[0]
+    return repo in RETAINED_OTHER_REPOS or hit in RETAINED_OTHER_REPO_PATHS
 
 
 def inventory_service_dir(ctx: Context) -> list[Finding]:
@@ -606,6 +627,9 @@ def inventory_sre(ctx: Context) -> list[Finding]:
 
 def inventory_sre_runtime(ctx: Context) -> list[Finding]:
     findings: list[Finding] = []
+    if not runtime_present(ctx):
+        unchecked(findings, "sre-runtime", f"runtime root missing: {ctx.runtime}")
+        return findings
     repo_file = ctx.repo / "services" / "homelab-sre-agent" / "config" / "services.yaml"
     runtime_file = ctx.runtime / "services" / "homelab-sre-agent" / "config" / "services.yaml"
     if runtime_file.is_file() and repo_file.is_file() and runtime_file.resolve() != repo_file.resolve():
@@ -623,6 +647,9 @@ def inventory_sre_runtime(ctx: Context) -> list[Finding]:
 
 def inventory_homepage_runtime(ctx: Context) -> list[Finding]:
     findings: list[Finding] = []
+    if not runtime_present(ctx):
+        unchecked(findings, "homepage-runtime", f"runtime root missing: {ctx.runtime}")
+        return findings
     paths = [
         ctx.runtime / "services" / "homepage" / "config" / "services.yaml",
         ctx.repo / "services" / "homepage" / "config" / "services.yaml",
@@ -799,6 +826,9 @@ def inventory_box_secrets(ctx: Context) -> list[Finding]:
 
 def inventory_runtime_dir(ctx: Context) -> list[Finding]:
     findings: list[Finding] = []
+    if not runtime_present(ctx):
+        unchecked(findings, "runtime-dir", f"runtime root missing: {ctx.runtime}")
+        return findings
     services = ctx.runtime / "services"
     if services.is_dir():
         for child in sorted(services.iterdir()):
@@ -811,6 +841,9 @@ def inventory_runtime_dir(ctx: Context) -> list[Finding]:
 
 def inventory_deploy_state(ctx: Context) -> list[Finding]:
     findings: list[Finding] = []
+    if not runtime_present(ctx):
+        unchecked(findings, "deploy-state", f"runtime root missing: {ctx.runtime}")
+        return findings
     root = ctx.runtime / ".homelab-deploy-state"
     if root.is_dir():
         for path in walk_files(root):
@@ -825,6 +858,9 @@ def inventory_deploy_state(ctx: Context) -> list[Finding]:
 
 def inventory_image_history(ctx: Context) -> list[Finding]:
     findings: list[Finding] = []
+    if not runtime_present(ctx):
+        unchecked(findings, "image-history", f"runtime root missing: {ctx.runtime}")
+        return findings
     root = ctx.runtime / ".homelab-deploy-state"
     if root.is_dir():
         for path in root.glob("*/image-history/*.json"):
@@ -1019,7 +1055,16 @@ def inventory_other_repos(ctx: Context) -> list[Finding]:
         return findings
     for hit in hits:
         repo = hit.split(":", 1)[0]
-        add(findings, "other-repos", f"{hit} (owned by {repo})", "handoff")
+        if retained_other_repo_hit(hit):
+            add(
+                findings,
+                "other-repos",
+                f"{hit} (owned by {repo}; retained history)",
+                "keep",
+                leftover=False,
+            )
+        else:
+            add(findings, "other-repos", f"{hit} (owned by {repo})", "handoff")
     if not findings:
         none_found(findings, "other-repos")
     return findings
@@ -1031,9 +1076,11 @@ def inventory_backup_copies(ctx: Context) -> list[Finding]:
         ctx.runtime / "services" / "homelab-backup" / "data",
         ctx.repo / "services" / "homelab-backup" / "data",
     ]
-    for root in roots:
-        if not root.is_dir():
-            continue
+    present = [root for root in roots if root.is_dir()]
+    if not present:
+        unchecked(findings, "backup-copies", "backup data dir missing")
+        return findings
+    for root in present:
         for path in root.iterdir():
             if any(path.name == name or path.name.startswith(name) for name in ctx.related):
                 add(findings, "backup-copies", str(path), "remove")
@@ -1072,6 +1119,10 @@ def developer_checkout_paths(ctx: Context) -> list[Path]:
 
 def inventory_developer_checkouts(ctx: Context) -> list[Finding]:
     findings: list[Finding] = []
+    fixture = live_json(ctx, "dev-checkouts.json")
+    if not ctx.home.is_dir() and not isinstance(fixture, list):
+        unchecked(findings, "developer-checkouts", f"host home missing: {ctx.home}")
+        return findings
     for path in developer_checkout_paths(ctx):
         action = "remove" if ctx.remove_dev_checkouts else "keep"
         add(
@@ -1887,8 +1938,6 @@ def context_from_args(args: argparse.Namespace) -> Context:
     repo = Path(args.repo).resolve() if args.repo else Path(__file__).resolve().parent.parent.parent
     default_runtime = os.environ.get("HOMELAB_RUNTIME_DIR") or str(Path.home() / "homelab-config-runtime")
     runtime = Path(args.runtime_dir).resolve() if args.runtime_dir else Path(default_runtime)
-    if not args.runtime_dir and not runtime.exists():
-        runtime = repo
     overlay = Path(args.overlay_root) if args.overlay_root else Path.home() / "homelab-private-config"
     secrets = Path(args.secrets_root) if args.secrets_root else Path.home() / "homelab-box-secrets"
     return Context(

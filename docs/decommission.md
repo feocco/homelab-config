@@ -17,8 +17,10 @@ you pass `--apply`.
 ```
 
 2. Read the table. Each row is one surface, what the tool found, and the
-   action it would take. `unchecked` means the live API was not reachable
-   from this machine. Do not treat `unchecked` as gone.
+   action it would take. `unchecked` means the path or live API was not
+   reachable from this machine. A missing runtime root, backup data dir, or
+   host home is `unchecked`. `none` means the path was checked and empty.
+   Do not treat `unchecked` as gone.
 
 3. Take a backup directory the tool can write. `--apply` refuses unless that
    backup exists, its size and checksum are recorded, and a restore smoke
@@ -89,8 +91,9 @@ These git mentions stay on purpose:
   `scripts/tests/check-homepage-catalog`, and
   `scripts/tests/check-stop-removed-services`.
 - `feocco/homelab-changelog`, deploy-gate logs, and the incident-worker
-  absence test stay as history in those other repos. `--plan` reports them
-  as a handoff. `--apply` does not edit other repos.
+  absence test stay as history in those other repos. `--plan` names them.
+  `--verify` does not fail on those retained hits. `--apply` does not edit
+  other repos.
 
 ## Why deploy reloads Prometheus and deletes Grafana rules
 
