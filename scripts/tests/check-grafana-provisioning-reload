@@ -32,6 +32,11 @@ class Fixture:
             path.mkdir(parents=True)
         shutil.copy(SCRIPT, self.repo / "scripts" / "homelab-deploy")
         shutil.copy(REPO / "scripts" / "lib-service-secrets", self.repo / "scripts" / "lib-service-secrets")
+        shutil.copy(REPO / "scripts" / "verify-venv.sh", self.repo / "scripts" / "verify-venv.sh")
+        shutil.copy(
+            REPO / "scripts" / "requirements-workflow-policy.txt",
+            self.repo / "scripts" / "requirements-workflow-policy.txt",
+        )
         validator = self.repo / "scripts" / "validate-service-rollout"
         validator.write_text("#!/usr/bin/env bash\nexit 0\n")
         validator.chmod(0o755)

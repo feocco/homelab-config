@@ -16,6 +16,10 @@ SKIP_CONFIG_VALIDATE="false"
 CANARY="false"
 
 source "${SCRIPT_DIR}/lib-service-secrets"
+# shellcheck source=verify-venv.sh
+source "${SCRIPT_DIR}/verify-venv.sh"
+
+HOMELAB_PYTHON="python3"
 
 usage() {
   cat <<'EOF'
@@ -288,6 +292,62 @@ EOF
   fi
 }
 
+workflow_policy_python_ready() {
+  local python="$1"
+  [[ -x "${python}" ]] || return 1
+  "${python}" -c 'import yaml' >/dev/null 2>&1
+}
+
+workflow_policy_cache_root() {
+  local user_home
+  if [[ -n "${XDG_CACHE_HOME:-}" ]]; then
+    printf '%s\n' "${XDG_CACHE_HOME}/homelab-verify"
+    return 0
+  fi
+  user_home="$(python3 -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')" || return 1
+  [[ -n "${user_home}" ]] || return 1
+  printf '%s\n' "${user_home}/.cache/homelab-verify"
+}
+
+ensure_workflow_policy_python() {
+  local cache_root venv pyver
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "python3 is required to build the workflow-policy venv." >&2
+    return 1
+  fi
+  pyver="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')" || return 1
+  cache_root="$(workflow_policy_cache_root)" || return 1
+  venv="${cache_root}/pyyaml-venv-${pyver}"
+  if workflow_policy_python_ready "${venv}/bin/python"; then
+    HOMELAB_PYTHON="${venv}/bin/python"
+    return 0
+  fi
+  mkdir -p "${cache_root}"
+  verify_create_venv "${venv}" python3 || return 1
+  "${venv}/bin/python" -m pip install --require-hashes \
+    -r "${SCRIPT_DIR}/requirements-workflow-policy.txt" || return 1
+  if ! workflow_policy_python_ready "${venv}/bin/python"; then
+    echo "workflow-policy venv cannot import yaml after installing scripts/requirements-workflow-policy.txt." >&2
+    return 1
+  fi
+  HOMELAB_PYTHON="${venv}/bin/python"
+}
+
+require_workflow_policy_python() {
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    return 0
+  fi
+  if ensure_workflow_policy_python && workflow_policy_python_ready "${HOMELAB_PYTHON}"; then
+    return 0
+  fi
+  cat >&2 <<EOF
+Could not import yaml with the cached workflow-policy venv.
+Install is hash-pinned from scripts/requirements-workflow-policy.txt.
+Refusing to touch containers.
+EOF
+  exit 1
+}
+
 run_config_validation() {
   local service="$1"
 
@@ -415,7 +475,7 @@ check_prometheus_loaded_matches_runtime() {
     echo "Could not read loaded Prometheus config from homelab-monitor-prometheus." >&2
     return 1
   }
-  python3 - "${runtime_file}" "${loaded}" <<'PY'
+  "${HOMELAB_PYTHON}" - "${runtime_file}" "${loaded}" <<'PY'
 import json, sys
 from pathlib import Path
 
@@ -496,12 +556,18 @@ reload_prometheus_if_config_changed() {
 
 monitor_container_running() {
   local name="$1"
-  docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "${name}"
+  local names
+  names="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
+  grep -qx "${name}" <<< "${names}"
+}
+
+monitor_service_enabled() {
+  grep -qx homelab-monitor <<< "$(enabled_service_names)"
 }
 
 reload_prometheus_after_runtime_sync() {
   [[ "${DRY_RUN}" == "true" ]] && return 0
-  enabled_service_names | grep -qx homelab-monitor || return 0
+  monitor_service_enabled || return 0
   monitor_container_running homelab-monitor-prometheus || return 0
   local service_dir="${DEPLOY_BASE_DIR}/services/homelab-monitor"
   reload_prometheus_if_config_changed "${service_dir}" || exit 1
@@ -509,7 +575,7 @@ reload_prometheus_after_runtime_sync() {
 
 reload_grafana_after_runtime_sync() {
   [[ "${DRY_RUN}" == "true" ]] && return 0
-  enabled_service_names | grep -qx homelab-monitor || return 0
+  monitor_service_enabled || return 0
   monitor_container_running homelab-monitor-grafana || return 0
   local service_dir="${DEPLOY_BASE_DIR}/services/homelab-monitor"
   reload_grafana_if_provisioning_changed "${service_dir}" || exit 1
@@ -1142,12 +1208,14 @@ case "${MODE}" in
   stop-removed)
     if [[ "${DRY_RUN}" != "true" ]]; then
       require_deploy_allowed
+      require_workflow_policy_python
     fi
     stop_removed_services
     reload_monitor_after_runtime_sync
     ;;
   all)
     require_deploy_allowed
+    require_workflow_policy_python
     stop_removed_services
     while read -r service; do
       [[ -n "${service}" ]] && deploy_service "${service}"
@@ -1156,6 +1224,7 @@ case "${MODE}" in
     ;;
   changed)
     require_deploy_allowed
+    require_workflow_policy_python
     stop_removed_services
     targets="$(changed_services | sort -u)"
     # The Caddyfile is generated from every service's routes, so route changes
@@ -1181,6 +1250,7 @@ case "${MODE}" in
     ;;
   service)
     require_deploy_allowed
+    require_workflow_policy_python
     deploy_service "${SERVICE}"
     reload_monitor_after_runtime_sync
     ;;

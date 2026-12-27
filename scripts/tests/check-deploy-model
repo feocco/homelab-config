@@ -65,6 +65,11 @@ class Fixture:
             path.mkdir(parents=True)
         shutil.copy(SCRIPT, self.repo / "scripts" / "homelab-deploy")
         shutil.copy(REPO / "scripts" / "lib-service-secrets", self.repo / "scripts" / "lib-service-secrets")
+        shutil.copy(REPO / "scripts" / "verify-venv.sh", self.repo / "scripts" / "verify-venv.sh")
+        shutil.copy(
+            REPO / "scripts" / "requirements-workflow-policy.txt",
+            self.repo / "scripts" / "requirements-workflow-policy.txt",
+        )
         (self.repo / "scripts" / "homelab-deploy").chmod(0o755)
         (self.repo / "hosts" / "macmini" / "services.yaml").write_text(
             f"host:\n  name: macmini\n  deploy_base_dir: {self.runtime}\n\n"
