@@ -515,6 +515,8 @@ def main() -> int:
         expect(unchecked_verify.returncode == 0, "verify exits 0 when only unchecked surfaces remain", unchecked_verify)
         expect("unchecked:" in unchecked_verify.stderr and "ha-entities" in unchecked_verify.stderr,
                "verify names remaining unchecked surfaces", unchecked_verify)
+        expect("verify: incomplete" in unchecked_verify.stdout,
+               "unchecked-only verify says the result is incomplete", unchecked_verify)
         expect("zero traces" not in unchecked_verify.stdout, "unchecked is not reported as a pass", unchecked_verify)
 
         creds = seed(Path(raw) / "creds")

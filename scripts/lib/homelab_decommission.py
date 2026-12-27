@@ -1087,7 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
     if leftovers:
         return 1
     if missing:
-        print(f"verify: unchecked surfaces remain for {ctx.service}")
+        print(f"verify: incomplete for {ctx.service}; unchecked surfaces remain")
         return 0
     print(f"verify: zero traces for {ctx.service}")
     return 0

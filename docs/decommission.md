@@ -38,9 +38,9 @@ compose-down leftover stacks.
 
 4. Verify. `--verify` exits non-zero and names each leftover. It also lists
    every unchecked surface, even when leftovers remain, so one run shows the
-   full picture. Unchecked is not a leftover and is not a pass. If leftovers
-   are gone and some surfaces stay unchecked, `--verify` exits 0 and prints
-   `verify: unchecked surfaces remain`.
+   full picture. Unchecked is not a leftover and is not a complete result.
+   If leftovers are gone and some surfaces stay unchecked, `--verify` exits 0
+   and prints `verify: incomplete`. That line means the result is incomplete.
 
 ```bash
 ./scripts/homelab-decommission <service> --verify
