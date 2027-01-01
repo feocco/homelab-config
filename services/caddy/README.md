@@ -61,10 +61,6 @@ centrally here, in `scripts/lib/homelab_catalog.py` (Caddy), and in
 - A second hostname for the same service and port goes in
   `route_extra_hostnames:` (a second name for one service and port). It gets the same Caddy, UniFi, and Cloudflare
   treatment as `route_hostname`.
-- A Cloudflare Tunnel service can keep a private extra `*.home.feocco.com`
-  hostname. That extra name still gets a UniFi A record and a Cloudflare
-  DNS-only A record to the host tailnet address. `route_allow_cidrs:` limits
-  those extra Caddy sites to the listed source networks.
 - After merge, publish records with
   `./scripts/dispatch-route-dns --mode apply --watch` and deploy Caddy. Split
   DNS is a separate provider:
