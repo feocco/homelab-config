@@ -36,7 +36,7 @@ def check(cond: bool, msg: str) -> None:
 def make_tree(root: pathlib.Path) -> pathlib.Path:
     files = ["scripts/authentik-sa", "scripts/lib/authentik_apps.py", "service-secrets.yaml",
              "services/authentik/oidc-apps.yaml", "services/authentik/ops.yaml", "services/homebox/ops.yaml",
-             "services/homebox/.env.config"]
+             "services/homebox/.env.config", "services/mealie/ops.yaml"]
     for rel in files:
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / rel, root / rel)
@@ -663,6 +663,310 @@ with tempfile.TemporaryDirectory() as tmp:
     for value in leaks:
         check(value not in transcript, "a credential or invitation token leaked into output, a host log or the audit log")
     check("owner@example.test" not in transcript.lower(), "an email address leaked into output or a host log")
+    server.shutdown()
+
+# 5. Mealie bot-only onboarding: no OIDC steps, host job on loopback, sealed token,
+#    idempotent rerun, non-admin flags.
+
+class Mealie:
+    def __init__(self, db_path: pathlib.Path):
+        self.port = 0
+        self.db_path = db_path
+        self.group = "Home"
+        self.household = "Family"
+        self.users: dict[str, dict] = {}
+        self.passwords: dict[str, str] = {}
+        self.sessions: dict[str, str] = {}
+        self.tokens: dict[str, dict] = {}
+        self.log: list[tuple[str, str]] = []
+        self.lock = threading.Lock()
+
+    def user_for(self, auth: str):
+        token = auth.removeprefix("Bearer ")
+        email = self.sessions.get(token) or (self.tokens.get(token) or {}).get("user")
+        return self.users.get(email) if email else None
+
+
+def serve_mealie(state: Mealie):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def reply(self, code, body=None):
+            raw = json.dumps(body).encode() if body is not None else b""
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def body(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b""
+            ctype = self.headers.get("Content-Type", "")
+            if "json" in ctype:
+                return json.loads(raw) if raw else {}
+            from urllib.parse import parse_qs
+            parsed = parse_qs(raw.decode())
+            return {k: v[0] for k, v in parsed.items()}
+
+        def handle_any(self, method):
+            with state.lock:
+                db = json.loads(state.db_path.read_text())
+                state.users = db["users"]
+                state.passwords = db["passwords"]
+                path = self.path.split("?")[0]
+                state.log.append((method, path))
+                auth = self.headers.get("Authorization", "")
+                me = state.user_for(auth) if auth else None
+                if method == "POST" and path == "/api/auth/token":
+                    b = self.body()
+                    email = (b.get("username") or "").lower()
+                    if state.passwords.get(email) != b.get("password") or not b.get("password"):
+                        return self.reply(401, {"detail": "Unauthorized"})
+                    tok = "sess-" + uuid.uuid4().hex
+                    state.sessions[tok] = email
+                    return self.reply(200, {"access_token": tok, "token_type": "bearer"})
+                if method == "GET" and path == "/api/users/self":
+                    if not me:
+                        return self.reply(401, {})
+                    return self.reply(200, me)
+                if method == "POST" and path == "/api/users/api-tokens":
+                    if not me or not auth.startswith("Bearer sess-"):
+                        return self.reply(401, {})
+                    b = self.body()
+                    tok = "tok-" + uuid.uuid4().hex
+                    state.tokens[tok] = {"id": len(state.tokens) + 1, "user": me["email"], "name": b.get("name")}
+                    me.setdefault("token_names", []).append(b.get("name"))
+                    db["users"][me["email"]] = me
+                    state.db_path.write_text(json.dumps(db))
+                    return self.reply(201, {"name": b.get("name"), "id": state.tokens[tok]["id"], "token": tok})
+                return self.reply(404, {})
+
+        def do_GET(self):
+            self.handle_any("GET")
+
+        def do_POST(self):
+            self.handle_any("POST")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    state.port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+FAKE_MEALIE_DOCKER = """#!/usr/bin/env python3
+import json, os, pathlib, sys
+state = pathlib.Path(os.environ["FAKE_MEALIE_STATE"])
+db = json.loads((state / "db.json").read_text())
+if sys.argv[1:2] != ["exec"]:
+    sys.exit(2)
+req = json.loads(sys.stdin.read() or "{}")
+email = (req.get("email") or "").lower()
+user = db["users"].get(email)
+out = {
+    "groups": db["groups"],
+    "households": db["households"],
+    "group_ok": req.get("group") in db["groups"],
+    "household_ok": req.get("household") in db["households"],
+    "user": "present" if user else "absent",
+    "flags": None if not user else {k: user[k] for k in
+        ("admin", "canInvite", "canManage", "canManageHousehold", "canOrganize", "group", "household")},
+    "token_named": bool(user and "service-onboarding" in user.get("token_names", [])),
+}
+if req.get("action") == "inspect":
+    print(json.dumps(out)); raise SystemExit(0)
+if not out["group_ok"] or not out["household_ok"]:
+    print(json.dumps({**out, "result": "missing-home"})); raise SystemExit(1)
+if req.get("action") == "ensure-user":
+    password = req.get("password") or ""
+    if user is None:
+        db["users"][email] = {
+            "email": email, "username": req.get("username"), "admin": False,
+            "canInvite": False, "canManage": False, "canManageHousehold": False,
+            "canOrganize": True, "group": req.get("group"), "household": req.get("household"),
+            "token_names": [],
+        }
+        db["passwords"][email] = password
+        (state / "db.json").write_text(json.dumps(db))
+        print(json.dumps({**out, "result": "created", "user": "present"})); raise SystemExit(0)
+    if req.get("rotate"):
+        db["passwords"][email] = password
+        user["token_names"] = [n for n in user.get("token_names", []) if n != "service-onboarding"]
+        db["users"][email] = user
+        (state / "db.json").write_text(json.dumps(db))
+        print(json.dumps({**out, "result": "rotated", "user": "present"})); raise SystemExit(0)
+    print(json.dumps({**out, "result": "present"})); raise SystemExit(0)
+print(json.dumps({**out, "result": "unknown-action"})); raise SystemExit(1)
+"""
+
+FAKE_MEALIE_GH = """#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+state = pathlib.Path(os.environ["FAKE_GH_STATE"])
+args = sys.argv[1:]
+if args[:2] == ["workflow", "run"]:
+    inputs = dict(a.split("=", 1) for a in args if "=" in a and not a.startswith("-"))
+    n = len(list(state.glob("run-*.title"))) + 2000
+    title = f"service-onboarding {inputs['action']} {inputs['app']} {inputs['stamp']}"
+    (state / f"run-{n}.title").write_text(title)
+    with open(state / "runs", "a") as h: h.write(inputs["action"] + "\\n")
+    cmd = [sys.executable, os.environ["FAKE_GH_SCRIPT"], "app", "host-apply", "--action", inputs["action"],
+           "--app", inputs["app"], "--token-hash", inputs.get("token_hash", ""),
+           "--bot-email", inputs.get("bot_email", "")]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    (state / f"run-{n}.log").write_text("".join("host-apply\\tApply\\t2026-12-12T12:00:00Z " + l + "\\n"
+                                               for l in (proc.stdout + proc.stderr).splitlines()))
+    (state / f"run-{n}.rc").write_text(str(proc.returncode))
+elif args[:2] == ["run", "list"]:
+    print(json.dumps([{"databaseId": int(p.stem.split("-")[1]), "displayTitle": p.read_text()}
+                      for p in state.glob("run-*.title")]))
+elif args[:2] == ["run", "watch"]:
+    sys.exit(int((state / f"run-{args[2]}.rc").read_text()))
+elif args[:2] == ["run", "view"]:
+    print((state / f"run-{args[2]}.log").read_text(), end="")
+elif args[:2] == ["secret", "list"]:
+    pass
+else:
+    sys.exit(2)
+"""
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = pathlib.Path(tmp)
+    mealie_state = tmp / "mealie"
+    mealie_state.mkdir()
+    (mealie_state / "db.json").write_text(json.dumps({
+        "groups": ["Home"], "households": ["Family"], "users": {}, "passwords": {},
+    }))
+    mealie = Mealie(mealie_state / "db.json")
+    server = serve_mealie(mealie)
+    gh_state = tmp / "gh"
+    gh_state.mkdir()
+    (tmp / "bin").mkdir()
+    for name, body in (("gh", FAKE_MEALIE_GH), ("docker", FAKE_MEALIE_DOCKER)):
+        (tmp / "bin" / name).write_text(body)
+        (tmp / "bin" / name).chmod(0o755)
+    secrets_root = tmp / "secrets"
+    audit = tmp / "audit.jsonl"
+    script = REPO / "scripts/authentik-sa"
+    env = {"PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "FAKE_GH_STATE": str(gh_state),
+           "FAKE_GH_SCRIPT": str(script), "FAKE_MEALIE_STATE": str(mealie_state),
+           "HOMELAB_RUNTIME_BASE": str(tmp / "runtime"), "ONBOARD_POLL_SECONDS": "0.05",
+           "AUTHENTIK_SA_SECRETS_ROOT": str(secrets_root), "AUTHENTIK_SA_AUDIT_LOG": str(audit),
+           "AUTHENTIK_SA_GH_REPO": "example/repo",
+           "MEALIE_HOST_URL": f"http://127.0.0.1:{mealie.port}"}
+    transcripts = []
+    token_path = secrets_root / "mealie-chef-token"
+
+    def sync_mealie():
+        db = json.loads((mealie_state / "db.json").read_text())
+        mealie.users = db["users"]
+        mealie.passwords = db["passwords"]
+        mealie.group = db["groups"][0] if db["groups"] else ""
+        mealie.household = db["households"][0] if db["households"] else ""
+
+    def persist_tokens():
+        db = json.loads((mealie_state / "db.json").read_text())
+        for email, user in mealie.users.items():
+            if email in db["users"]:
+                db["users"][email]["token_names"] = user.get("token_names", [])
+        (mealie_state / "db.json").write_text(json.dumps(db))
+
+    def onboard_mealie(*extra: str):
+        sync_mealie()
+        proc = subprocess.run([sys.executable, str(script), "app", "onboard", "mealie", *extra],
+                              capture_output=True, text=True, env={**os.environ, **env})
+        persist_tokens()
+        transcripts.append(proc.stdout + proc.stderr)
+        return proc
+
+    def mealie_states(out: str) -> dict[str, str]:
+        rows = {}
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and line.startswith("  ") and parts[0] in (
+                    "blueprint", "client-credentials", "authentik-provider", "service-oidc",
+                    "bot-account", "owner-identity"):
+                rows[parts[0]] = parts[1]
+        return rows
+
+    def mealie_runs() -> list[str]:
+        f = gh_state / "runs"
+        return f.read_text().split() if f.exists() else []
+
+    proc = subprocess.run([sys.executable, str(REPO / "scripts/authentik-sa"), "app", "check"],
+                          capture_output=True, text=True)
+    check(proc.returncode == 0, f"repo app check with mealie failed: {proc.stderr.strip()}")
+    bp = (REPO / "services/authentik/blueprints/70-oidc-apps.yaml").read_text()
+    check("mealie" not in bp, "bot-only mealie must not appear in the OIDC blueprint")
+
+    proc = onboard_mealie("--dry-run")
+    s = mealie_states(proc.stdout)
+    check(proc.returncode == 0, f"mealie dry run should exit 0: {proc.stdout} {proc.stderr}")
+    check(set(s) == {"owner-identity", "bot-account"}, f"mealie dry run must skip OIDC steps: {s}")
+    check(s.get("owner-identity") == "would-check" and s.get("bot-account") == "would-create",
+          f"mealie dry run states: {s}")
+    check(not secrets_root.exists() and mealie_runs() == [], "mealie dry run must not write secrets or dispatch")
+    check("blueprint" not in proc.stdout and "HOMEBOX_" not in proc.stdout, "mealie handoff must not use Homebox names")
+
+    proc = onboard_mealie()
+    s = mealie_states(proc.stdout)
+    check(proc.returncode == 0 and s.get("bot-account") == "created",
+          f"mealie bot should be created: {proc.stdout} {proc.stderr}")
+    check(mealie_runs() == ["owner-check", "bot-invite", "bot-finish"], f"mealie host jobs: {mealie_runs()}")
+    check(token_path.exists() and stat.S_IMODE(token_path.stat().st_mode) == 0o600, "token file must be 600")
+    check(stat.S_IMODE(secrets_root.stat().st_mode) == 0o700, "secrets root must be 700")
+    token = token_path.read_text().strip()
+    check(token in mealie.tokens, "stored token must be live on the fake server")
+    sync_mealie()
+    user = mealie.users.get("chef-bot@mealie.invalid")
+    check(user is not None, "chef bot user must exist")
+    if user:
+        check(user["admin"] is False and user["canInvite"] is False and user["canManage"] is False
+              and user["canManageHousehold"] is False and user["canOrganize"] is True,
+              f"non-admin flags: {user}")
+        check(user["group"] == "Home" and user["household"] == "Family", f"home assignment: {user}")
+    check(len(mealie.users) == 1, f"exactly one mealie user expected: {list(mealie.users)}")
+    check("handoff" in proc.stdout and str(token_path) in proc.stdout, "handoff must name the token file")
+    leaks = [token]
+
+    before = hashlib.sha256(token_path.read_bytes()).hexdigest()
+    runs_done = len(mealie_runs())
+    mealie.log.clear()
+    proc = onboard_mealie()
+    s = mealie_states(proc.stdout)
+    check(proc.returncode == 0 and s.get("bot-account") == "ok", f"mealie rerun: {proc.stdout} {proc.stderr}")
+    check(hashlib.sha256(token_path.read_bytes()).hexdigest() == before, "rerun must reuse the token file")
+    check(len(mealie.users) == 1, "rerun must not create a second user")
+    check(mealie_runs()[runs_done:] == ["owner-check"], f"rerun may only re-check identity: {mealie_runs()}")
+    check([p for m, p in mealie.log if m == "POST"] == [], f"rerun must not mint again: {mealie.log}")
+
+    token_path.unlink()
+    proc = onboard_mealie()
+    check(proc.returncode != 0 and "already exists" in proc.stderr and not token_path.exists(),
+          f"lost mealie token must be refused: {proc.stdout} {proc.stderr}")
+    check(len(mealie.users) == 1, "lost-token refusal must not duplicate the user")
+
+    proc = onboard_mealie("--rotate-client-secret")
+    check(proc.returncode == 0 and mealie_states(proc.stdout).get("bot-account") == "updated",
+          f"rotate should mint a new token: {proc.stdout} {proc.stderr}")
+    new_token = token_path.read_text().strip()
+    check(new_token != token and new_token in mealie.tokens, "rotate must replace the stored token")
+    leaks.append(new_token)
+
+    db = json.loads((mealie_state / "db.json").read_text())
+    db["groups"] = ["Kitchen"]
+    (mealie_state / "db.json").write_text(json.dumps(db))
+    token_path.unlink()
+    mealie.users.clear()
+    proc = onboard_mealie()
+    check(proc.returncode != 0 and mealie_states(proc.stdout).get("owner-identity") == "blocked",
+          f"missing Home group must block: {proc.stdout}")
+
+    run_logs = "\n".join(p.read_text() for p in gh_state.glob("run-*.log"))
+    transcript = "\n".join(transcripts) + run_logs + (audit.read_text() if audit.exists() else "")
+    for value in leaks:
+        check(value not in transcript, "a Mealie token leaked into output, a host log or the audit log")
     server.shutdown()
 
 if failures:

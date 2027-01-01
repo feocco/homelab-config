@@ -1,26 +1,30 @@
-# Authentik OIDC applications and the bot account each service needs.
-# Managed by `scripts/authentik-sa app`; see services/authentik/README.md
-# ("Onboarding a service").
+# Applications onboarded by `scripts/authentik-sa app`; see
+# services/authentik/README.md ("Onboarding a service").
 #
 # This file is public. It holds names, URLs and variable names, never a value.
-# `scripts/authentik-sa app render` writes blueprints/70-oidc-apps.yaml from it
-# and `app check` fails CI on drift or on a broken service contract.
+# `scripts/authentik-sa app render` writes blueprints/70-oidc-apps.yaml from the
+# OIDC entries and `app check` fails CI on drift or on a broken service contract.
 #
 # Fields:
-#   slug              Authentik application slug and OIDC issuer path component
-#   name              display name in Authentik
-#   service           services/<service> that is the OIDC client
-#   launch_url        the app's https URL
-#   redirect_uri      exact callback URL (https, no wildcards)
-#   group             Authentik group allowed to use the app (bound by policy)
-#   client_id_env     env var the service reads for the client id
-#   client_secret_env env var the service reads for the client secret
+#   slug              application slug; for OIDC apps this is also the issuer path
+#   name              display name
+#   service           services/<service>
+#   auth              oidc (default) or bot-only
+#   launch_url        the app's https URL (OIDC)
+#   redirect_uri      exact callback URL (https, no wildcards) (OIDC)
+#   group             Authentik group allowed to use the app (OIDC)
+#   client_id_env     env var the service reads for the client id (OIDC)
+#   client_secret_env env var the service reads for the client secret (OIDC)
 #   bot               optional: a dedicated machine account inside the service
-#     kind            adapter in scripts/lib/authentik_apps.py (homebox)
-#     base_url        https URL scripts call
+#     kind            adapter in scripts/lib/authentik_apps.py (homebox, mealie)
+#     base_url        https URL scripts call, or http loopback for bot-only host jobs
 #     name, email     the bot's profile in the service
 #     store           directory under the secrets root holding the credential
 #     api_key_days    lifetime of the long-lived API key the bot receives
+#     username        Mealie username
+#     group           Mealie group name, confirmed on the live instance
+#     household       Mealie household name, confirmed on the live instance
+#     token_file      file under the secrets root that receives the API token
 version: 1
 defaults:
   group: homelab-owners
@@ -39,3 +43,17 @@ apps:
       email: inventory-bot@homebox.invalid
       store: homebox
       api_key_days: 365
+  - slug: mealie
+    name: Mealie
+    service: mealie
+    auth: bot-only
+    bot:
+      kind: mealie
+      base_url: http://127.0.0.1:9925
+      name: Chef Bot
+      username: chef-bot
+      email: chef-bot@mealie.invalid
+      store: mealie
+      group: Home
+      household: Family
+      token_file: mealie-chef-token

@@ -8,6 +8,11 @@ the Cloudflare Tunnel and Access policy before reaching Mealie. The old
 Mealie password login remains enabled for app accounts, households, recipes,
 meal plans, and admin settings.
 
+The chef bot is a dedicated non-admin Mealie user. Create or refresh it with
+`scripts/authentik-sa app onboard mealie`. That command is the only supported
+path. It talks to Mealie on the Mac mini loopback, not the Cloudflare Access
+hostname, and writes the API token to the box secrets store.
+
 ## Runtime
 
 - Host: `macmini`

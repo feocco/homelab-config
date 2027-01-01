@@ -1,12 +1,15 @@
-"""Service onboarding for Authentik OIDC applications (scripts/authentik-sa app ...).
+"""Service onboarding for applications (scripts/authentik-sa app ...).
 
 One manifest (services/authentik/oidc-apps.yaml) describes each OIDC client and,
-optionally, the dedicated bot account the service needs. This module renders the
-Authentik blueprint from it, checks the service contract, and runs the idempotent
-operator-side onboarding (box credentials, Actions secrets, bot account).
+optionally, the dedicated bot account the service needs. Bot-only entries skip
+Authentik, the blueprint, and route_auth. This module renders the Authentik
+blueprint from the OIDC entries, checks the service contract, and runs the
+idempotent operator-side onboarding (box credentials, Actions secrets, bot
+account).
 
 Public repo rules: nothing here holds a value. Credentials only ever travel
-through a 600 file in a 700 directory, stdin to gh, or an HTTPS request body.
+through a 600 file in a 700 directory, stdin to gh, an HTTPS request body, or a
+sealed blob in a host-job event.
 """
 from __future__ import annotations
 
@@ -14,6 +17,7 @@ import base64
 import contextlib
 import datetime as dt
 import hashlib
+import hmac
 import json
 import os
 import pathlib
@@ -40,9 +44,14 @@ ALLOWED_GROUPS = frozenset({"homelab-owners"})
 BLUEPRINT_NAME = "70-oidc-apps.yaml"
 IDP_URL = "https://auth.home.feocco.com"
 OWNERS_BLUEPRINT = "Homelab owner-only forward auth"
-OPTIONAL_APP_KEYS = {"bot", "group", "name"}
+OPTIONAL_APP_KEYS = {"bot", "group", "name", "auth"}
 REQUIRED_APP_KEYS = ("slug", "service", "launch_url", "redirect_uri", "client_id_env", "client_secret_env")
+BOT_ONLY_REQUIRED_KEYS = ("slug", "service")
 BOT_KEYS = ("kind", "base_url", "name", "email", "store")
+AUTH_OIDC = "oidc"
+AUTH_BOT_ONLY = "bot-only"
+MEALIE_TOKEN_NAME = "service-onboarding"
+MEALIE_LOOPBACK = "http://127.0.0.1:9925"
 
 
 class Fail(Exception):
@@ -116,6 +125,14 @@ def find_app(apps: list[dict], slug: str) -> dict:
     raise Fail(f"unknown app {slug!r}; add it to services/authentik/oidc-apps.yaml first")
 
 
+def app_auth(app: dict) -> str:
+    return str(app.get("auth") or AUTH_OIDC)
+
+
+def oidc_apps(apps: list[dict]) -> list[dict]:
+    return [app for app in apps if app_auth(app) == AUTH_OIDC]
+
+
 def authentik_env(app: dict, kind: str) -> str:
     """Name of the credential variable inside Authentik's env, e.g. HOMEBOX_OIDC_CLIENT_ID."""
     return f"{app['slug'].upper().replace('-', '_')}_OIDC_{kind}"
@@ -154,6 +171,7 @@ def render_blueprint(apps: list[dict]) -> str:
         "  name: Homelab OIDC applications",
         "context:",
     ]
+    apps = oidc_apps(apps)
     for app in apps:
         out.append(f"  {app['slug'].replace('-', '_')}_client_id: !Env {authentik_env(app, 'CLIENT_ID')}")
         out.append(f"  {app['slug'].replace('-', '_')}_client_secret: !Env {authentik_env(app, 'CLIENT_SECRET')}")
@@ -280,7 +298,11 @@ def check_apps(apps: list[dict], repo: pathlib.Path) -> list[str]:
     for app in apps:
         slug = str(app.get("slug", ""))
         where = slug or "<missing slug>"
-        for key in REQUIRED_APP_KEYS:
+        auth = app_auth(app)
+        if auth not in (AUTH_OIDC, AUTH_BOT_ONLY):
+            errors.append(f"{where}: auth must be {AUTH_OIDC} or {AUTH_BOT_ONLY}")
+        required = BOT_ONLY_REQUIRED_KEYS if auth == AUTH_BOT_ONLY else REQUIRED_APP_KEYS
+        for key in required:
             if not app.get(key):
                 errors.append(f"{where}: {key} is required")
         if not SLUG_RE.match(slug):
@@ -288,47 +310,54 @@ def check_apps(apps: list[dict], repo: pathlib.Path) -> list[str]:
         if slug in seen:
             errors.append(f"{where}: duplicate slug")
         seen.add(slug)
-        unknown = set(app) - set(REQUIRED_APP_KEYS) - OPTIONAL_APP_KEYS
+        allowed = set(required) | OPTIONAL_APP_KEYS
+        if auth == AUTH_BOT_ONLY:
+            allowed |= {"launch_url"}
+        unknown = set(app) - allowed
         if unknown:
             errors.append(f"{where}: unknown keys {sorted(unknown)}")
-        for key in ("launch_url", "redirect_uri"):
-            url = str(app.get(key, ""))
-            if not url.startswith("https://") or "*" in url or not urllib.parse.urlparse(url).netloc:
-                errors.append(f"{where}: {key} must be an exact https URL without wildcards")
-        launch_host = urllib.parse.urlparse(str(app.get("launch_url", ""))).netloc.lower()
-        redirect_host = urllib.parse.urlparse(str(app.get("redirect_uri", ""))).netloc.lower()
-        if launch_host and redirect_host and launch_host != redirect_host:
-            errors.append(f"{where}: redirect_uri host {redirect_host!r} must equal the launch_url host {launch_host!r}")
-        for key in ("client_id_env", "client_secret_env"):
-            if not ENV_RE.match(str(app.get(key, ""))):
-                errors.append(f"{where}: {key} must be an UPPER_SNAKE env name")
-        group = str(app.get("group", ""))
-        if not GROUP_RE.match(group):
-            errors.append(f"{where}: group is required (an app without a group binding admits every user)")
-        else:
-            if group not in ALLOWED_GROUPS:
-                errors.append(f"{where}: group {group!r} is not in the allow-list {sorted(ALLOWED_GROUPS)}")
-            if not re.search(rf"model: authentik_core.group\n\s+identifiers:\n\s+name: {re.escape(group)}\b", texts):
-                errors.append(f"{where}: group {group!r} is not defined in a blueprint")
         service = str(app.get("service", ""))
         ops = repo / "services" / service / "ops.yaml"
-        if not ops.exists():
-            errors.append(f"{where}: services/{service}/ops.yaml does not exist")
-        else:
-            ops_text = ops.read_text()
-            if ops_value(ops_text, "route_auth") != "authentik_oidc":
-                errors.append(f"{where}: services/{service}/ops.yaml route_auth must be authentik_oidc")
-            have = set(ops_list(ops_text, "secrets"))
+        if auth == AUTH_OIDC:
+            for key in ("launch_url", "redirect_uri"):
+                url = str(app.get(key, ""))
+                if not url.startswith("https://") or "*" in url or not urllib.parse.urlparse(url).netloc:
+                    errors.append(f"{where}: {key} must be an exact https URL without wildcards")
+            launch_host = urllib.parse.urlparse(str(app.get("launch_url", ""))).netloc.lower()
+            redirect_host = urllib.parse.urlparse(str(app.get("redirect_uri", ""))).netloc.lower()
+            if launch_host and redirect_host and launch_host != redirect_host:
+                errors.append(f"{where}: redirect_uri host {redirect_host!r} must equal the launch_url host {launch_host!r}")
             for key in ("client_id_env", "client_secret_env"):
-                if app.get(key) and app[key] not in have:
-                    errors.append(f"{where}: services/{service}/ops.yaml secrets must list {app[key]}")
-        for key in ("client_id_env", "client_secret_env"):
-            if app.get(key) and app[key] not in secrets_manifest.get(service, []):
-                errors.append(f"{where}: service-secrets.yaml {service} must declare {app[key]}")
-        for kind in ("CLIENT_ID", "CLIENT_SECRET"):
-            if authentik_env(app, kind) not in secrets_manifest.get("authentik", []):
-                errors.append(f"{where}: service-secrets.yaml authentik must declare {authentik_env(app, kind)}")
+                if not ENV_RE.match(str(app.get(key, ""))):
+                    errors.append(f"{where}: {key} must be an UPPER_SNAKE env name")
+            group = str(app.get("group", ""))
+            if not GROUP_RE.match(group):
+                errors.append(f"{where}: group is required (an app without a group binding admits every user)")
+            else:
+                if group not in ALLOWED_GROUPS:
+                    errors.append(f"{where}: group {group!r} is not in the allow-list {sorted(ALLOWED_GROUPS)}")
+                if not re.search(rf"model: authentik_core.group\n\s+identifiers:\n\s+name: {re.escape(group)}\b", texts):
+                    errors.append(f"{where}: group {group!r} is not defined in a blueprint")
+            if not ops.exists():
+                errors.append(f"{where}: services/{service}/ops.yaml does not exist")
+            else:
+                ops_text = ops.read_text()
+                if ops_value(ops_text, "route_auth") != "authentik_oidc":
+                    errors.append(f"{where}: services/{service}/ops.yaml route_auth must be authentik_oidc")
+                have = set(ops_list(ops_text, "secrets"))
+                for key in ("client_id_env", "client_secret_env"):
+                    if app.get(key) and app[key] not in have:
+                        errors.append(f"{where}: services/{service}/ops.yaml secrets must list {app[key]}")
+            for key in ("client_id_env", "client_secret_env"):
+                if app.get(key) and app[key] not in secrets_manifest.get(service, []):
+                    errors.append(f"{where}: service-secrets.yaml {service} must declare {app[key]}")
+            for kind in ("CLIENT_ID", "CLIENT_SECRET"):
+                if authentik_env(app, kind) not in secrets_manifest.get("authentik", []):
+                    errors.append(f"{where}: service-secrets.yaml authentik must declare {authentik_env(app, kind)}")
+        elif not ops.exists():
+            errors.append(f"{where}: services/{service}/ops.yaml does not exist")
         env_config = repo / "services" / service / ".env.config"
+        group = str(app.get("group", ""))
         if service == "homebox":
             # Defense in depth behind the Authentik group binding: Homebox's own group
             # allow-list must name the same group, and registration must stay closed.
@@ -352,12 +381,28 @@ def check_apps(apps: list[dict], repo: pathlib.Path) -> list[str]:
                     errors.append(f"{where}: bot.{key} is required")
             if bot.get("kind") not in ADAPTERS:
                 errors.append(f"{where}: bot.kind {bot.get('kind')!r} has no adapter ({sorted(ADAPTERS)})")
-            if not str(bot.get("base_url", "")).startswith("https://"):
+            base = str(bot.get("base_url", ""))
+            loopback = urllib.parse.urlparse(base)
+            loopback_http = loopback.scheme == "http" and loopback.hostname in ("127.0.0.1", "localhost", "::1")
+            if auth == AUTH_BOT_ONLY:
+                if not (base.startswith("https://") or loopback_http):
+                    errors.append(f"{where}: bot.base_url must be https:// or http loopback")
+            elif not base.startswith("https://"):
                 errors.append(f"{where}: bot.base_url must be https://")
             if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", str(bot.get("store", ""))):
                 errors.append(f"{where}: bot.store must be a plain directory name")
-            if int(bot.get("api_key_days", 365)) < 30:
+            if bot.get("kind") == "mealie":
+                if auth != AUTH_BOT_ONLY:
+                    errors.append(f"{where}: mealie bots require auth: {AUTH_BOT_ONLY}")
+                for key in ("username", "group", "household", "token_file"):
+                    if not bot.get(key):
+                        errors.append(f"{where}: bot.{key} is required for mealie")
+                if bot.get("token_file") and not re.fullmatch(r"[a-z0-9][a-z0-9-]*", str(bot.get("token_file"))):
+                    errors.append(f"{where}: bot.token_file must be a plain file name")
+            elif int(bot.get("api_key_days", 365)) < 30:
                 errors.append(f"{where}: bot.api_key_days must be at least 30")
+        elif auth == AUTH_BOT_ONLY:
+            errors.append(f"{where}: auth {AUTH_BOT_ONLY} requires a bot mapping")
     return errors
 
 
@@ -389,6 +434,125 @@ def write_env_file(path: pathlib.Path, root: pathlib.Path, values: dict[str, str
     os.replace(tmp, path)
 
 
+def read_secret_file(path: pathlib.Path, root: pathlib.Path) -> str | None:
+    if not path.exists():
+        return None
+    for directory in (root, path.parent):
+        if directory.stat().st_mode & 0o077:
+            raise Fail(f"{directory} is not 700; refusing")
+    if path.stat().st_mode & 0o077:
+        raise Fail(f"{path} is readable by others; refusing")
+    return path.read_text().strip()
+
+
+def write_secret_file(path: pathlib.Path, root: pathlib.Path, value: str) -> None:
+    ensure_private_dir(root)
+    if path.parent != root:
+        ensure_private_dir(path.parent)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    with os.fdopen(fd, "w") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        handle.write(value.rstrip("\n") + "\n")
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- sealed handoff
+# Host jobs cannot receive a bot password through workflow inputs (those are
+# logged). The box sends an X25519 public key; the host returns the token sealed
+# to that key. Only the box can open it.
+
+def _x25519(scalar: bytes, point: bytes) -> bytes:
+    """RFC 7748 X25519. scalar and point are 32-byte little-endian values."""
+    p = 2**255 - 19
+    a24 = 121665
+    k = bytearray(scalar)
+    k[0] &= 248
+    k[31] &= 127
+    k[31] |= 64
+    u = int.from_bytes(point, "little") % p
+    x1, x2, z2, x3, z3, swap = u, 1, 0, u, 1, 0
+    for t in range(254, -1, -1):
+        kt = (k[t // 8] >> (t % 8)) & 1
+        swap ^= kt
+        if swap:
+            x2, x3, z2, z3 = x3, x2, z3, z2
+        swap = kt
+        a = (x2 + z2) % p
+        aa = (a * a) % p
+        b = (x2 - z2) % p
+        bb = (b * b) % p
+        e = (aa - bb) % p
+        c = (x3 + z3) % p
+        d = (x3 - z3) % p
+        da = (d * a) % p
+        cb = (c * b) % p
+        x3 = ((da + cb) ** 2) % p
+        z3 = (x1 * ((da - cb) ** 2)) % p
+        x2 = (aa * bb) % p
+        z2 = (e * (aa + a24 * e)) % p
+    if swap:
+        x2, x3, z2, z3 = x3, x2, z3, z2
+    return ((x2 * pow(z2, p - 2, p)) % p).to_bytes(32, "little")
+
+
+def x25519_keypair() -> tuple[bytes, bytes]:
+    secret = secrets.token_bytes(32)
+    return secret, _x25519(secret, (9).to_bytes(32, "little"))
+
+
+def _hkdf(ikm: bytes, info: bytes, length: int = 64) -> bytes:
+    prk = hmac_sha256(b"mealie-onboard", ikm)
+    out, block, counter = b"", b"", 1
+    while len(out) < length:
+        block = hmac_sha256(prk, block + info + bytes([counter]))
+        out += block
+        counter += 1
+    return out[:length]
+
+
+def hmac_sha256(key: bytes, data: bytes) -> bytes:
+    return hmac.new(key, data, hashlib.sha256).digest()
+
+
+def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
+    out, counter = b"", 0
+    while len(out) < length:
+        out += hmac_sha256(key, nonce + counter.to_bytes(8, "little"))
+        counter += 1
+    return out[:length]
+
+
+def seal_to(public_key: bytes, plaintext: bytes) -> str:
+    if len(public_key) != 32:
+        raise Fail("handoff public key must be 32 bytes")
+    eph_secret, eph_public = x25519_keypair()
+    shared = _x25519(eph_secret, public_key)
+    okm = _hkdf(shared, b"mealie-bot-token")
+    enc_key, mac_key = okm[:32], okm[32:]
+    nonce = secrets.token_bytes(16)
+    cipher = bytes(a ^ b for a, b in zip(plaintext, _keystream(enc_key, nonce, len(plaintext))))
+    tag = hmac_sha256(mac_key, eph_public + nonce + cipher)
+    return base64.b64encode(eph_public + nonce + cipher + tag).decode()
+
+
+def open_sealed(secret_key: bytes, blob: str) -> bytes:
+    raw = base64.b64decode(blob)
+    if len(raw) < 32 + 16 + 32:
+        raise Fail("sealed handoff is truncated")
+    eph_public, nonce, rest = raw[:32], raw[32:48], raw[48:]
+    cipher, tag = rest[:-32], rest[-32:]
+    shared = _x25519(secret_key, eph_public)
+    okm = _hkdf(shared, b"mealie-bot-token")
+    enc_key, mac_key = okm[:32], okm[32:]
+    expect = hmac_sha256(mac_key, eph_public + nonce + cipher)
+    if not hmac.compare_digest(tag, expect):
+        raise Fail("sealed handoff failed authentication")
+    return bytes(a ^ b for a, b in zip(cipher, _keystream(enc_key, nonce, len(cipher))))
+
+
+PUBKEY_RE = re.compile(r"^(rotate:)?([0-9a-f]{64})$")
+
+
 # ---------------------------------------------------------------- http
 
 def _check_url(url: str) -> None:
@@ -416,6 +580,25 @@ def http_json(method: str, url: str, *, token: str = "", body: dict | None = Non
         status, raw = exc.code, exc.read()
     except urllib.error.URLError as exc:
         raise Fail(f"{method} {urllib.parse.urlparse(url).netloc}{urllib.parse.urlparse(url).path}: {exc.reason}") from exc
+    try:
+        return status, json.loads(raw) if raw else None
+    except ValueError:
+        return status, None
+
+
+def http_form(url: str, fields: dict[str, str], timeout: int = 20) -> tuple[int, dict | list | None]:
+    _check_url(url)
+    data = urllib.parse.urlencode(fields).encode()
+    req = urllib.request.Request(url, data=data, method="POST",
+                                 headers={"Accept": "application/json",
+                                          "Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status, raw = resp.status, resp.read()
+    except urllib.error.HTTPError as exc:
+        status, raw = exc.code, exc.read()
+    except urllib.error.URLError as exc:
+        raise Fail(f"POST {urllib.parse.urlparse(url).netloc}{urllib.parse.urlparse(url).path}: {exc.reason}") from exc
     try:
         return status, json.loads(raw) if raw else None
     except ValueError:
@@ -457,6 +640,9 @@ def oidc_file(ctx: Ctx, app: dict) -> pathlib.Path:
 
 
 def bot_file(ctx: Ctx, app: dict) -> pathlib.Path:
+    token_file = app["bot"].get("token_file")
+    if token_file:
+        return ctx.secrets_root / str(token_file)
     return ctx.secrets_root / "service-onboarding" / app["bot"]["store"] / "bot.env"
 
 
@@ -755,7 +941,230 @@ class HomeboxHost:
         return 0 if state == "present" else 1
 
 
-HOST_ADAPTERS: dict[str, Callable] = {"homebox": HomeboxHost}
+MEALIE_CONTAINER_SCRIPT = r'''
+import json, os, sys
+from sqlalchemy import select
+from mealie.core.security import hash_password
+from mealie.db.db_setup import session_context
+from mealie.db.models.group import Group
+from mealie.db.models.household import Household
+from mealie.db.models.users import LongLiveToken, User
+from mealie.repos.all_repositories import get_repositories
+
+req = json.loads(sys.stdin.read() or "{}")
+action = req.get("action")
+email = (req.get("email") or "").lower()
+username = req.get("username") or ""
+group_name = req.get("group") or ""
+household_name = req.get("household") or ""
+token_name = req.get("token_name") or "service-onboarding"
+
+def flags(user):
+    return {
+        "admin": bool(user.admin),
+        "canInvite": bool(user.can_invite),
+        "canManage": bool(user.can_manage),
+        "canManageHousehold": bool(user.can_manage_household),
+        "canOrganize": bool(user.can_organize),
+        "group": user.group.name if user.group else "",
+        "household": user.household.name if user.household else "",
+    }
+
+with session_context() as session:
+    groups = sorted({g.name for g in session.execute(select(Group)).scalars()})
+    households = sorted({
+        h.name for h in session.execute(select(Household)).scalars()
+        if h.group and h.group.name == group_name
+    })
+    user = session.execute(select(User).where(User.email == email)).scalars().one_or_none()
+    if user is None and username:
+        user = session.execute(select(User).where(User.username == username)).scalars().one_or_none()
+    tokens = []
+    if user is not None:
+        tokens = [t.name for t in session.execute(
+            select(LongLiveToken).where(LongLiveToken.user_id == user.id)).scalars()]
+    out = {
+        "groups": groups,
+        "households": households,
+        "group_ok": group_name in groups,
+        "household_ok": household_name in households,
+        "user": "present" if user is not None else "absent",
+        "flags": flags(user) if user is not None else None,
+        "token_named": token_name in tokens,
+    }
+    if action == "inspect":
+        print(json.dumps(out))
+        raise SystemExit(0)
+    if not out["group_ok"] or not out["household_ok"]:
+        print(json.dumps({**out, "result": "missing-home"}))
+        raise SystemExit(1)
+    repos = get_repositories(session, group_id=None, household_id=None)
+    if action == "ensure-user":
+        password = req.get("password") or ""
+        if len(password) < 8:
+            print(json.dumps({**out, "result": "bad-password"}))
+            raise SystemExit(1)
+        if user is None:
+            repos.users.create({
+                "username": username,
+                "full_name": req.get("name") or username,
+                "email": email,
+                "password": hash_password(password),
+                "admin": False,
+                "group": group_name,
+                "household": household_name,
+                "can_invite": False,
+                "can_manage": False,
+                "can_manage_household": False,
+                "can_organize": True,
+            })
+            print(json.dumps({**out, "result": "created", "user": "present"}))
+            raise SystemExit(0)
+        current = flags(user)
+        if current["group"] != group_name or current["household"] != household_name:
+            print(json.dumps({**out, "result": "wrong-home"}))
+            raise SystemExit(1)
+        user.admin = False
+        user.can_invite = False
+        user.can_manage = False
+        user.can_manage_household = False
+        user.can_organize = True
+        if req.get("rotate"):
+            repos.users.update_password(user.id, hash_password(password))
+            for token in list(session.execute(
+                    select(LongLiveToken).where(LongLiveToken.user_id == user.id,
+                                                LongLiveToken.name == token_name)).scalars()):
+                session.delete(token)
+            session.commit()
+            print(json.dumps({**out, "result": "rotated", "user": "present"}))
+            raise SystemExit(0)
+        session.commit()
+        print(json.dumps({**out, "result": "present", "user": "present"}))
+        raise SystemExit(0)
+    print(json.dumps({**out, "result": "unknown-action"}))
+    raise SystemExit(1)
+'''
+
+
+class MealieHost:
+    """Host-side Mealie steps on the Mac mini loopback and the mealie container.
+
+    User creation uses Mealie's own repository code inside the container, so the
+    job never needs the owner's password. The bot then signs in on
+    http://127.0.0.1:9925 and mints its own API token. The token leaves the host
+    only as a blob sealed to the box public key.
+    """
+
+    def __init__(self, service_dir: pathlib.Path, app: dict, env: dict):
+        self.dir, self.app, self.env = service_dir, app, env
+        self.cfg = app["bot"]
+        self.base = (env.get("MEALIE_HOST_URL") or MEALIE_LOOPBACK).rstrip("/")
+        self.container = env.get("MEALIE_CONTAINER", app["service"])
+
+    def mealie(self, payload: dict) -> dict:
+        proc = subprocess.run(
+            ["docker", "exec", "-i", self.container, "python", "-c", MEALIE_CONTAINER_SCRIPT],
+            input=json.dumps(payload), capture_output=True, text=True,
+            env={**os.environ, **self.env})
+        line = next((row for row in proc.stdout.splitlines() if row.startswith("{")), "")
+        if not line:
+            emit(event="mealie-container", result="error", detail="container script returned no JSON")
+            raise Fail("mealie container script returned no JSON")
+        return json.loads(line)
+
+    def inspect(self) -> dict:
+        return self.mealie({
+            "action": "inspect",
+            "email": self.cfg["email"],
+            "username": self.cfg["username"],
+            "group": self.cfg["group"],
+            "household": self.cfg["household"],
+            "token_name": MEALIE_TOKEN_NAME,
+        })
+
+    def owner_check(self) -> int:
+        state = self.inspect()
+        if state.get("group_ok") and state.get("household_ok"):
+            emit(event="owner-identity", result="match", group=self.cfg["group"],
+                 household=self.cfg["household"])
+            return 0
+        emit(event="owner-identity", result="mismatch",
+             group_ok=bool(state.get("group_ok")), household_ok=bool(state.get("household_ok")),
+             groups=state.get("groups"), households=state.get("households"))
+        return 1
+
+    def login(self, password: str) -> str:
+        status, body = http_form(self.base + "/api/auth/token",
+                                 {"username": self.cfg["email"], "password": password})
+        if status == 200 and isinstance(body, dict) and body.get("access_token"):
+            return str(body["access_token"])
+        return ""
+
+    def mint(self, session: str) -> str:
+        status, body = http_json("POST", self.base + "/api/users/api-tokens", token=session,
+                                 body={"name": MEALIE_TOKEN_NAME})
+        if status != 201 or not isinstance(body, dict) or not body.get("token"):
+            raise Fail(f"API token creation returned {status}")
+        return str(body["token"])
+
+    def bot_invite(self, token_hash: str, bot_email: str) -> int:
+        match = PUBKEY_RE.match(token_hash or "")
+        if not match:
+            emit(event="bot-invite", result="bad-handoff-key")
+            return 1
+        rotate = bool(match.group(1))
+        public_key = bytes.fromhex(match.group(2))
+        state = self.inspect()
+        if not state.get("group_ok") or not state.get("household_ok"):
+            emit(event="bot-invite", result="missing-home",
+                 groups=state.get("groups"), households=state.get("households"))
+            return 1
+        if state.get("user") == "present" and not rotate:
+            flags = state.get("flags") or {}
+            if flags.get("group") != self.cfg["group"] or flags.get("household") != self.cfg["household"]:
+                emit(event="bot-invite", result="bot-wrong-group")
+                return 1
+            emit(event="bot-invite", result="bot-present", token_named=bool(state.get("token_named")))
+            return 0
+        password = secrets.token_urlsafe(32)
+        created = self.mealie({
+            "action": "ensure-user",
+            "email": bot_email,
+            "username": self.cfg["username"],
+            "name": self.cfg["name"],
+            "group": self.cfg["group"],
+            "household": self.cfg["household"],
+            "password": password,
+            "rotate": rotate,
+            "token_name": MEALIE_TOKEN_NAME,
+        })
+        if created.get("result") not in ("created", "rotated"):
+            emit(event="bot-invite", result=created.get("result") or "error")
+            return 1
+        session = self.login(password)
+        if not session:
+            emit(event="bot-invite", result="login-failed")
+            return 1
+        token = self.mint(session)
+        emit(event="bot-invite", result="created" if created.get("result") == "created" else "rotated",
+             sealed=seal_to(public_key, token.encode()))
+        return 0
+
+    def bot_finish(self, token_hash: str, bot_email: str) -> int:
+        state = self.inspect()
+        flags = state.get("flags") or {}
+        wanted = {
+            "admin": False, "canInvite": False, "canManage": False,
+            "canManageHousehold": False, "canOrganize": True,
+            "group": self.cfg["group"], "household": self.cfg["household"],
+        }
+        ok = state.get("user") == "present" and flags == wanted
+        emit(event="bot-finish", result="present" if ok else "wrong-flags",
+             flags=flags if state.get("user") == "present" else None)
+        return 0 if ok else 1
+
+
+HOST_ADAPTERS: dict[str, Callable] = {"homebox": HomeboxHost, "mealie": MealieHost}
 HOST_ACTIONS = ("owner-check", "bot-invite", "bot-finish")
 
 
@@ -770,7 +1179,10 @@ def host_apply(repo: pathlib.Path, action: str, slug: str, token_hash: str, bot_
     if not bot:
         raise Fail(f"{slug} has no bot section")
     if action != "owner-check":
-        if not HEX64_RE.match(token_hash or ""):
+        if bot["kind"] == "mealie":
+            if not PUBKEY_RE.match(token_hash or ""):
+                raise Fail("handoff key must be 64 lowercase hex characters")
+        elif not HEX64_RE.match(token_hash or ""):
             raise Fail("token hash must be 64 lowercase hex characters")
         if not EMAIL_RE.match(bot_email or "") or bot_email.lower() != str(bot["email"]).lower():
             raise Fail("bot email must match the manifest")
@@ -982,34 +1394,103 @@ class HomeboxBot:
                                            f"invitation deleted; credential in {self.path}")
 
 
-ADAPTERS: dict[str, Callable] = {"homebox": HomeboxBot}
+class MealieBot:
+    """Dedicated non-admin Mealie user. The host job talks to loopback Mealie.
+
+    The box never calls the Access-protected public hostname. A stored token is
+    reused on rerun. Rotation happens only when --rotate-client-secret is set.
+    """
+
+    def __init__(self, ctx: Ctx, app: dict):
+        self.ctx, self.app, self.cfg = ctx, app, app["bot"]
+        self.path = bot_file(ctx, app)
+
+    def identity(self) -> bool:
+        ctx = self.ctx
+        if ctx.dry_run and not ctx.check_identity:
+            ctx.step("owner-identity", "would-check",
+                     f"read-only host job: confirm group {self.cfg['group']} and household {self.cfg['household']}")
+            return True
+        event = dispatch_host(ctx, self.app, "owner-check")[-1]
+        if event.get("result") == "match":
+            ctx.step("owner-identity", "ok",
+                     f"group {self.cfg['group']} and household {self.cfg['household']} exist")
+            return True
+        ctx.step("owner-identity", "blocked",
+                 f"live group or household does not match the manifest ({event.get('run', '')})")
+        return False
+
+    def run(self) -> None:
+        ctx, cfg = self.ctx, self.cfg
+        saved = read_secret_file(self.path, ctx.secrets_root)
+        if saved and not ctx.rotate:
+            if not self.identity():
+                return
+            return ctx.step("bot-account", "ok", f"{cfg['email']} token file present")
+        if not self.identity():
+            return
+        if ctx.dry_run:
+            action = "rotate" if ctx.rotate and saved else "create"
+            return ctx.step("bot-account", "would-create" if action == "create" else "would-update",
+                            f"host job {action}s {cfg['email']} on the Mac mini loopback and seals the API token")
+        secret, public = x25519_keypair()
+        handoff = ("rotate:" if ctx.rotate else "") + public.hex()
+        invite = dispatch_host(ctx, self.app, "bot-invite", token_hash=handoff, bot_email=cfg["email"])[-1]
+        result = invite.get("result")
+        if result == "bot-present":
+            raise Fail(f"{cfg['email']} already exists but the stored token is missing; "
+                       f"rerun with --rotate-client-secret or restore {self.path} ({invite['run']})")
+        if result not in ("created", "rotated") or not invite.get("sealed"):
+            raise Fail(f"host job refused to provision the bot: {result} ({invite['run']})")
+        token = open_sealed(secret, invite["sealed"]).decode()
+        write_secret_file(self.path, ctx.secrets_root, token)
+        finish = dispatch_host(ctx, self.app, "bot-finish", token_hash=public.hex(), bot_email=cfg["email"])[-1]
+        if finish.get("result") != "present":
+            raise Fail(f"bot flags are not the non-admin set ({finish.get('result')}); inspect in Mealie ({finish['run']})")
+        ctx.audit(action="app-onboard-bot-create", app=self.app["slug"], bot=cfg["email"], rotated=ctx.rotate)
+        ctx.step("bot-account", "updated" if result == "rotated" else "created",
+                 f"{cfg['email']} non-admin; token in {self.path}")
+
+
+ADAPTERS: dict[str, Callable] = {"homebox": HomeboxBot, "mealie": MealieBot}
 STEPS = ("blueprint", "client-credentials", "authentik-provider", "service-oidc", "owner-identity", "bot-account")
+
+
+def print_handoff(ctx: Ctx, app: dict) -> None:
+    print("handoff")
+    if app_auth(app) == AUTH_OIDC:
+        print(f"  oidc client   {oidc_file(ctx, app)}  (OIDC_CLIENT_ID, OIDC_CLIENT_SECRET; Actions secrets mirror it)")
+    if app.get("bot") and ctx.until in ("", "owner-identity", "bot-account"):
+        path = bot_file(ctx, app)
+        if app["bot"]["kind"] == "homebox":
+            print(f"  bot account   {path}  ({', '.join(HomeboxBot.ENV_KEYS[:4])})")
+            print(f"  use           set -a; . {path}; set +a   # then send $HOMEBOX_BOT_API_KEY as a Bearer token")
+        else:
+            print(f"  bot token     {path}")
+            print(f"  use           send the file contents as an Authorization Bearer token")
+    print("  values are never printed")
 
 
 def onboard(ctx: Ctx, app: dict, apps: list[dict]) -> int:
     def stop() -> bool:
         return ctx.until != "" and any(name == ctx.until for name, _, _ in ctx.steps)
 
-    for step in (lambda: step_blueprint(ctx, apps), lambda: step_credentials(ctx, app),
-                 lambda: step_idp(ctx, app), lambda: step_service_oidc(ctx, app)):
-        if stop():
-            break
-        step()
+    if app_auth(app) == AUTH_OIDC:
+        for step in (lambda: step_blueprint(ctx, apps), lambda: step_credentials(ctx, app),
+                     lambda: step_idp(ctx, app), lambda: step_service_oidc(ctx, app)):
+            if stop():
+                break
+            step()
     if app.get("bot") and not stop() and ctx.until in ("", "owner-identity", "bot-account"):
         adapter = ADAPTERS[app["bot"]["kind"]](ctx, app)
         if ctx.until == "owner-identity":
             adapter.identity()
         else:
             adapter.run()
-    width = max(len(name) for name, _, _ in ctx.steps)
+    width = max((len(name) for name, _, _ in ctx.steps), default=12)
     mode = "dry run, nothing changed" if ctx.dry_run else "applied"
     print(f"app onboard {app['slug']} ({mode})")
     for name, state, detail in ctx.steps:
         print(f"  {name:<{width}}  {state:<13}  {detail}")
-    print("handoff")
-    print(f"  oidc client   {oidc_file(ctx, app)}  (OIDC_CLIENT_ID, OIDC_CLIENT_SECRET; Actions secrets mirror it)")
-    if app.get("bot") and ctx.until in ("", "owner-identity", "bot-account"):
-        print(f"  bot account   {bot_file(ctx, app)}  ({', '.join(HomeboxBot.ENV_KEYS[:4])})")
-        print(f"  use           set -a; . {bot_file(ctx, app)}; set +a   # then send $HOMEBOX_BOT_API_KEY as a Bearer token")
-    print("  values are never printed")
+    print_handoff(ctx, app)
     return 1 if any(state == "blocked" for _, state, _ in ctx.steps) else 0

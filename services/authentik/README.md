@@ -115,14 +115,18 @@ native OIDC.
 ## Onboarding a service
 
 `scripts/authentik-sa app` is the one repeatable path for putting a service
-behind Authentik OIDC and giving it a bot account. The manifest is
-`oidc-apps.yaml`; it holds names, URLs and variable names, no values.
+behind Authentik OIDC and giving it a bot account. Services that keep their
+own login, such as Mealie, use `auth: bot-only` and skip the blueprint, OIDC,
+and `route_auth` steps. The manifest is `oidc-apps.yaml`; it holds names, URLs
+and variable names, no values.
 
 ```bash
 scripts/authentik-sa app render            # write blueprints/70-oidc-apps.yaml
 scripts/authentik-sa app check             # drift + service contract (CI runs this)
 scripts/authentik-sa app onboard homebox --dry-run
 scripts/authentik-sa app onboard homebox   # idempotent; safe to rerun
+scripts/authentik-sa app onboard mealie --dry-run
+scripts/authentik-sa app onboard mealie
 ```
 
 What each piece owns:
@@ -171,6 +175,15 @@ What each piece owns:
      the bot is a member of the owner's group. The token plaintext never leaves
      the box. Rolling back: delete the bot user and its key in Homebox, or
      restore the backup with the container stopped.
+     For Mealie, `auth: bot-only` skips steps 1 to 4. The host job confirms
+     group `Home` and household `Family` on the live instance, creates a
+     non-admin user through Mealie's own repository code in the `mealie`
+     container, signs in on `http://127.0.0.1:9925`, and mints the token with
+     `POST /api/users/api-tokens`. The token returns to the box sealed to a
+     one-time public key and is written to
+     `<secrets root>/mealie-chef-token` (700 dir, 600 file). A rerun reuses
+     that file. `--rotate-client-secret` mints a replacement. The public
+     Access hostname is not used, and Joe's owner password is not used.
 - `--dry-run` is read-only: `gh secret list`, discovery, status and a login
   with the stored credential, never a write. `--until <step>` stops after a step (before
   the host jobs: `--until client-credentials`); `--check-owner-identity` also dispatches the
@@ -178,12 +191,14 @@ What each piece owns:
 - Output is the handoff: file paths and key names, never a value. Every change
   is recorded in the audit log without values.
 
-To onboard another service: add an entry to `oidc-apps.yaml`, declare the
+To onboard another OIDC service: add an entry to `oidc-apps.yaml`, declare the
 client id and secret in the service's `ops.yaml` and `service-secrets.yaml`
 (and Authentik's), set `route_auth: authentik_oidc`, run `app render` and
 `scripts/generate-service-secret-workflow-env`, add an adapter if the service
 needs a bot account, then `app onboard <slug> --dry-run` followed by the real
-run. Improve the tool in place rather than working around it.
+run. A bot-only service sets `auth: bot-only` and a bot adapter, and leaves
+its existing login and route alone. Improve the tool in place rather than
+working around it.
 
 ## Service accounts
 
