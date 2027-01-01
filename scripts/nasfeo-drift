@@ -151,6 +151,9 @@ def http_status(url: str, timeout: float | None = None) -> int | None:
 
 
 def dsm_status_for(host: str, port: int) -> int | None:
+    override = os.environ.get("NASFEO_DRIFT_DSM_URL", "").strip()
+    if override:
+        return http_status(override)
     status = http_status(f"http://{host}:{port}/")
     if status is not None:
         return status
@@ -158,6 +161,9 @@ def dsm_status_for(host: str, port: int) -> int | None:
 
 
 def pick_base(short: str, tailnet_name: str, lan: str, port: int) -> tuple[str, str, int | None]:
+    override = os.environ.get("NASFEO_DRIFT_DSM_URL", "").strip()
+    if override:
+        return "override", override, http_status(override)
     candidates = [
         ("tailnet-name", short),
         ("tailnet-fqdn", tailnet_name),
@@ -554,10 +560,14 @@ def live_checks(
                 f"test -d {volume} && test -w {volume} && echo writable",
             )
         else:
+            probe = (
+                f"{volume}/.nasfeo-drift-write."
+                f"{os.getpid()}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')}"
+            )
             code, text = remote(
                 ssh_host,
                 ssh_user,
-                f"test -d {volume} && test -w {volume} && probe={volume}/.nasfeo-drift-write && "
+                f"test -d {volume} && test -w {volume} && probe={probe} && "
                 f"touch \"$probe\" && rm -f \"$probe\" && echo writable",
             )
         report.checks.append(
@@ -856,16 +866,28 @@ def maintenance_state(spec: dict[str, Any], ssh_host: str = "", ssh_user: str = 
         return "off"
     if not ssh_host:
         return "unknown"
+    parent = str(Path(nas_file).parent)
     code, text = remote(
         ssh_host,
         ssh_user,
-        f"if [ -e {nas_file} ]; then echo present; else echo absent; fi",
+        "parent="
+        + parent
+        + "; file="
+        + nas_file
+        + "; "
+        "if [ ! -e \"$parent\" ]; then echo absent; "
+        "elif [ ! -d \"$parent\" ] || [ ! -r \"$parent\" ] || [ ! -x \"$parent\" ]; then echo unknown; "
+        "elif [ -e \"$file\" ]; then echo present; "
+        "else echo absent; fi",
     )
     if code != 0:
         return "unknown"
-    if "present" in text.split():
+    tokens = text.split()
+    if "unknown" in tokens:
+        return "unknown"
+    if "present" in tokens:
         return "on"
-    if "absent" in text.split():
+    if "absent" in tokens:
         return "off"
     return "unknown"
 
@@ -985,10 +1007,10 @@ def remediate_live(
                 gh_token,
                 {"ref": "main", "inputs": {"host": "nasfeo", "service": service}},
             )
+            entry["attempts"] = int(entry.get("attempts") or 0) + 1
             if status in {200, 204}:
                 state.setdefault("dispatch", {})[service] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
                 dispatched = True
-                entry["attempts"] = int(entry.get("attempts") or 0) + 1
             actions.append(f"redeploy-container {service} dispatch_status={status}")
         elif action == "disable-key-expiry":
             status, body = request_json("GET", f"{tailscale_api()}/tailnet/-/devices", token_ts)
@@ -1037,20 +1059,74 @@ def notify_joe(spec: dict[str, Any], message: str, dry_run: bool) -> tuple[str, 
     return f"notify status={status}", delivered
 
 
-def maybe_notify(spec: dict[str, Any], state: dict[str, Any], message: str, dry_run: bool) -> None:
-    notice = state.setdefault("notice", {"delivered": False, "incident": ""})
-    incident = str(state.get("incident") or "open")
-    if notice.get("delivered") and notice.get("incident") == incident:
-        print("notify skipped: already delivered for this incident")
+def check_entry(state: dict[str, Any], name: str) -> dict[str, Any]:
+    checks_state = state.setdefault("checks", {})
+    entry = checks_state.setdefault(
+        name, {"attempts": 0, "consecutive": 0, "notified": False}
+    )
+    entry.setdefault("attempts", 0)
+    entry.setdefault("consecutive", 0)
+    entry.setdefault("notified", False)
+    return entry
+
+
+def reset_recovered_checks(report: Report, state: dict[str, Any]) -> None:
+    failed_names = {check.name for check in report.failed}
+    for name, entry in (state.get("checks") or {}).items():
+        if name not in failed_names:
+            entry["consecutive"] = 0
+            entry["attempts"] = 0
+            entry["notified"] = False
+
+
+def update_check_streaks(report: Report, state: dict[str, Any]) -> None:
+    failed_names = {check.name for check in report.failed}
+    checks_state = state.setdefault("checks", {})
+    for name, entry in list(checks_state.items()):
+        if name not in failed_names:
+            entry["consecutive"] = 0
+            entry["attempts"] = 0
+            entry["notified"] = False
+    for check in report.failed:
+        entry = check_entry(state, check.name)
+        entry["consecutive"] = int(entry.get("consecutive") or 0) + 1
+
+
+def checks_past_threshold(report: Report, state: dict[str, Any], threshold: int) -> list[Check]:
+    ready: list[Check] = []
+    for check in report.failed:
+        consecutive = int(check_entry(state, check.name).get("consecutive") or 0)
+        if consecutive >= threshold:
+            ready.append(check)
+    return ready
+
+
+def pending_notice_checks(report: Report, state: dict[str, Any], threshold: int) -> list[Check]:
+    pending: list[Check] = []
+    for check in checks_past_threshold(report, state, threshold):
+        if not check_entry(state, check.name).get("notified"):
+            pending.append(check)
+    return pending
+
+
+def maybe_notify(
+    spec: dict[str, Any],
+    state: dict[str, Any],
+    report: Report,
+    threshold: int,
+    message: str,
+    dry_run: bool,
+) -> None:
+    pending = pending_notice_checks(report, state, threshold)
+    if not pending:
+        print("notify skipped: already delivered for these checks")
         return
-    text, delivered = notify_joe(spec, message, dry_run)
+    names = ", ".join(check.name for check in pending)
+    text, delivered = notify_joe(spec, f"{message}: {names}", dry_run)
     print(text)
     if delivered:
-        notice["delivered"] = True
-        notice["incident"] = incident
-    else:
-        notice["delivered"] = False
-        notice["incident"] = incident
+        for check in pending:
+            check_entry(state, check.name)["notified"] = True
 
 
 def print_report(report: Report) -> None:
@@ -1111,6 +1187,7 @@ def main() -> int:
         persist(empty_state() | {"updated_at": now})
         return 0
 
+    update_check_streaks(report, state)
     consecutive = int(state.get("consecutive_failures") or 0) + 1
     state["consecutive_failures"] = consecutive
     state["updated_at"] = now
@@ -1118,9 +1195,10 @@ def main() -> int:
         state["incident"] = now
     threshold = int(spec.get("consecutive_failures_before_remediation") or 2)
     cap = int(spec.get("max_remediation_attempts") or 3)
+    ready = checks_past_threshold(report, state, threshold)
 
-    if consecutive < threshold:
-        print(f"remediation deferred: consecutive failures {consecutive} < {threshold}")
+    if not ready:
+        print(f"remediation deferred: no check has failed {threshold} consecutive runs")
         persist(state)
         return 1
 
@@ -1138,6 +1216,14 @@ def main() -> int:
         return 1
     if maint == "unknown":
         print("remediation skipped: maintenance state could not be read")
+        maybe_notify(
+            spec,
+            state,
+            report,
+            threshold,
+            "nasfeo drift remains and remediation could not run",
+            args.dry_run,
+        )
         persist(state)
         return 1
 
@@ -1148,20 +1234,47 @@ def main() -> int:
         return 1
     if deploy_state is None and args.fixture is None:
         print("remediation skipped: Deploy workflow state could not be read")
+        maybe_notify(
+            spec,
+            state,
+            report,
+            threshold,
+            "nasfeo drift remains and Deploy state could not be read",
+            args.dry_run,
+        )
         persist(state)
         return 1
 
-    if incident_stuck(report, state, cap) and int(state.get("rounds") or 0) >= cap:
-        print("remediation stopped: per-check attempts reached the cap")
-        maybe_notify(spec, state, "nasfeo drift remains after remediation attempts", args.dry_run)
-        persist(state)
-        return 1
+    ready_report = Report(
+        checks=ready,
+        path_used=report.path_used,
+        skipped_reason=report.skipped_reason,
+        runner_online=report.runner_online,
+    )
+    if incident_stuck(ready_report, state, cap) and all(
+        int(check_entry(state, check.name).get("attempts") or 0) >= cap
+        for check in ready
+        if check.remediate
+    ):
+        remediable_ready = [check for check in ready if check.remediate]
+        if remediable_ready or int(state.get("rounds") or 0) >= cap:
+            print("remediation stopped: per-check attempts reached the cap")
+            maybe_notify(
+                spec,
+                state,
+                report,
+                threshold,
+                "nasfeo drift remains after remediation attempts",
+                args.dry_run,
+            )
+            persist(state)
+            return 1
 
     state["rounds"] = int(state.get("rounds") or 0) + 1
     if args.fixture is not None:
         actions = [
             f"dry-run skip {check.remediate} for {check.name}"
-            for check in report.failed
+            for check in ready
             if check.remediate
         ]
         if args.dry_run:
@@ -1170,15 +1283,23 @@ def main() -> int:
             print("dry-run: remediation not applied")
         else:
             print("fixture mode: remediation recorded, host unchanged")
-            checks_state = state.setdefault("checks", {})
-            for check in report.failed:
+            for check in ready:
                 if not check.remediate:
                     continue
-                entry = checks_state.setdefault(check.name, {"attempts": 0})
+                entry = check_entry(state, check.name)
                 if int(entry.get("attempts") or 0) < cap:
                     entry["attempts"] = int(entry.get("attempts") or 0) + 1
+            if incident_stuck(ready_report, state, cap):
+                maybe_notify(
+                    spec,
+                    state,
+                    report,
+                    threshold,
+                    "nasfeo drift remains after remediation attempts",
+                    args.dry_run,
+                )
     else:
-        actions = remediate_live(spec, host_doc, report, ssh_user, args.dry_run, state, cap)
+        actions = remediate_live(spec, host_doc, ready_report, ssh_user, args.dry_run, state, cap)
         for line in actions:
             print(line)
         if not args.dry_run:
@@ -1188,10 +1309,21 @@ def main() -> int:
             print_report(report)
             if not report.failed:
                 state = empty_state() | {"updated_at": now}
-            elif incident_stuck(report, state, cap) and int(state.get("rounds") or 0) >= cap:
-                maybe_notify(spec, state, "nasfeo drift remediation failed", False)
-            elif report.failed:
-                print("remediation did not restore desired state")
+            else:
+                reset_recovered_checks(report, state)
+                ready_after = checks_past_threshold(report, state, threshold)
+                stuck_report = Report(checks=ready_after, runner_online=report.runner_online)
+                if incident_stuck(stuck_report, state, cap):
+                    maybe_notify(
+                        spec,
+                        state,
+                        report,
+                        threshold,
+                        "nasfeo drift remediation failed",
+                        False,
+                    )
+                elif report.failed:
+                    print("remediation did not restore desired state")
 
     persist(state)
     return 0 if not report.failed else 1

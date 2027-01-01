@@ -68,6 +68,7 @@ class MockState:
         self.notify_status = 200
         self.notify_calls = 0
         self.dispatch_calls = 0
+        self.dsm_status = 200
         self.last_seen = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -90,6 +91,9 @@ def start_mock(state: MockState) -> tuple[ThreadingHTTPServer, str]:
             self.wfile.write(raw)
 
         def do_GET(self) -> None:  # noqa: N802
+            if self.path.startswith("/dsm"):
+                self._send(state.dsm_status, {"ok": state.dsm_status == 200})
+                return
             if self.path.startswith("/repos/feocco/homelab-config/actions/runners"):
                 if state.runners_status != 200:
                     self._send(state.runners_status, {"message": "denied"})
@@ -251,6 +255,7 @@ def live_env(base: str, ssh: Path, home: Path, extra: dict[str, str] | None = No
         "NASFEO_DRIFT_GITHUB_API": base,
         "NASFEO_DRIFT_TAILSCALE_API": base,
         "NASFEO_DRIFT_SSH": str(ssh),
+        "NASFEO_DRIFT_DSM_URL": f"{base}/dsm",
         "NASFEO_DRIFT_HTTP_TIMEOUT": "0.2",
         "NASFEO_DRIFT_MAINTENANCE_FILE": str(home / "no-maintenance"),
     }
@@ -330,7 +335,7 @@ with tempfile.TemporaryDirectory() as tmp:
     first = run(["--fixture", str(FAILED), "--state-dir", str(state)])
     if first.returncode != 1:
         fail(f"first failed run should exit 1:\n{first.stdout}{first.stderr}")
-    if "consecutive failures 1 < 2" not in first.stdout:
+    if "no check has failed 2 consecutive runs" not in first.stdout:
         fail(f"first failure must defer remediation:\n{first.stdout}")
     saved = json.loads((state / "state.json").read_text(encoding="utf-8"))
     if saved.get("consecutive_failures") != 1:
@@ -478,8 +483,53 @@ try:
         again = run(["--state-dir", str(notice_state)], env=env)
         if mock_state.notify_calls != 3:
             fail(f"successful notice must not repeat:\n{again.stdout} calls={mock_state.notify_calls}")
-        if "already delivered for this incident" not in again.stdout:
+        if "already delivered for these checks" not in again.stdout:
             fail(f"second notice after delivery must be skipped:\n{again.stdout}")
+
+        # A new failure after earlier checks used up their attempts gets its own notice.
+        scenario["stopped_packages"] = ["Tailscale", "Docker", "Git"]
+        write_fake_ssh(ssh, log_path, scenario)
+        Path(str(ssh) + ".log").write_text("", encoding="utf-8")
+        first_new = run(["--state-dir", str(notice_state)], env=env)
+        ssh_log = Path(str(ssh) + ".log").read_text(encoding="utf-8")
+        if "synopkg start Git" in ssh_log:
+            fail(f"new failure must not remediate on its first run:\n{first_new.stdout}{ssh_log}")
+        for _ in range(4):
+            run(["--state-dir", str(notice_state)], env=env)
+        saved = json.loads((notice_state / "state.json").read_text(encoding="utf-8"))
+        if (saved.get("checks") or {}).get("package:Git", {}).get("attempts") != 3:
+            fail(f"Git attempts should cap at 3 after its own delay: {saved}")
+        if mock_state.notify_calls != 4:
+            fail(
+                "new failure must send its own notice after earlier checks were notified, "
+                f"got {mock_state.notify_calls}"
+            )
+
+        # NAS unreachable: skip remediation, send exactly one notice.
+        mock_state.dsm_status = 503
+        mock_state.notify_calls = 0
+        mock_state.notify_status = 200
+        down_ssh = home / "down-ssh"
+        down_ssh.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        down_ssh.chmod(down_ssh.stat().st_mode | stat.S_IEXEC)
+        down_state = home / "down-state"
+        down_state.mkdir()
+        down_env = live_env(base, down_ssh, home)
+        first_down = run(["--state-dir", str(down_state)], env=down_env)
+        if mock_state.notify_calls:
+            fail(f"first NAS-down run must not notify yet:\n{first_down.stdout}")
+        second_down = run(["--state-dir", str(down_state)], env=down_env)
+        if "maintenance state could not be read" not in second_down.stdout:
+            fail(f"NAS-down run must skip remediation:\n{second_down.stdout}")
+        if mock_state.notify_calls != 1:
+            fail(
+                "unreachable NAS must send exactly one notice after the threshold, "
+                f"got {mock_state.notify_calls}:\n{second_down.stdout}"
+            )
+        for _ in range(6):
+            run(["--state-dir", str(down_state)], env=down_env)
+        if mock_state.notify_calls != 1:
+            fail(f"NAS-down notices must stay at one, got {mock_state.notify_calls}")
 finally:
     server.shutdown()
 

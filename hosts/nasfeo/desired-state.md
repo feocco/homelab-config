@@ -74,14 +74,18 @@ offline, because that job runs on the nasfeo runner.
 
 ## Remediation
 
-Remediation starts only after 2 consecutive failed runs. Each check may
-try at most 3 times. The checker skips remediation when:
+Each check remediates only after that check has failed 2 consecutive
+runs. A new failure during an open incident waits for its own two runs.
+Each check may try at most 3 times. The checker skips remediation when:
 
 - a maintenance file exists
 - the maintenance state cannot be read
 - a Deploy workflow run is in progress
 - the Deploy workflow state cannot be read
 - `--dry-run` is set
+
+When maintenance or Deploy state cannot be read, the checker still sends
+the once-per-check notice after that check's threshold.
 
 Allowed actions:
 
@@ -102,9 +106,11 @@ Forbidden actions:
 - install missing packages
 
 Joe is notified through homelab-functions `notify_joe` with
-`source_bot` set to `Engineer Bot` only when remediation fails. The
-checker sends that notice once per incident, and retries only when
-delivery failed.
+`source_bot` set to `Engineer Bot` when remediation fails, or when
+remediation cannot run because maintenance or Deploy state is unreadable.
+The checker sends one notice for the checks that are due, tracks delivery
+per check, and retries only when delivery failed. A later, different
+failure gets its own notice.
 
 ## Pause the checker
 
