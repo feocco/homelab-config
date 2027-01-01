@@ -3,7 +3,7 @@ kind: multi-container
 host: macmini
 source_repo: feocco/homelab-config
 images:
-  - ghcr.io/mealie-recipes/mealie:v3.19.0
+  - ghcr.io/mealie-recipes/mealie:v3.33.0@sha256:43e341f29ce3929e90ba3492e6f72046793bb18833d81138b0b0149903882392
   - postgres:17
   - cloudflare/cloudflared:2026.10.4
 public_image: true
