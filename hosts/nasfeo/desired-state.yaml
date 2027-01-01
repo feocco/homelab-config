@@ -1,0 +1,85 @@
+# Desired state for nasfeo (Synology DS718+ on DSM 6.2.4).
+# scripts/nasfeo-drift reads this file. Addresses come from
+# hosts/nasfeo/services.yaml so this spec does not repeat them.
+#
+# The checker runs on the Mac mini runner. It reaches the NAS over the
+# tailnet name first, then the LAN address. A missing required secret
+# stops the run and names the secret.
+
+host: nasfeo
+dsm_port: 5000
+dsm_expect_status: 200
+volume_path: /volume1
+photo_share: /volume1/photo
+package_trust: synology-only
+consecutive_failures_before_remediation: 2
+max_remediation_attempts: 3
+# Leave the SSH user empty so the Mac mini runner's existing SSH config
+# supplies it. Set NASFEO_SSH_USER on that runner only if needed.
+ssh_user_env: NASFEO_SSH_USER
+ssh_user_default: ""
+
+packages:
+  - id: Tailscale
+    name: Tailscale
+  - id: Docker
+    name: Docker
+  - id: Git
+    name: Git
+  - id: CodecPack
+    name: CodecPack
+  - id: Node.js
+    name: Node.js
+    match: prefix
+  - id: PHP7.4
+    name: PHP 7.4
+  - id: SynologyApplicationService
+    name: Synology Application Service
+  - id: PhotoStation
+    name: Photo Station
+  - id: Moments
+    name: Moments
+
+tailnet:
+  hostname: nasfeo
+  online: true
+  key_expiry_disabled: true
+
+runner:
+  name: nasfeo-homelab
+  container: github-runner-homelab
+  labels:
+    - self-hosted
+    - nasfeo
+    - docker
+    - homelab
+
+# Enabled services from hosts/nasfeo/services.yaml, plus the GitHub runner
+# container, which is not in that inventory.
+extra_containers:
+  - github-runner-homelab
+
+schedules:
+  - name: hl-snapshot hourly
+    kind: snapshot
+  - name: hl-runner-watchdog
+    kind: watchdog
+
+required_secrets:
+  - TAILSCALE_API_KEY
+  - HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN
+
+notify:
+  source_bot: Engineer Bot
+  group: nasfeo-drift
+  url_base: http://127.0.0.1:8091
+
+maintenance:
+  macmini_file_env: NASFEO_DRIFT_MAINTENANCE_FILE
+  nas_file: /volume1/docker/runner-watchdog/state/maintenance
+
+forbidden_actions:
+  - delete or overwrite data
+  - downgrade packages
+  - restore large datasets
+  - install missing packages
