@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import stat
@@ -203,6 +205,11 @@ if "synopkg status" in command:
     stopped = set(scenario.get("stopped_packages") or [])
     if package in stopped:
         out("not started\\n")
+    if scenario.get("synopkg_dsm624"):
+        sys.stdout.write(
+            "package status is stopped but unit is active ... Status: [310]\\n"
+        )
+        raise SystemExit(4)
     out("started\\n")
 if "pkg_source" in command:
     out("syno\\n")
@@ -276,7 +283,7 @@ def live_env(base: str, ssh: Path, home: Path, extra: dict[str, str] | None = No
 def healthy_scenario() -> dict[str, object]:
     tasks = """
 [1]
-name=hl-snapshot hourly
+name=hl-snapshot hourly (docker, home-assistant-backup)
 state=enabled
 
 [2]
@@ -329,10 +336,58 @@ if "TAILSCALE_API_KEY" not in text or "HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKE
     fail("workflow must name the existing repository secrets")
 if "persist-credentials: false" not in text:
     fail("workflow checkout must set persist-credentials: false")
-if "requirements-workflow-policy.txt" not in text:
-    fail("workflow must install PyYAML from the pinned requirements file")
+if "pip install" in text or "PyYAML" in text or "requirements-workflow-policy.txt" in text:
+    fail("workflow must not install PyYAML; the Mac mini runner has no PyYAML")
+if "break-system-packages" in text:
+    fail("workflow must not pass --break-system-packages")
 if "trap persist_state EXIT" not in text:
     fail("workflow must save drift state from an EXIT trap")
+
+loader = importlib.machinery.SourceFileLoader("nasfeo_drift", str(SCRIPT))
+spec_loader = importlib.util.spec_from_loader(loader.name, loader)
+if spec_loader is None:
+    fail("cannot load scripts/nasfeo-drift")
+drift = importlib.util.module_from_spec(spec_loader)
+sys.modules[loader.name] = drift
+loader.exec_module(drift)
+for path in (SPEC, REPO / "hosts" / "nasfeo" / "services.yaml"):
+    parsed = drift.load_yaml(path)
+    expected = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if parsed != expected:
+        fail(f"stdlib YAML reader drifted from PyYAML for {path}")
+
+dsm624 = (
+    "package status is stopped but unit is active ... Status: [310]\n"
+)
+if drift.parse_package_status(4, dsm624) != "running":
+    fail("DSM 6.2.4 synopkg status 310 must count as running")
+if drift.parse_package_status(4, "package status is stopped but unit is active\n") != "running":
+    fail("DSM 6.2.4 unit is active must count as running")
+if drift.parse_package_status(0, "not started\n") != "stopped":
+    fail("not started must still count as stopped")
+
+stdlib = subprocess.run(
+    [
+        sys.executable,
+        "-S",
+        str(SCRIPT),
+        "--fixture",
+        str(HEALTHY),
+        "--state-dir",
+        str(Path(tempfile.mkdtemp())),
+        "--dry-run",
+    ],
+    check=False,
+    text=True,
+    capture_output=True,
+)
+if stdlib.returncode != 0:
+    fail(
+        "checker must run on a stdlib-only interpreter:\n"
+        f"{stdlib.stdout}{stdlib.stderr}"
+    )
+if "PyYAML is required" in stdlib.stderr:
+    fail(f"stdlib-only run still asked for PyYAML:\n{stdlib.stderr}")
 
 with tempfile.TemporaryDirectory() as tmp:
     state = Path(tmp)
@@ -409,6 +464,45 @@ try:
         home = Path(tmp)
         ssh = home / "fake-ssh"
         log_path = home / "ssh.log"
+
+        # Blocker 1: runner down must not print container env.
+        mock_state.runners_status = 200
+        mock_state.runner_online = True
+        scenario = healthy_scenario()
+        scenario["synopkg_dsm624"] = True
+        write_fake_ssh(ssh, log_path, scenario)
+        dsm_state = home / "dsm624-state"
+        dsm_state.mkdir()
+        dsm_run = run(["--state-dir", str(dsm_state)], env=live_env(base, ssh, home))
+        if dsm_run.returncode != 0:
+            fail(f"DSM 6.2.4 synopkg status 310 must pass live package checks:\n{dsm_run.stdout}{dsm_run.stderr}")
+        if "FAIL package:" in dsm_run.stdout:
+            fail(f"DSM 6.2.4 running packages were treated as failed:\n{dsm_run.stdout}")
+        print("--- DSM 6.2.4 synopkg status 310 ---")
+        print(dsm_run.stdout)
+
+        short_name = healthy_scenario()
+        short_name["scheduled_tasks"] = """
+[1]
+name=hl-snapshot hourly
+state=enabled
+
+[2]
+name=hl-runner-watchdog
+state=enabled
+"""
+        write_fake_ssh(ssh, log_path, short_name)
+        short_state = home / "short-schedule-state"
+        short_state.mkdir()
+        short_run = run(["--state-dir", str(short_state)], env=live_env(base, ssh, home))
+        if short_run.returncode == 0:
+            fail(f"short schedule name must not match the DSM task:\n{short_run.stdout}")
+        if "schedule:hl-snapshot hourly (docker, home-assistant-backup)" not in short_run.stdout:
+            fail(f"missing exact schedule check name:\n{short_run.stdout}")
+        if "FAIL schedule:hl-snapshot hourly (docker, home-assistant-backup)" not in short_run.stdout:
+            fail(f"short DSM name must fail the exact schedule check:\n{short_run.stdout}")
+        print("--- short schedule name ---")
+        print(short_run.stdout)
 
         # Blocker 1: runner down must not print container env.
         mock_state.runners_status = 403

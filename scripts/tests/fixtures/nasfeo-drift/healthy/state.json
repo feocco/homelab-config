@@ -32,7 +32,7 @@
     "github-runner-homelab": {"running": true, "healthy": true, "present": true}
   },
   "schedules": {
-    "hl-snapshot hourly": true,
+    "hl-snapshot hourly (docker, home-assistant-backup)": true,
     "hl-runner-watchdog": true
   },
   "photo_count": 12
