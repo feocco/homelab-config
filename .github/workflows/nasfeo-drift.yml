@@ -59,6 +59,14 @@ jobs:
           fi
           exit "${missing}"
 
+      - name: Ensure PyYAML
+        run: |
+          set -euo pipefail
+          if python3 -c 'import yaml' 2>/dev/null; then
+            exit 0
+          fi
+          python3 -m pip install --require-hashes -r scripts/requirements-workflow-policy.txt
+
       - name: Check and remediate
         env:
           TAILSCALE_API_KEY: ${{ secrets.TAILSCALE_API_KEY }}
@@ -73,6 +81,12 @@ jobs:
           # Keep consecutive-failure state across runs on this runner.
           persist="${HOME}/nasfeo-drift"
           mkdir -p "${persist}"
+          persist_state() {
+            if [ -f "${NASFEO_DRIFT_STATE_DIR}/state.json" ]; then
+              cp "${NASFEO_DRIFT_STATE_DIR}/state.json" "${persist}/state.json"
+            fi
+          }
+          trap persist_state EXIT
           if [ -f "${persist}/state.json" ] && [ ! -f "${NASFEO_DRIFT_STATE_DIR}/state.json" ]; then
             cp "${persist}/state.json" "${NASFEO_DRIFT_STATE_DIR}/state.json"
           fi
@@ -91,7 +105,5 @@ jobs:
           ./scripts/nasfeo-drift "${args[@]}" | tee "${RUNNER_TEMP}/nasfeo-drift.log"
           status=${PIPESTATUS[0]}
           set -e
-          if [ -f "${NASFEO_DRIFT_STATE_DIR}/state.json" ]; then
-            cp "${NASFEO_DRIFT_STATE_DIR}/state.json" "${persist}/state.json"
-          fi
+          persist_state
           exit "${status}"

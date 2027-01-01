@@ -5,9 +5,13 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import yaml
@@ -18,6 +22,26 @@ SPEC = REPO / "hosts" / "nasfeo" / "desired-state.yaml"
 WORKFLOW = REPO / ".github" / "workflows" / "nasfeo-drift.yml"
 HEALTHY = REPO / "scripts" / "tests" / "fixtures" / "nasfeo-drift" / "healthy"
 FAILED = REPO / "scripts" / "tests" / "fixtures" / "nasfeo-drift" / "packages-stopped"
+
+PACKAGES = (
+    "Tailscale",
+    "Docker",
+    "Git",
+    "CodecPack",
+    "Node.js_v12",
+    "PHP7.4",
+    "SynologyApplicationService",
+    "PhotoStation",
+    "Moments",
+)
+CONTAINERS = (
+    "portainer",
+    "homelab-log-watcher",
+    "homelab-smoke-signal",
+    "tailnet-client-probe",
+    "homelab-backup-nas",
+    "github-runner-homelab",
+)
 
 
 def fail(message: str) -> None:
@@ -35,6 +59,225 @@ def run(args: list[str], env: dict[str, str] | None = None) -> subprocess.Comple
         capture_output=True,
         env=merged,
     )
+
+
+class MockState:
+    def __init__(self) -> None:
+        self.runners_status = 200
+        self.runner_online = True
+        self.notify_status = 200
+        self.notify_calls = 0
+        self.dispatch_calls = 0
+        self.last_seen = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def start_mock(state: MockState) -> tuple[ThreadingHTTPServer, str]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+        def _read(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+
+        def _send(self, code: int, payload: object) -> None:
+            raw = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.startswith("/repos/feocco/homelab-config/actions/runners"):
+                if state.runners_status != 200:
+                    self._send(state.runners_status, {"message": "denied"})
+                    return
+                status = "online" if state.runner_online else "offline"
+                self._send(
+                    200,
+                    {
+                        "runners": [
+                            {
+                                "name": "nasfeo-homelab",
+                                "status": status,
+                                "labels": [
+                                    {"name": "self-hosted"},
+                                    {"name": "nasfeo"},
+                                    {"name": "docker"},
+                                    {"name": "homelab"},
+                                ],
+                            }
+                        ]
+                    },
+                )
+                return
+            if "/actions/workflows/deploy.yml/runs" in self.path:
+                self._send(200, {"workflow_runs": []})
+                return
+            if self.path.startswith("/tailnet/-/devices"):
+                self._send(
+                    200,
+                    {
+                        "devices": [
+                            {
+                                "hostname": "nasfeo",
+                                "nodeId": "nTESTDEVICE",
+                                "connectedToControl": True,
+                                "lastSeen": state.last_seen,
+                                "keyExpiryDisabled": True,
+                            }
+                        ]
+                    },
+                )
+                return
+            self._send(404, {"message": "missing"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._read()
+            if self.path.endswith("/actions/workflows/deploy.yml/dispatches"):
+                state.dispatch_calls += 1
+                self._send(204, {})
+                return
+            if self.path.endswith("/v1/notify/joe"):
+                state.notify_calls += 1
+                self._send(state.notify_status, {"ok": state.notify_status < 300})
+                return
+            if "/device/" in self.path and self.path.endswith("/key"):
+                self._send(200, {})
+                return
+            self._send(404, {"message": "missing"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+    return server, f"http://{host}:{port}"
+
+
+def write_fake_ssh(path: Path, log_path: Path, scenario: dict[str, object]) -> None:
+    path.write_text(
+        """#!/usr/bin/env python3
+import json
+import sys
+from pathlib import Path
+
+scenario = json.loads(Path(sys.argv[0] + ".json").read_text())
+log_path = Path(sys.argv[0] + ".log")
+command = sys.argv[-1]
+with log_path.open("a", encoding="utf-8") as handle:
+    handle.write(command + "\\n")
+
+def out(text: str, code: int = 0) -> None:
+    sys.stdout.write(text)
+    raise SystemExit(code)
+
+if command.strip() == "printf ok":
+    out("ok")
+if "watchdog-maintenance" in command or "maintenance" in command and "echo present" in command:
+    out("absent\\n")
+if ".nasfeo-drift-write" in command:
+    out("writable\\n")
+if "test -d /volume1" in command and "writable" in command:
+    out("writable\\n")
+if command.strip() == "cat /proc/mdstat":
+    out("md2 : active raid1 sda3[0] sdb3[1]\\n      123 blocks [2/2] [UU]\\n")
+if "synopkg list" in command:
+    out("\\n".join(scenario["packages"]) + "\\n")
+if "synopkg status" in command:
+    package = command.strip().split()[-1]
+    stopped = set(scenario.get("stopped_packages") or [])
+    if package in stopped:
+        out("not started\\n")
+    out("started\\n")
+if "pkg_source" in command:
+    out("syno\\n")
+if command.startswith("docker inspect -f") and "State.Status" in command and "Health" in command:
+    name = command.strip().split()[-1]
+    missing = set(scenario.get("missing_containers") or [])
+    inspect_error = scenario.get("inspect_error") or {}
+    if name in inspect_error:
+        sys.stderr.write(str(inspect_error[name]) + "\\n")
+        raise SystemExit(1)
+    if name in missing:
+        sys.stderr.write(f"Error: No such object: {name}\\n")
+        raise SystemExit(1)
+    stopped = set(scenario.get("stopped_containers") or [])
+    status = "exited" if name in stopped else "running"
+    out(f"{status} none\\n")
+if "printenv LABELS" in command:
+    out("nasfeo,docker,homelab\\n")
+if "Config.Env" in command or "{{json .Config.Env}}" in command:
+    out("ACCESS_TOKEN=leaked-runner-token\\nLABELS=nasfeo,docker,homelab\\nREPO_URL=https://github.com/feocco/homelab-config\\n")
+if command.startswith("docker inspect -f") and "State.Status" in command and "Health" not in command:
+    name = command.strip().split()[-1]
+    stopped = set(scenario.get("stopped_containers") or [])
+    out(("exited" if name in stopped else "running") + "\\n")
+if command.strip() == "cat /usr/syno/etc/scheduled_tasks":
+    out(scenario["scheduled_tasks"])
+if "/volume1/photo" in command:
+    out("12\\n")
+if command.startswith("docker top "):
+    if scenario.get("docker_top_fail"):
+        sys.stderr.write("Cannot connect to the Docker daemon\\n")
+        raise SystemExit(1)
+    out("UID PID PPID C STIME TTY TIME CMD\\nroot 1 0 0 00:00 ? 00:00:00 ./Runner.Listener\\n")
+if command.startswith("docker restart "):
+    out("")
+if command.startswith("docker start "):
+    out("")
+if "synopkg start" in command:
+    out("")
+sys.stderr.write("unhandled fake ssh command: " + command + "\\n")
+raise SystemExit(1)
+""",
+        encoding="utf-8",
+    )
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    Path(str(path) + ".json").write_text(json.dumps(scenario), encoding="utf-8")
+    log_path.write_text("", encoding="utf-8")
+    Path(str(path) + ".log").write_text("", encoding="utf-8")
+
+
+def live_env(base: str, ssh: Path, home: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {
+        "HOME": str(home),
+        "TAILSCALE_API_KEY": "test-tailscale-key",
+        "HOMELAB_FUNCTIONS_TOKEN": "test-functions-token",
+        "HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN": "test-functions-token",
+        "GITHUB_TOKEN": "test-github-token",
+        "HOMELAB_FUNCTIONS_URL": base,
+        "NASFEO_DRIFT_GITHUB_API": base,
+        "NASFEO_DRIFT_TAILSCALE_API": base,
+        "NASFEO_DRIFT_SSH": str(ssh),
+        "NASFEO_DRIFT_HTTP_TIMEOUT": "0.2",
+        "NASFEO_DRIFT_MAINTENANCE_FILE": str(home / "no-maintenance"),
+    }
+    if extra:
+        env.update(extra)
+    return env
+
+
+def healthy_scenario() -> dict[str, object]:
+    tasks = """
+[1]
+name=hl-snapshot hourly
+state=enabled
+
+[2]
+name=hl-runner-watchdog
+state=enabled
+"""
+    return {
+        "packages": list(PACKAGES),
+        "stopped_packages": [],
+        "stopped_containers": [],
+        "missing_containers": [],
+        "inspect_error": {},
+        "docker_top_fail": False,
+        "scheduled_tasks": tasks,
+    }
 
 
 spec = yaml.safe_load(SPEC.read_text(encoding="utf-8"))
@@ -71,6 +314,10 @@ if "TAILSCALE_API_KEY" not in text or "HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKE
     fail("workflow must name the existing repository secrets")
 if "persist-credentials: false" not in text:
     fail("workflow checkout must set persist-credentials: false")
+if "requirements-workflow-policy.txt" not in text:
+    fail("workflow must install PyYAML from the pinned requirements file")
+if "trap persist_state EXIT" not in text:
+    fail("workflow must save drift state from an EXIT trap")
 
 with tempfile.TemporaryDirectory() as tmp:
     state = Path(tmp)
@@ -115,8 +362,19 @@ with tempfile.TemporaryDirectory() as tmp:
     if "fixture mode: remediation recorded, host unchanged" not in second.stdout:
         fail(f"second failure must enter remediation:\n{second.stdout}")
     saved = json.loads((state / "state.json").read_text(encoding="utf-8"))
-    if saved.get("attempts") != 1:
-        fail(f"state after second failure: {saved}")
+    checks = saved.get("checks") or {}
+    if checks.get("package:Tailscale", {}).get("attempts") != 1:
+        fail(f"Tailscale attempts after second failure: {saved}")
+    if checks.get("package:Docker", {}).get("attempts") != 1:
+        fail(f"Docker attempts after second failure: {saved}")
+    if "attempts" in saved:
+        fail(f"attempt counter must be per check, not global: {saved}")
+
+    third = run(["--fixture", str(FAILED), "--state-dir", str(state)])
+    saved = json.loads((state / "state.json").read_text(encoding="utf-8"))
+    checks = saved.get("checks") or {}
+    if checks.get("package:Tailscale", {}).get("attempts") != 2:
+        fail(f"per-check attempts must increment independently:\n{third.stdout}{saved}")
 
 missing = run(
     ["--fixture", str(HEALTHY), "--dry-run", "--state-dir", str(Path(tempfile.mkdtemp()))],
@@ -128,6 +386,102 @@ if missing.returncode != 0:
 live_missing = run([], env={"TAILSCALE_API_KEY": "", "HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN": "", "HOMELAB_FUNCTIONS_TOKEN": ""})
 if live_missing.returncode != 2 or "TAILSCALE_API_KEY" not in live_missing.stderr:
     fail(f"live run must name a missing secret:\n{live_missing.stdout}{live_missing.stderr}")
+
+mock_state = MockState()
+server, base = start_mock(mock_state)
+try:
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        ssh = home / "fake-ssh"
+        log_path = home / "ssh.log"
+
+        # Blocker 1: runner down must not print container env.
+        mock_state.runners_status = 403
+        mock_state.runner_online = False
+        scenario = healthy_scenario()
+        scenario["stopped_containers"] = ["github-runner-homelab"]
+        write_fake_ssh(ssh, log_path, scenario)
+        leak_state = home / "leak-state"
+        leak_state.mkdir()
+        leak = run(["--state-dir", str(leak_state)], env=live_env(base, ssh, home))
+        combined = leak.stdout + leak.stderr
+        if "leaked-runner-token" in combined or "ACCESS_TOKEN=" in combined:
+            fail(f"runner env leaked into output:\n{combined}")
+        if "runner container state=exited" not in leak.stdout:
+            fail(f"runner down must print container state only:\n{leak.stdout}{leak.stderr}")
+        ssh_log = Path(str(ssh) + ".log").read_text(encoding="utf-8")
+        if "Config.Env" in ssh_log:
+            fail(f"checker must not read the full runner env:\n{ssh_log}")
+
+        # Blocker 3: inspect read error must not dispatch Deploy.
+        mock_state.runners_status = 200
+        mock_state.runner_online = True
+        mock_state.dispatch_calls = 0
+        scenario = healthy_scenario()
+        scenario["inspect_error"] = {"portainer": "permission denied"}
+        write_fake_ssh(ssh, log_path, scenario)
+        read_state = home / "read-state"
+        read_state.mkdir()
+        first_read = run(["--state-dir", str(read_state)], env=live_env(base, ssh, home))
+        second_read = run(["--state-dir", str(read_state)], env=live_env(base, ssh, home))
+        if mock_state.dispatch_calls:
+            fail(
+                "inspect read error dispatched Deploy:\n"
+                f"{first_read.stdout}{second_read.stdout}"
+            )
+        if "inspect unknown" not in second_read.stdout:
+            fail(f"inspect read error must stay unknown:\n{second_read.stdout}")
+
+        # Blocker 4: failed docker top must not restart the runner.
+        mock_state.runner_online = False
+        scenario = healthy_scenario()
+        scenario["stopped_containers"] = ["github-runner-homelab"]
+        scenario["docker_top_fail"] = True
+        write_fake_ssh(ssh, log_path, scenario)
+        restart_state = home / "restart-state"
+        restart_state.mkdir()
+        run(["--state-dir", str(restart_state)], env=live_env(base, ssh, home))
+        restart = run(["--state-dir", str(restart_state)], env=live_env(base, ssh, home))
+        ssh_log = Path(str(ssh) + ".log").read_text(encoding="utf-8")
+        if "docker restart github-runner-homelab" in ssh_log:
+            fail(f"failed docker top restarted the runner:\n{restart.stdout}{ssh_log}")
+        if "process listing failed" not in restart.stdout:
+            fail(f"failed listing must skip restart:\n{restart.stdout}")
+
+        # Blocker 2 and 7: one notice per incident, per-check attempts.
+        mock_state.runner_online = True
+        mock_state.notify_calls = 0
+        mock_state.notify_status = 500
+        scenario = healthy_scenario()
+        scenario["stopped_packages"] = ["Tailscale", "Docker"]
+        write_fake_ssh(ssh, log_path, scenario)
+        notice_state = home / "notice-state"
+        notice_state.mkdir()
+        env = live_env(base, ssh, home)
+        for _ in range(5):
+            run(["--state-dir", str(notice_state)], env=env)
+        saved = json.loads((notice_state / "state.json").read_text(encoding="utf-8"))
+        checks = saved.get("checks") or {}
+        if checks.get("package:Tailscale", {}).get("attempts") != 3:
+            fail(f"Tailscale attempts should cap at 3: {saved}")
+        if checks.get("package:Docker", {}).get("attempts") != 3:
+            fail(f"Docker attempts should cap at 3: {saved}")
+        if mock_state.notify_calls != 2:
+            fail(
+                "failed delivery should retry on the next run, "
+                f"got {mock_state.notify_calls} calls"
+            )
+        mock_state.notify_status = 200
+        retry = run(["--state-dir", str(notice_state)], env=env)
+        if mock_state.notify_calls != 3:
+            fail(f"failed notice must retry:\n{retry.stdout} calls={mock_state.notify_calls}")
+        again = run(["--state-dir", str(notice_state)], env=env)
+        if mock_state.notify_calls != 3:
+            fail(f"successful notice must not repeat:\n{again.stdout} calls={mock_state.notify_calls}")
+        if "already delivered for this incident" not in again.stdout:
+            fail(f"second notice after delivery must be skipped:\n{again.stdout}")
+finally:
+    server.shutdown()
 
 print("nasfeo drift fixture checks passed.")
 print("--- dry-run simulated failure ---")

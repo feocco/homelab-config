@@ -6,9 +6,9 @@ The machine-readable copy is `hosts/nasfeo/desired-state.yaml`.
 The Mac mini runner runs the check every 30 minutes. The check still reports
 when the NAS is down, because it does not run on nasfeo.
 
-SSH uses the Mac mini runner's existing host config for `nasfeo`. Set
-`NASFEO_SSH_USER` on that runner only when the config does not already
-choose the user.
+SSH uses the Mac mini runner's existing host config for `nasfeo` and
+requires a known host key. Set `NASFEO_SSH_USER` on that runner only when
+the config does not already choose the user.
 
 ## Host
 
@@ -32,19 +32,25 @@ These Package Center packages are installed and running:
 
 Package Center trust level is Synology-only.
 
-The checker starts a stopped package. It does not install a missing package
-and it does not downgrade a package.
+The checker starts a package only after `synopkg status` confirms it is
+stopped. A status string such as `not started` is stopped. It does not
+install a missing package and it does not downgrade a package.
 
 ## Tailnet and runner
 
-- Tailnet node `nasfeo` is online.
+- Tailnet node `nasfeo` is online: the Tailscale API returns exactly one
+  matching device, `connectedToControl` is present and true, and `lastSeen`
+  is present and no older than 15 minutes.
 - Key expiry for that node is disabled.
 - GitHub runner `nasfeo-homelab` is online with labels `self-hosted`,
   `nasfeo`, `docker`, and `homelab`.
 
 If the GitHub runners API returns 403, the checker treats the runner
-container `github-runner-homelab` as the live signal and still requires the
-labels declared in `github-runner/docker-compose.yml`.
+container `github-runner-homelab` as the live signal, reads only `LABELS`,
+and still requires the labels declared in
+`github-runner/docker-compose.yml`. Any other runners API error fails the
+check. Public logs print the container state, never the container
+environment.
 
 ## Containers
 
@@ -52,31 +58,41 @@ Every enabled service in `hosts/nasfeo/services.yaml` is running. If a
 container has a health check, that check is healthy. The runner container
 `github-runner-homelab` is included.
 
-A missing managed container is redeployed through the Deploy workflow.
-A stopped container is started.
+A managed container is redeployed through the Deploy workflow only when
+`docker inspect` reports that the container does not exist. Any other
+inspect error is unknown and takes no action. A stopped container is
+started. The checker does not dispatch Deploy while the nasfeo runner is
+offline, because that job runs on the nasfeo runner.
 
 ## Schedules and photos
 
-- DSM Task Scheduler task `hl-snapshot hourly` is enabled.
-- DSM Task Scheduler task `hl-runner-watchdog` is enabled.
+- DSM Task Scheduler task `hl-snapshot hourly` is enabled in
+  `/usr/syno/etc/scheduled_tasks` (`state=enabled`).
+- DSM Task Scheduler task `hl-runner-watchdog` is enabled in that same
+  file.
 - Photo share `/volume1/photo` exists and is not empty.
 
 ## Remediation
 
-Remediation starts only after 2 consecutive failed runs. Each incident may
+Remediation starts only after 2 consecutive failed runs. Each check may
 try at most 3 times. The checker skips remediation when:
 
 - a maintenance file exists
+- the maintenance state cannot be read
 - a Deploy workflow run is in progress
+- the Deploy workflow state cannot be read
 - `--dry-run` is set
 
 Allowed actions:
 
 - start a stopped package
 - start a stopped container
-- restart the runner container only when it is idle
-- dispatch the Deploy workflow for a missing managed container
-- disable Tailscale key expiry through the Tailscale API
+- restart the runner container only when a successful `docker top` listing
+  shows it idle
+- dispatch the Deploy workflow for a confirmed missing managed container,
+  one dispatch at a time, with a saved cooldown
+- disable Tailscale key expiry through the Tailscale API when exactly one
+  device matches
 
 Forbidden actions:
 
@@ -86,7 +102,9 @@ Forbidden actions:
 - install missing packages
 
 Joe is notified through homelab-functions `notify_joe` with
-`source_bot` set to `Engineer Bot` only when remediation fails.
+`source_bot` set to `Engineer Bot` only when remediation fails. The
+checker sends that notice once per incident, and retries only when
+delivery failed.
 
 ## Pause the checker
 
