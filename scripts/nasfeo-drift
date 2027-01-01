@@ -1,0 +1,1306 @@
+#!/usr/bin/env python3
+"""Check nasfeo against hosts/nasfeo/desired-state.yaml and remediate safely.
+
+The Mac mini runner is the intended caller. The NAS is reached over the
+tailnet name, then the LAN address from hosts/nasfeo/services.yaml.
+
+Exit codes:
+  0  desired state holds, or a dry-run finished with no injected failure
+  1  drift remains after this run
+  2  usage error, missing secret, or unreadable spec
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import socket
+import ssl
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+try:
+    import yaml
+except ImportError:
+    print("PyYAML is required to read the desired-state spec.", file=sys.stderr)
+    raise SystemExit(2)
+
+
+REPO = Path(__file__).resolve().parents[1]
+SPEC_PATH = REPO / "hosts" / "nasfeo" / "desired-state.yaml"
+HOST_PATH = REPO / "hosts" / "nasfeo" / "services.yaml"
+GITHUB_API = "https://api.github.com"
+TAILSCALE_API = "https://api.tailscale.com/api/v2"
+REPO_SLUG = "feocco/homelab-config"
+LAST_SEEN_MAX_AGE = timedelta(minutes=15)
+DISPATCH_COOLDOWN = timedelta(minutes=30)
+MISSING_CONTAINER = re.compile(r"no such (object|container)", re.I)
+
+
+@dataclass
+class Check:
+    name: str
+    ok: bool
+    detail: str
+    remediate: str | None = None
+    target: str | None = None
+
+
+@dataclass
+class Report:
+    checks: list[Check] = field(default_factory=list)
+    path_used: str = ""
+    skipped_reason: str = ""
+    runner_online: bool | None = None
+
+    @property
+    def failed(self) -> list[Check]:
+        return [check for check in self.checks if not check.ok]
+
+
+def die(message: str, code: int = 2) -> None:
+    print(message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def github_api() -> str:
+    return os.environ.get("NASFEO_DRIFT_GITHUB_API", GITHUB_API).rstrip("/")
+
+
+def tailscale_api() -> str:
+    return os.environ.get("NASFEO_DRIFT_TAILSCALE_API", TAILSCALE_API).rstrip("/")
+
+
+def load_yaml(path: Path) -> dict[str, Any]:
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        die(f"cannot read {path}: {exc}")
+    if not isinstance(data, dict):
+        die(f"{path} must be a mapping")
+    return data
+
+
+def host_addrs(host_doc: dict[str, Any]) -> tuple[str, str, str]:
+    host = host_doc.get("host") or {}
+    tailnet_name = str(host.get("tailnet_name") or "nasfeo")
+    lan = str(host.get("bind_addr") or "")
+    short = str(host.get("name") or "nasfeo")
+    return short, tailnet_name, lan
+
+
+def enabled_containers(host_doc: dict[str, Any], extra: list[str]) -> list[str]:
+    names: list[str] = []
+    services = host_doc.get("services") or {}
+    if isinstance(services, dict):
+        for name, entry in services.items():
+            if isinstance(entry, dict) and entry.get("enabled") is True:
+                names.append(str(name))
+    for item in extra:
+        if item not in names:
+            names.append(item)
+    return names
+
+
+def require_secrets(spec: dict[str, Any], dry_run: bool, fixture: Path | None) -> None:
+    if dry_run or fixture is not None:
+        return
+    missing = [
+        name
+        for name in spec.get("required_secrets") or []
+        if not os.environ.get(str(name), "").strip()
+        and not (
+            name == "HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN"
+            and os.environ.get("HOMELAB_FUNCTIONS_TOKEN", "").strip()
+        )
+    ]
+    if missing:
+        die("missing required secret: " + ", ".join(missing))
+
+
+def http_timeout() -> float:
+    raw = os.environ.get("NASFEO_DRIFT_HTTP_TIMEOUT", "").strip()
+    if raw:
+        try:
+            return float(raw)
+        except ValueError:
+            return 5.0
+    return 5.0
+
+
+def http_status(url: str, timeout: float | None = None) -> int | None:
+    if timeout is None:
+        timeout = http_timeout()
+    request = urllib.request.Request(url, method="GET")
+    context = ssl._create_unverified_context() if url.startswith("https://") else None
+    try:
+        with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
+            return int(response.status)
+    except urllib.error.HTTPError as exc:
+        return int(exc.code)
+    except (urllib.error.URLError, TimeoutError, OSError, socket.timeout, ssl.SSLError):
+        return None
+
+
+def dsm_status_for(host: str, port: int) -> int | None:
+    override = os.environ.get("NASFEO_DRIFT_DSM_URL", "").strip()
+    if override:
+        return http_status(override)
+    status = http_status(f"http://{host}:{port}/")
+    if status is not None:
+        return status
+    return http_status(f"https://{host}:5001/")
+
+
+def pick_base(short: str, tailnet_name: str, lan: str, port: int) -> tuple[str, str, int | None]:
+    override = os.environ.get("NASFEO_DRIFT_DSM_URL", "").strip()
+    if override:
+        return "override", override, http_status(override)
+    candidates = [
+        ("tailnet-name", short),
+        ("tailnet-fqdn", tailnet_name),
+        ("lan", lan),
+    ]
+    for label, host in candidates:
+        if not host:
+            continue
+        status = dsm_status_for(host, port)
+        if status is not None:
+            return label, host, status
+    return "", "", None
+
+
+def ssh_run(host: str, user: str, command: str, timeout: int = 20) -> subprocess.CompletedProcess[str]:
+    target = f"{user}@{host}" if user else host
+    ssh_bin = os.environ.get("NASFEO_DRIFT_SSH", "ssh")
+    return subprocess.run(
+        [
+            ssh_bin,
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=8",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            target,
+            command,
+        ],
+        check=False,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+    )
+
+
+def ssh_ok(host: str, user: str) -> bool:
+    try:
+        result = ssh_run(host, user, "printf ok", timeout=12)
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return result.returncode == 0 and "ok" in result.stdout
+
+
+def pick_ssh(short: str, tailnet_name: str, lan: str, user: str) -> tuple[str, str]:
+    for label, host in (("tailnet-name", short), ("tailnet-fqdn", tailnet_name), ("lan", lan)):
+        if host and ssh_ok(host, user):
+            return label, host
+    return "", ""
+
+
+def remote(host: str, user: str, command: str) -> tuple[int, str]:
+    try:
+        result = ssh_run(host, user, command)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return 1, str(exc)
+    text = (result.stdout or "") + (result.stderr or "")
+    return result.returncode, text.strip()
+
+
+def request_json(
+    method: str,
+    url: str,
+    token: str,
+    body: dict[str, Any] | None = None,
+    timeout: float = 20.0,
+) -> tuple[int | None, Any]:
+    data = None if body is None else json.dumps(body).encode()
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {token}",
+        "User-Agent": "homelab-nasfeo-drift",
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read().decode()
+            parsed = json.loads(raw) if raw else {}
+            return int(response.status), parsed
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode()
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            parsed = {"raw": raw[:200]}
+        return int(exc.code), parsed
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return None, None
+
+
+def parse_package_status(status_code: int, status_text: str) -> str:
+    text = status_text.strip()
+    lowered = text.lower()
+    if status_code != 0 and not text:
+        return "unknown"
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        payload = None
+    if isinstance(payload, dict):
+        raw = str(payload.get("status") or payload.get("Status") or "").strip().lower()
+        if raw in {"running", "started", "pkgctl-status-running"}:
+            return "running"
+        if raw in {"stop", "stopped", "dead", "pkgctl-status-stopped"}:
+            return "stopped"
+        return "unknown"
+    if lowered in {"started", "running", "0", "pkgctl-status-running"}:
+        return "running"
+    if lowered in {"stopped", "stop", "pkgctl-status-stopped"}:
+        return "stopped"
+    if re.search(r"\bis started\b", lowered) and "not started" not in lowered:
+        return "running"
+    if "not started" in lowered or re.search(r"\bis stopped\b", lowered):
+        return "stopped"
+    return "unknown"
+
+
+def parse_trust(trust_text: str) -> str:
+    values: list[str] = []
+    for raw in trust_text.splitlines():
+        line = raw.strip().strip('"').strip("'")
+        if not line or line.startswith("#"):
+            continue
+        if "=" in line:
+            key, value = line.split("=", 1)
+            if key.strip() not in {"pkg_source", "trust_level", "package_trust"}:
+                continue
+            line = value.strip().strip('"').strip("'")
+        values.append(line.lower())
+    if not values:
+        return ""
+    value = values[0]
+    if value in {"syno", "synology", "synology-only"}:
+        return "synology-only"
+    return value
+
+
+def parse_scheduled_tasks(text: str) -> dict[str, str]:
+    tasks: dict[str, str] = {}
+    current: dict[str, str] = {}
+
+    def flush() -> None:
+        name = current.get("name", "")
+        if name:
+            tasks[name] = current.get("state", "")
+
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("[") and line.endswith("]"):
+            flush()
+            current = {}
+            continue
+        if "=" in line:
+            key, value = line.split("=", 1)
+            current[key.strip()] = value.strip()
+    flush()
+    return tasks
+
+
+def last_seen_fresh(value: Any) -> bool:
+    text = str(value or "").strip()
+    if not text:
+        return False
+    try:
+        seen = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if seen.tzinfo is None:
+        seen = seen.replace(tzinfo=timezone.utc)
+    age = datetime.now(timezone.utc) - seen.astimezone(timezone.utc)
+    return timedelta(0) <= age <= LAST_SEEN_MAX_AGE
+
+
+def match_tailscale_devices(body: Any, hostname: str) -> list[dict[str, Any]]:
+    matches: list[dict[str, Any]] = []
+    if not isinstance(body, dict):
+        return matches
+    for item in body.get("devices") or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("hostname") or item.get("name") or "")
+        if name.split(".")[0] == hostname:
+            matches.append(item)
+    return matches
+
+
+def confirmed_missing_container(text: str) -> bool:
+    return bool(MISSING_CONTAINER.search(text))
+
+
+def load_fixture(path: Path) -> dict[str, Any]:
+    payload = path / "state.json" if path.is_dir() else path
+    try:
+        data = json.loads(payload.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        die(f"cannot read fixture {payload}: {exc}")
+    if not isinstance(data, dict):
+        die("fixture must be a JSON object")
+    return data
+
+
+def check_from_fixture(spec: dict[str, Any], host_doc: dict[str, Any], fixture: dict[str, Any]) -> Report:
+    report = Report(path_used=str(fixture.get("path_used") or "fixture"))
+    expect_status = int(spec.get("dsm_expect_status") or 200)
+    dsm_status = fixture.get("dsm_status")
+    report.checks.append(
+        Check(
+            "dsm-ui",
+            dsm_status == expect_status,
+            f"DSM HTTP status {dsm_status}, expected {expect_status}",
+        )
+    )
+    report.checks.append(
+        Check(
+            "volume-writable",
+            bool(fixture.get("volume_writable")),
+            "volume writable" if fixture.get("volume_writable") else "/volume1 is not writable",
+        )
+    )
+    report.checks.append(
+        Check(
+            "raid-healthy",
+            bool(fixture.get("raid_healthy")),
+            "RAID healthy" if fixture.get("raid_healthy") else "RAID is not healthy",
+        )
+    )
+    packages = fixture.get("packages") or {}
+    for package in spec.get("packages") or []:
+        package_id = str(package["id"])
+        match = str(package.get("match") or "exact")
+        found_id = None
+        running = False
+        if match == "prefix":
+            for key, value in packages.items():
+                if str(key).startswith(package_id):
+                    found_id = str(key)
+                    running = bool(value)
+                    break
+        else:
+            if package_id in packages:
+                found_id = package_id
+                running = bool(packages[package_id])
+        if found_id is None:
+            report.checks.append(
+                Check(f"package:{package_id}", False, f"{package['name']} is not installed")
+            )
+        else:
+            report.checks.append(
+                Check(
+                    f"package:{package_id}",
+                    running,
+                    f"{found_id} running" if running else f"{found_id} is stopped",
+                    None if running else "start-package",
+                    found_id,
+                )
+            )
+    trust = str(fixture.get("package_trust") or "")
+    report.checks.append(
+        Check(
+            "package-trust",
+            trust == spec.get("package_trust"),
+            f"package trust is {trust or 'unknown'}",
+        )
+    )
+    tailnet = fixture.get("tailnet") or {}
+    report.checks.append(
+        Check(
+            "tailnet-online",
+            bool(tailnet.get("online")),
+            "tailnet node online" if tailnet.get("online") else "tailnet node nasfeo is offline",
+        )
+    )
+    report.checks.append(
+        Check(
+            "tailnet-key-expiry",
+            bool(tailnet.get("key_expiry_disabled")),
+            "key expiry disabled"
+            if tailnet.get("key_expiry_disabled")
+            else "tailnet key expiry is enabled",
+            None if tailnet.get("key_expiry_disabled") else "disable-key-expiry",
+        )
+    )
+    runner = fixture.get("runner") or {}
+    wanted = [str(label) for label in (spec.get("runner") or {}).get("labels") or []]
+    have = [str(label) for label in runner.get("labels") or []]
+    labels_ok = all(label in have for label in wanted)
+    online = bool(runner.get("online"))
+    report.runner_online = online
+    report.checks.append(
+        Check(
+            "runner-online",
+            online and labels_ok,
+            "runner online with required labels"
+            if online and labels_ok
+            else f"runner online={online} labels={have}",
+            None if online else "restart-runner",
+        )
+    )
+    containers = fixture.get("containers") or {}
+    extra = [str(item) for item in spec.get("extra_containers") or []]
+    for name in enabled_containers(host_doc, extra):
+        state = containers.get(name) or {}
+        running = bool(state.get("running"))
+        healthy = state.get("healthy")
+        ok = running and (healthy is None or bool(healthy))
+        action = None
+        if state.get("unknown"):
+            ok = False
+            action = None
+        elif not running:
+            action = "start-container" if state.get("present", True) else "redeploy-container"
+        report.checks.append(
+            Check(
+                f"container:{name}",
+                ok,
+                f"{name} running={running} healthy={healthy}",
+                action,
+            )
+        )
+    schedules = fixture.get("schedules") or {}
+    for item in spec.get("schedules") or []:
+        name = str(item["name"])
+        enabled = bool(schedules.get(name))
+        report.checks.append(
+            Check(
+                f"schedule:{name}",
+                enabled,
+                f"{name} enabled" if enabled else f"{name} is disabled or missing",
+            )
+        )
+    photo_count = int(fixture.get("photo_count") or 0)
+    report.checks.append(
+        Check(
+            "photo-share",
+            photo_count > 0,
+            f"photo share entries: {photo_count}",
+        )
+    )
+    return report
+
+
+def live_checks(
+    spec: dict[str, Any],
+    host_doc: dict[str, Any],
+    ssh_user: str,
+    dry_run: bool,
+) -> Report:
+    short, tailnet_name, lan = host_addrs(host_doc)
+    port = int(spec.get("dsm_port") or 5000)
+    expect_status = int(spec.get("dsm_expect_status") or 200)
+    report = Report()
+
+    http_label, http_host, dsm_status = pick_base(short, tailnet_name, lan, port)
+    report.checks.append(
+        Check(
+            "dsm-ui",
+            dsm_status == expect_status,
+            f"DSM HTTP status {dsm_status} via {http_label or 'none'}",
+        )
+    )
+
+    ssh_label, ssh_host = pick_ssh(short, tailnet_name, lan, ssh_user)
+    report.path_used = ssh_label or http_label or "unreachable"
+    if not ssh_host:
+        report.checks.append(Check("ssh", False, "SSH to nasfeo failed on tailnet and LAN"))
+        for name in (
+            "volume-writable",
+            "raid-healthy",
+            "package-trust",
+            "photo-share",
+        ):
+            report.checks.append(Check(name, False, "skipped because SSH failed"))
+        for package in spec.get("packages") or []:
+            report.checks.append(
+                Check(f"package:{package['id']}", False, "skipped because SSH failed")
+            )
+        extra = [str(item) for item in spec.get("extra_containers") or []]
+        for name in enabled_containers(host_doc, extra):
+            report.checks.append(
+                Check(f"container:{name}", False, "skipped because SSH failed")
+            )
+        for item in spec.get("schedules") or []:
+            report.checks.append(
+                Check(f"schedule:{item['name']}", False, "skipped because SSH failed")
+            )
+    else:
+        volume = str(spec.get("volume_path") or "/volume1")
+        if dry_run:
+            code, text = remote(
+                ssh_host,
+                ssh_user,
+                f"test -d {volume} && test -w {volume} && echo writable",
+            )
+        else:
+            probe = (
+                f"{volume}/.nasfeo-drift-write."
+                f"{os.getpid()}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')}"
+            )
+            code, text = remote(
+                ssh_host,
+                ssh_user,
+                f"test -d {volume} && test -w {volume} && probe={probe} && "
+                f"touch \"$probe\" && rm -f \"$probe\" && echo writable",
+            )
+        report.checks.append(
+            Check("volume-writable", code == 0 and "writable" in text, text or "volume write probe failed")
+        )
+        code, text = remote(ssh_host, ssh_user, "cat /proc/mdstat")
+        status_marks = [
+            line for line in text.splitlines() if "[" in line and "]" in line
+        ]
+        healthy = (
+            code == 0
+            and any("[UU]" in line or "[UUU" in line for line in status_marks)
+            and not any("_" in line.split("[", 1)[-1] for line in status_marks)
+        )
+        report.checks.append(
+            Check("raid-healthy", healthy, "RAID healthy" if healthy else (text or "mdstat unreadable"))
+        )
+        code, pkg_text = remote(
+            ssh_host,
+            ssh_user,
+            "PATH=/usr/syno/bin:/usr/syno/sbin:$PATH; synopkg list --name 2>/dev/null || synopkg list",
+        )
+        installed = pkg_text.splitlines() if code == 0 else []
+        for package in spec.get("packages") or []:
+            package_id = str(package["id"])
+            match = str(package.get("match") or "exact")
+            found = None
+            for line in installed:
+                token = line.strip().split()[0] if line.strip() else ""
+                if match == "prefix" and token.startswith(package_id):
+                    found = token
+                    break
+                if match != "prefix" and token == package_id:
+                    found = token
+                    break
+            if not found:
+                report.checks.append(
+                    Check(f"package:{package_id}", False, f"{package['name']} is not installed")
+                )
+                continue
+            status_code, status_text = remote(
+                ssh_host,
+                ssh_user,
+                f"PATH=/usr/syno/bin:/usr/syno/sbin:$PATH; synopkg status {found}",
+            )
+            parsed = parse_package_status(status_code, status_text)
+            running = parsed == "running"
+            action = "start-package" if parsed == "stopped" else None
+            report.checks.append(
+                Check(
+                    f"package:{package_id}",
+                    running,
+                    f"{found}: {parsed}",
+                    action,
+                    found,
+                )
+            )
+        code, trust_text = remote(
+            ssh_host,
+            ssh_user,
+            "synogetkeyvalue /etc/synoinfo.conf pkg_source 2>/dev/null || "
+            "synogetkeyvalue /etc.defaults/synoinfo.conf pkg_source 2>/dev/null",
+        )
+        trust = parse_trust(trust_text) if code == 0 else ""
+        report.checks.append(
+            Check(
+                "package-trust",
+                trust == spec.get("package_trust"),
+                f"package trust is {trust or 'unknown'}",
+            )
+        )
+        extra = [str(item) for item in spec.get("extra_containers") or []]
+        for name in enabled_containers(host_doc, extra):
+            code, text = remote(
+                ssh_host,
+                ssh_user,
+                "docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "
+                + name,
+            )
+            action = None
+            running = False
+            healthy = False
+            detail = text or f"{name} inspect failed"
+            if code == 0:
+                parts = text.split()
+                running = bool(parts) and parts[0] == "running"
+                health = parts[1] if len(parts) > 1 else "none"
+                healthy = health in {"none", "healthy"}
+                if not running:
+                    action = "start-container"
+            elif confirmed_missing_container(text):
+                action = "redeploy-container"
+                detail = f"{name} missing"
+            else:
+                detail = f"{name} inspect unknown"
+            report.checks.append(
+                Check(
+                    f"container:{name}",
+                    bool(running and healthy),
+                    detail,
+                    action,
+                )
+            )
+        code, text = remote(ssh_host, ssh_user, "cat /usr/syno/etc/scheduled_tasks")
+        tasks = parse_scheduled_tasks(text) if code == 0 else {}
+        for item in spec.get("schedules") or []:
+            name = str(item["name"])
+            state = tasks.get(name, "")
+            enabled = state == "enabled"
+            report.checks.append(
+                Check(
+                    f"schedule:{name}",
+                    enabled,
+                    f"{name} state={state or 'missing'}",
+                )
+            )
+        photo = str(spec.get("photo_share") or "/volume1/photo")
+        code, text = remote(
+            ssh_host,
+            ssh_user,
+            f"if [ -d {photo} ]; then find {photo} -mindepth 1 -maxdepth 1 | wc -l; else echo missing; fi",
+        )
+        count = 0
+        if code == 0 and text.strip().isdigit():
+            count = int(text.strip())
+        report.checks.append(
+            Check("photo-share", count > 0, f"photo share entries: {text or count}")
+        )
+
+    token = os.environ.get("TAILSCALE_API_KEY", "").strip()
+    status, body = request_json("GET", f"{tailscale_api()}/tailnet/-/devices", token)
+    hostname = str((spec.get("tailnet") or {}).get("hostname") or "nasfeo")
+    matches = match_tailscale_devices(body, hostname) if status == 200 else []
+    device = matches[0] if len(matches) == 1 else None
+    online = False
+    online_detail = "tailnet node nasfeo is offline or API failed"
+    if status != 200:
+        online_detail = f"tailnet API returned {status}"
+    elif len(matches) != 1:
+        online_detail = f"tailnet device match count is {len(matches)}"
+    elif "connectedToControl" not in device:
+        online_detail = "tailnet connectedToControl is missing"
+    elif "lastSeen" not in device:
+        online_detail = "tailnet lastSeen is missing"
+    else:
+        online = bool(device.get("connectedToControl")) and last_seen_fresh(device.get("lastSeen"))
+        online_detail = "tailnet node nasfeo online" if online else "tailnet node nasfeo is offline"
+    report.checks.append(Check("tailnet-online", online, online_detail))
+    expiry_disabled = bool(device and device.get("keyExpiryDisabled") is True)
+    report.checks.append(
+        Check(
+            "tailnet-key-expiry",
+            expiry_disabled,
+            "key expiry disabled" if expiry_disabled else "tailnet key expiry is enabled or unknown",
+            "disable-key-expiry" if device and not expiry_disabled else None,
+        )
+    )
+    report_runner(spec, report, ssh_host if ssh_host else "", ssh_user)
+    return report
+
+
+def report_runner(spec: dict[str, Any], report: Report, ssh_host: str, ssh_user: str) -> None:
+    runner = spec.get("runner") or {}
+    wanted = [str(label) for label in runner.get("labels") or []]
+    name = str(runner.get("name") or "nasfeo-homelab")
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    online = False
+    labels: list[str] = []
+    detail = "runner status unknown"
+    api_status: int | None = None
+    if token:
+        api_status, body = request_json(
+            "GET",
+            f"{github_api()}/repos/{REPO_SLUG}/actions/runners?per_page=100",
+            token,
+        )
+        if api_status == 200 and isinstance(body, dict):
+            for item in body.get("runners") or []:
+                if str(item.get("name")) == name:
+                    online = str(item.get("status")) == "online"
+                    labels = [str(label.get("name")) for label in item.get("labels") or []]
+                    detail = f"GitHub runner status={item.get('status')} labels={labels}"
+                    break
+            else:
+                detail = f"GitHub runner {name} is not registered"
+        elif api_status == 403:
+            detail = "GitHub runners API returned 403; falling back to the runner container"
+        else:
+            detail = f"GitHub runners API returned {api_status}"
+            report.runner_online = False
+            report.checks.append(
+                Check("runner-online", False, detail, None)
+            )
+            return
+    if not labels and ssh_host and (api_status in {None, 403} or not token):
+        container = str(runner.get("container") or "github-runner-homelab")
+        state_code, state_text = remote(
+            ssh_host,
+            ssh_user,
+            f"docker inspect -f '{{{{.State.Status}}}}' {container}",
+        )
+        running = state_code == 0 and state_text.strip() == "running"
+        env_labels: list[str] = []
+        if running:
+            labels_code, labels_text = remote(
+                ssh_host,
+                ssh_user,
+                f"docker exec {container} printenv LABELS",
+            )
+            if labels_code == 0:
+                env_labels = [part.strip() for part in labels_text.split(",") if part.strip()]
+            online = True
+            labels = ["self-hosted", *env_labels]
+            detail = f"runner container running labels={labels}"
+        else:
+            detail = f"runner container state={state_text.strip() or 'unknown'}"
+    labels_ok = all(label in labels for label in wanted) if labels else False
+    report.runner_online = online
+    report.checks.append(
+        Check(
+            "runner-online",
+            online and labels_ok,
+            detail,
+            None if online else "restart-runner",
+        )
+    )
+
+
+def apply_simulation(report: Report, name: str) -> None:
+    if not name:
+        return
+    for check in report.checks:
+        if check.name == name:
+            check.ok = False
+            check.detail = f"simulated failure: {check.detail}"
+            if name == "runner-online":
+                report.runner_online = False
+            return
+    report.checks.append(Check(name, False, "simulated failure"))
+
+
+def empty_state() -> dict[str, Any]:
+    return {
+        "consecutive_failures": 0,
+        "incident": "",
+        "checks": {},
+        "dispatch": {},
+        "notice": {"delivered": False, "incident": ""},
+        "rounds": 0,
+    }
+
+
+def load_state(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return empty_state()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return empty_state()
+    if not isinstance(data, dict):
+        return empty_state()
+    merged = empty_state()
+    merged.update(data)
+    if not isinstance(merged.get("checks"), dict):
+        merged["checks"] = {}
+    if not isinstance(merged.get("dispatch"), dict):
+        merged["dispatch"] = {}
+    if not isinstance(merged.get("notice"), dict):
+        merged["notice"] = {"delivered": False, "incident": ""}
+    return merged
+
+
+def save_state(path: Path, state: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def maintenance_state(spec: dict[str, Any], ssh_host: str = "", ssh_user: str = "") -> str:
+    env_name = str((spec.get("maintenance") or {}).get("macmini_file_env") or "")
+    override = os.environ.get(env_name, "").strip() if env_name else ""
+    candidates = []
+    if override:
+        candidates.append(Path(override))
+    home = os.environ.get("HOME", "")
+    if home:
+        candidates.append(Path(home) / "nasfeo-drift" / "maintenance")
+    try:
+        if any(path.exists() for path in candidates):
+            return "on"
+    except OSError:
+        return "unknown"
+    nas_file = str((spec.get("maintenance") or {}).get("nas_file") or "")
+    if not nas_file:
+        return "off"
+    if not ssh_host:
+        return "unknown"
+    parent = str(Path(nas_file).parent)
+    code, text = remote(
+        ssh_host,
+        ssh_user,
+        "parent="
+        + parent
+        + "; file="
+        + nas_file
+        + "; "
+        "path=\"$parent\"; "
+        "while [ \"$path\" != \"/\" ] && [ \"$path\" != \".\" ] && [ \"$path\" != \"\" ]; do "
+        "if [ -e \"$path\" ]; then "
+        "if [ ! -r \"$path\" ] || [ ! -x \"$path\" ]; then echo unknown; exit 0; fi; "
+        "break; "
+        "fi; "
+        "path=$(dirname \"$path\"); "
+        "done; "
+        "if [ -e \"$file\" ]; then echo present; else echo absent; fi",
+    )
+    if code != 0:
+        return "unknown"
+    tokens = text.split()
+    if "unknown" in tokens:
+        return "unknown"
+    if "present" in tokens:
+        return "on"
+    if "absent" in tokens:
+        return "off"
+    return "unknown"
+
+
+def deploy_running(token: str) -> bool | None:
+    if not token:
+        return None
+    for status_name in ("in_progress", "queued"):
+        status, body = request_json(
+            "GET",
+            f"{github_api()}/repos/{REPO_SLUG}/actions/workflows/deploy.yml/runs"
+            f"?status={status_name}&per_page=5",
+            token,
+        )
+        if status != 200 or not isinstance(body, dict):
+            return None
+        if body.get("workflow_runs"):
+            return True
+    return False
+
+
+def dispatch_cooled_down(state: dict[str, Any], service: str, now: datetime) -> bool:
+    stamp = str((state.get("dispatch") or {}).get(service) or "")
+    if not stamp:
+        return True
+    try:
+        last = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    return now - last.astimezone(timezone.utc) >= DISPATCH_COOLDOWN
+
+
+def remediate_live(
+    spec: dict[str, Any],
+    host_doc: dict[str, Any],
+    report: Report,
+    ssh_user: str,
+    dry_run: bool,
+    state: dict[str, Any],
+    cap: int,
+) -> list[str]:
+    actions: list[str] = []
+    short, tailnet_name, lan = host_addrs(host_doc)
+    _label, ssh_host = pick_ssh(short, tailnet_name, lan, ssh_user)
+    token_ts = os.environ.get("TAILSCALE_API_KEY", "").strip()
+    gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
+    now = datetime.now(timezone.utc)
+    dispatched = False
+    checks_state = state.setdefault("checks", {})
+    for check in report.failed:
+        action = check.remediate
+        if not action:
+            continue
+        entry = checks_state.setdefault(check.name, {"attempts": 0})
+        if int(entry.get("attempts") or 0) >= cap:
+            actions.append(f"{action} skipped: {check.name} already tried {cap} times")
+            continue
+        if dry_run:
+            actions.append(f"dry-run skip {action} for {check.name}")
+            continue
+        if action == "start-package" and ssh_host:
+            package_id = check.target or check.name.split(":", 1)[1]
+            status_code, status_text = remote(
+                ssh_host,
+                ssh_user,
+                f"PATH=/usr/syno/bin:/usr/syno/sbin:$PATH; synopkg status {package_id}",
+            )
+            if parse_package_status(status_code, status_text) != "stopped":
+                actions.append(f"start-package skipped: {package_id} is not confirmed stopped")
+                continue
+            remote(
+                ssh_host,
+                ssh_user,
+                f"PATH=/usr/syno/bin:$PATH; sudo -n synopkg start {package_id} || synopkg start {package_id}",
+            )
+            entry["attempts"] = int(entry.get("attempts") or 0) + 1
+            actions.append(f"start-package {package_id}")
+        elif action == "start-container" and ssh_host:
+            name = check.name.split(":", 1)[1]
+            remote(ssh_host, ssh_user, f"docker start {name}")
+            entry["attempts"] = int(entry.get("attempts") or 0) + 1
+            actions.append(f"start-container {name}")
+        elif action == "restart-runner" and ssh_host:
+            container = str((spec.get("runner") or {}).get("container") or "github-runner-homelab")
+            code, text = remote(ssh_host, ssh_user, f"docker top {container}")
+            if code != 0:
+                actions.append("restart-runner skipped: process listing failed")
+                continue
+            if "Runner.Worker" in text:
+                actions.append("restart-runner skipped: job running")
+                continue
+            remote(ssh_host, ssh_user, f"docker restart {container}")
+            entry["attempts"] = int(entry.get("attempts") or 0) + 1
+            actions.append("restart-runner")
+        elif action == "redeploy-container":
+            if report.runner_online is not True:
+                actions.append("redeploy-container skipped: nasfeo runner is offline")
+                continue
+            if dispatched:
+                actions.append("redeploy-container skipped: another Deploy dispatch already ran")
+                continue
+            if not gh_token:
+                actions.append("redeploy-container skipped: GITHUB_TOKEN unset")
+                continue
+            service = check.name.split(":", 1)[1]
+            if service == "github-runner-homelab":
+                actions.append("redeploy-container skipped: runner is not a Deploy service")
+                continue
+            if not dispatch_cooled_down(state, service, now):
+                actions.append(f"redeploy-container skipped: cooldown for {service}")
+                continue
+            status, _body = request_json(
+                "POST",
+                f"{github_api()}/repos/{REPO_SLUG}/actions/workflows/deploy.yml/dispatches",
+                gh_token,
+                {"ref": "main", "inputs": {"host": "nasfeo", "service": service}},
+            )
+            entry["attempts"] = int(entry.get("attempts") or 0) + 1
+            dispatched = True
+            if status in {200, 204}:
+                state.setdefault("dispatch", {})[service] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+            actions.append(f"redeploy-container {service} dispatch_status={status}")
+        elif action == "disable-key-expiry":
+            status, body = request_json("GET", f"{tailscale_api()}/tailnet/-/devices", token_ts)
+            matches = match_tailscale_devices(body, "nasfeo") if status == 200 else []
+            if len(matches) != 1:
+                actions.append("disable-key-expiry failed: device match is not unique")
+                continue
+            device_id = str(matches[0].get("nodeId") or matches[0].get("id") or "")
+            if not device_id:
+                actions.append("disable-key-expiry failed: device id missing")
+                continue
+            status, _body = request_json(
+                "POST",
+                f"{tailscale_api()}/device/{device_id}/key",
+                token_ts,
+                {"keyExpiryDisabled": True},
+            )
+            entry["attempts"] = int(entry.get("attempts") or 0) + 1
+            actions.append(f"disable-key-expiry status={status}")
+    return actions
+
+
+def notify_joe(spec: dict[str, Any], message: str, dry_run: bool) -> tuple[str, bool]:
+    if dry_run:
+        return "dry-run skip notify", False
+    token = (
+        os.environ.get("HOMELAB_FUNCTIONS_TOKEN", "").strip()
+        or os.environ.get("HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN", "").strip()
+    )
+    if not token:
+        return "notify skipped: HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN unset", False
+    notify = spec.get("notify") or {}
+    base = os.environ.get("HOMELAB_FUNCTIONS_URL", "").strip() or str(
+        notify.get("url_base") or "http://127.0.0.1:8091"
+    )
+    payload = {
+        "title": "nasfeo drift remediation failed",
+        "message": message,
+        "tag": "nasfeo-drift-remediation-failed",
+        "group": str(notify.get("group") or "nasfeo-drift"),
+        "source_bot": str(notify.get("source_bot") or "Engineer Bot"),
+        "feedback": False,
+    }
+    status, _body = request_json("POST", f"{base}/v1/notify/joe", token, payload)
+    delivered = status is not None and 200 <= int(status) < 300
+    return f"notify status={status}", delivered
+
+
+def check_entry(state: dict[str, Any], name: str) -> dict[str, Any]:
+    checks_state = state.setdefault("checks", {})
+    entry = checks_state.setdefault(
+        name, {"attempts": 0, "consecutive": 0, "notified": False}
+    )
+    entry.setdefault("attempts", 0)
+    entry.setdefault("consecutive", 0)
+    entry.setdefault("notified", False)
+    return entry
+
+
+def reset_recovered_checks(report: Report, state: dict[str, Any]) -> None:
+    failed_names = {check.name for check in report.failed}
+    for name, entry in (state.get("checks") or {}).items():
+        if name not in failed_names:
+            entry["consecutive"] = 0
+            entry["attempts"] = 0
+            entry["notified"] = False
+
+
+def update_check_streaks(report: Report, state: dict[str, Any]) -> None:
+    failed_names = {check.name for check in report.failed}
+    checks_state = state.setdefault("checks", {})
+    for name, entry in list(checks_state.items()):
+        if name not in failed_names:
+            entry["consecutive"] = 0
+            entry["attempts"] = 0
+            entry["notified"] = False
+    for check in report.failed:
+        entry = check_entry(state, check.name)
+        entry["consecutive"] = int(entry.get("consecutive") or 0) + 1
+
+
+def checks_past_threshold(report: Report, state: dict[str, Any], threshold: int) -> list[Check]:
+    ready: list[Check] = []
+    for check in report.failed:
+        consecutive = int(check_entry(state, check.name).get("consecutive") or 0)
+        if consecutive >= threshold:
+            ready.append(check)
+    return ready
+
+
+def notice_after_runs(threshold: int, cap: int) -> int:
+    return threshold + cap
+
+
+def pending_notice_checks(report: Report, state: dict[str, Any], notice_after: int) -> list[Check]:
+    pending: list[Check] = []
+    for check in report.failed:
+        consecutive = int(check_entry(state, check.name).get("consecutive") or 0)
+        if consecutive >= notice_after and not check_entry(state, check.name).get("notified"):
+            pending.append(check)
+    return pending
+
+
+def maybe_notify(
+    spec: dict[str, Any],
+    state: dict[str, Any],
+    report: Report,
+    notice_after: int,
+    message: str,
+    dry_run: bool,
+) -> None:
+    pending = pending_notice_checks(report, state, notice_after)
+    if not pending:
+        print("notify skipped: already delivered for these checks")
+        return
+    names = ", ".join(check.name for check in pending)
+    text, delivered = notify_joe(spec, f"{message}: {names}", dry_run)
+    print(text)
+    if delivered:
+        for check in pending:
+            check_entry(state, check.name)["notified"] = True
+
+
+def print_report(report: Report) -> None:
+    print(f"path: {report.path_used or 'unknown'}")
+    if report.skipped_reason:
+        print(f"skipped: {report.skipped_reason}")
+    for check in report.checks:
+        mark = "PASS" if check.ok else "FAIL"
+        print(f"{mark} {check.name}: {check.detail}")
+    failed = len(report.failed)
+    print(f"summary: {len(report.checks) - failed} passed, {failed} failed")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--fixture", type=Path)
+    parser.add_argument("--simulate-failure", default="")
+    parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--spec", type=Path, default=SPEC_PATH)
+    return parser.parse_args()
+
+
+def incident_stuck(report: Report, state: dict[str, Any], cap: int) -> bool:
+    remediable = [check for check in report.failed if check.remediate]
+    if not remediable:
+        return int(state.get("rounds") or 0) >= cap
+    checks_state = state.get("checks") or {}
+    return all(int((checks_state.get(check.name) or {}).get("attempts") or 0) >= cap for check in remediable)
+
+
+def main() -> int:
+    args = parse_args()
+    spec = load_yaml(args.spec)
+    host_doc = load_yaml(HOST_PATH)
+    require_secrets(spec, args.dry_run, args.fixture)
+    ssh_user = os.environ.get(str(spec.get("ssh_user_env") or "NASFEO_SSH_USER"), "").strip() or str(
+        spec.get("ssh_user_default") or ""
+    )
+
+    if args.fixture is not None:
+        report = check_from_fixture(spec, host_doc, load_fixture(args.fixture))
+    else:
+        report = live_checks(spec, host_doc, ssh_user, args.dry_run)
+    apply_simulation(report, args.simulate_failure)
+    print_report(report)
+
+    state_dir = args.state_dir or Path(os.environ.get("NASFEO_DRIFT_STATE_DIR") or "/tmp/nasfeo-drift")
+    state_path = state_dir / "state.json"
+    state = load_state(state_path)
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def persist(payload: dict[str, Any]) -> None:
+        if not args.dry_run:
+            save_state(state_path, payload)
+
+    if not report.failed:
+        persist(empty_state() | {"updated_at": now})
+        return 0
+
+    update_check_streaks(report, state)
+    consecutive = int(state.get("consecutive_failures") or 0) + 1
+    state["consecutive_failures"] = consecutive
+    state["updated_at"] = now
+    if not state.get("incident"):
+        state["incident"] = now
+    threshold = int(spec.get("consecutive_failures_before_remediation") or 2)
+    cap = int(spec.get("max_remediation_attempts") or 3)
+    notice_after = notice_after_runs(threshold, cap)
+    ready = checks_past_threshold(report, state, threshold)
+
+    def finish_failed(current: Report) -> int:
+        maybe_notify(
+            spec,
+            state,
+            current,
+            notice_after,
+            "nasfeo drift remains",
+            args.dry_run,
+        )
+        persist(state)
+        return 1
+
+    if not ready:
+        print(f"remediation deferred: no check has failed {threshold} consecutive runs")
+        persist(state)
+        return 1
+
+    ssh_host = ""
+    if args.fixture is None:
+        short, tailnet_name, lan = host_addrs(host_doc)
+        _label, ssh_host = pick_ssh(short, tailnet_name, lan, ssh_user)
+        maint = maintenance_state(spec, ssh_host, ssh_user)
+    else:
+        maint = "on" if maintenance_state(spec) == "on" else "off"
+    if maint == "on":
+        report.skipped_reason = "maintenance switch is on"
+        print("remediation skipped: maintenance switch is on")
+        persist(state)
+        return 1
+    if maint == "unknown":
+        print("remediation skipped: maintenance state could not be read")
+        return finish_failed(report)
+
+    deploy_state = deploy_running(os.environ.get("GITHUB_TOKEN", "").strip())
+    if deploy_state is True:
+        print("remediation skipped: a Deploy workflow run is in progress")
+        return finish_failed(report)
+    if deploy_state is None and args.fixture is None:
+        print("remediation skipped: Deploy workflow state could not be read")
+        return finish_failed(report)
+
+    ready_report = Report(
+        checks=ready,
+        path_used=report.path_used,
+        skipped_reason=report.skipped_reason,
+        runner_online=report.runner_online,
+    )
+    remediable_ready = [check for check in ready if check.remediate]
+    if remediable_ready and all(
+        int(check_entry(state, check.name).get("attempts") or 0) >= cap
+        for check in remediable_ready
+    ):
+        print("remediation stopped: per-check attempts reached the cap")
+        return finish_failed(report)
+
+    state["rounds"] = int(state.get("rounds") or 0) + 1
+    if args.fixture is not None:
+        actions = [
+            f"dry-run skip {check.remediate} for {check.name}"
+            for check in ready
+            if check.remediate
+        ]
+        if args.dry_run:
+            for line in actions:
+                print(line)
+            print("dry-run: remediation not applied")
+        else:
+            print("fixture mode: remediation recorded, host unchanged")
+            for check in ready:
+                if not check.remediate:
+                    continue
+                entry = check_entry(state, check.name)
+                if int(entry.get("attempts") or 0) < cap:
+                    entry["attempts"] = int(entry.get("attempts") or 0) + 1
+        return finish_failed(report)
+
+    actions = remediate_live(spec, host_doc, ready_report, ssh_user, args.dry_run, state, cap)
+    for line in actions:
+        print(line)
+    if not args.dry_run:
+        report = live_checks(spec, host_doc, ssh_user, False)
+        apply_simulation(report, args.simulate_failure)
+        print("recheck:")
+        print_report(report)
+        if not report.failed:
+            state = empty_state() | {"updated_at": now}
+            persist(state)
+            return 0
+        reset_recovered_checks(report, state)
+        if report.failed:
+            print("remediation did not restore desired state")
+    return finish_failed(report)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,39 @@
+{
+  "path_used": "fixture",
+  "dsm_status": 200,
+  "volume_writable": true,
+  "raid_healthy": true,
+  "packages": {
+    "Tailscale": false,
+    "Docker": false,
+    "Git": true,
+    "CodecPack": true,
+    "Node.js_v12": true,
+    "PHP7.4": true,
+    "SynologyApplicationService": true,
+    "PhotoStation": true,
+    "Moments": true
+  },
+  "package_trust": "synology-only",
+  "tailnet": {
+    "online": false,
+    "key_expiry_disabled": true
+  },
+  "runner": {
+    "online": false,
+    "labels": ["self-hosted", "nasfeo", "docker", "homelab"]
+  },
+  "containers": {
+    "portainer": {"running": true, "healthy": true, "present": true},
+    "homelab-log-watcher": {"running": true, "healthy": true, "present": true},
+    "homelab-smoke-signal": {"running": true, "healthy": true, "present": true},
+    "tailnet-client-probe": {"running": true, "healthy": true, "present": true},
+    "homelab-backup-nas": {"running": true, "healthy": true, "present": true},
+    "github-runner-homelab": {"running": false, "healthy": false, "present": true}
+  },
+  "schedules": {
+    "hl-snapshot hourly": true,
+    "hl-runner-watchdog": true
+  },
+  "photo_count": 12
+}

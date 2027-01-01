@@ -1,0 +1,109 @@
+name: nasfeo drift
+
+# Runs on the Mac mini so the check can still report when nasfeo is down.
+# Schedule is every 30 minutes. Success is silent. Joe is notified only when
+# remediation fails.
+
+on:
+  schedule:
+    - cron: "8,38 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Check only. Do not remediate or notify.
+        required: false
+        type: boolean
+        default: false
+      simulate_failure:
+        description: Inject one failed check for a dry-run proof.
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nasfeo-drift
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check nasfeo desired state
+    if: github.repository == 'feocco/homelab-config' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, macmini]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Require secrets
+        env:
+          TAILSCALE_API_KEY: ${{ secrets.TAILSCALE_API_KEY }}
+          HOMELAB_FUNCTIONS_TOKEN: ${{ secrets.HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN }}
+        run: |
+          set -euo pipefail
+          missing=0
+          if [ -z "${TAILSCALE_API_KEY}" ]; then
+            echo "TAILSCALE_API_KEY repository secret is required." >&2
+            missing=1
+          fi
+          if [ -z "${HOMELAB_FUNCTIONS_TOKEN}" ]; then
+            echo "HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN repository secret is required." >&2
+            missing=1
+          fi
+          exit "${missing}"
+
+      - name: Ensure PyYAML
+        run: |
+          set -euo pipefail
+          if python3 -c 'import yaml' 2>/dev/null; then
+            exit 0
+          fi
+          python3 -m pip install --require-hashes -r scripts/requirements-workflow-policy.txt
+
+      - name: Check and remediate
+        env:
+          TAILSCALE_API_KEY: ${{ secrets.TAILSCALE_API_KEY }}
+          HOMELAB_FUNCTIONS_TOKEN: ${{ secrets.HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+          NASFEO_DRIFT_STATE_DIR: ${{ runner.temp }}/nasfeo-drift-state
+          DRY_RUN: ${{ inputs.dry_run }}
+          SIMULATE_FAILURE: ${{ inputs.simulate_failure }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${NASFEO_DRIFT_STATE_DIR}"
+          # Keep consecutive-failure state across runs on this runner.
+          persist="${HOME}/nasfeo-drift"
+          mkdir -p "${persist}"
+          persist_state() {
+            if [ -f "${NASFEO_DRIFT_STATE_DIR}/state.json" ]; then
+              cp "${NASFEO_DRIFT_STATE_DIR}/state.json" "${persist}/state.json"
+            fi
+          }
+          trap persist_state EXIT
+          if [ -f "${persist}/state.json" ] && [ ! -f "${NASFEO_DRIFT_STATE_DIR}/state.json" ]; then
+            cp "${persist}/state.json" "${NASFEO_DRIFT_STATE_DIR}/state.json"
+          fi
+          args=(--state-dir "${NASFEO_DRIFT_STATE_DIR}")
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${DRY_RUN}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          if [ -n "${SIMULATE_FAILURE}" ]; then
+            if [ "${DRY_RUN}" != "true" ]; then
+              echo "simulate_failure requires dry_run=true" >&2
+              exit 2
+            fi
+            args+=(--simulate-failure "${SIMULATE_FAILURE}")
+          fi
+          set +e
+          ./scripts/nasfeo-drift "${args[@]}" | tee "${RUNNER_TEMP}/nasfeo-drift.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          persist_state
+          exit "${status}"
