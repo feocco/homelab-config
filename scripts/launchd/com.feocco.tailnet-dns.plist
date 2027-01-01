@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.feocco.tailnet-dns</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>@RESPONDER@</string>
+    <string>--names-file</string>
+    <string>@NAMES_FILE@</string>
+    <string>--bind-addr</string>
+    <string>@BIND_ADDR@</string>
+    <string>--answer-addr</string>
+    <string>@ANSWER_ADDR@</string>
+    <string>--dns-port</string>
+    <string>53</string>
+    <string>--health-bind</string>
+    <string>127.0.0.1</string>
+    <string>--health-port</string>
+    <string>8113</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>@LOG_DIR@/tailnet-dns.log</string>
+  <key>StandardErrorPath</key><string>@LOG_DIR@/tailnet-dns.log</string>
+</dict>
+</plist>

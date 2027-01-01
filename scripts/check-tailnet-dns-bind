@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Prove whether Docker on this host can publish UDP+TCP port 53 on one
+# specific address. Exit 0 only when both protocols answer on that address
+# and do not answer on 127.0.0.1.
+set -euo pipefail
+
+BIND_ADDR="${1:-}"
+IMAGE="${TAILNET_DNS_BIND_IMAGE:-python:3.12-slim}"
+NAME="tailnet-dns-bind-check-$$"
+
+usage() {
+  echo "Usage: check-tailnet-dns-bind <ipv4>" >&2
+  exit 2
+}
+
+[[ -n "${BIND_ADDR}" ]] || usage
+if ! command -v docker >/dev/null 2>&1; then
+  echo "docker is required" >&2
+  exit 2
+fi
+
+cleanup() {
+  docker rm -f "${NAME}" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+docker rm -f "${NAME}" >/dev/null 2>&1 || true
+docker run -d --name "${NAME}" \
+  -p "${BIND_ADDR}:53:53/udp" \
+  -p "${BIND_ADDR}:53:53/tcp" \
+  "${IMAGE}" \
+  python3 -c '
+import socket, threading
+def udp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("0.0.0.0", 53))
+    while True:
+        data, addr = s.recvfrom(512)
+        s.sendto(b"ok", addr)
+def tcp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("0.0.0.0", 53))
+    s.listen(5)
+    while True:
+        c, _ = s.accept()
+        c.sendall(b"ok")
+        c.close()
+threading.Thread(target=udp, daemon=True).start()
+tcp()
+' >/dev/null
+
+sleep 1
+
+python3 - "${BIND_ADDR}" <<'PY'
+import socket, sys
+addr = sys.argv[1]
+
+def udp(host):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(2)
+    try:
+        s.sendto(b"ping", (host, 53))
+        data, _ = s.recvfrom(16)
+        return data == b"ok"
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+def tcp(host):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(2)
+    try:
+        s.connect((host, 53))
+        return s.recv(16) == b"ok"
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+ok = udp(addr) and tcp(addr)
+loopback = udp("127.0.0.1") or tcp("127.0.0.1")
+if not ok:
+    print(f"Docker did not publish port 53 on {addr}", file=sys.stderr)
+    sys.exit(1)
+if loopback:
+    print("Docker published port 53 on 127.0.0.1 as well as the requested address", file=sys.stderr)
+    sys.exit(1)
+print(f"Docker published UDP+TCP port 53 on {addr} only")
+PY

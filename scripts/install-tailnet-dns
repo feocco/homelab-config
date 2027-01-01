@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Install or refresh the Mac mini tailnet DNS responder under launchd.
+# Addresses come from the private overlay when present, otherwise from
+# hosts/macmini/services.yaml. This script writes host launchd state.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BASE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+HOST="macmini"
+DRY_RUN="false"
+LABEL="com.feocco.tailnet-dns"
+RUNTIME_DIR="${TAILNET_DNS_RUNTIME_DIR:-/usr/local/var/feocco/tailnet-dns}"
+LOG_DIR="${TAILNET_DNS_LOG_DIR:-/usr/local/var/feocco/tailnet-dns}"
+PLIST_DST="${TAILNET_DNS_PLIST:-/Library/LaunchDaemons/${LABEL}.plist}"
+
+usage() {
+  cat <<'EOF'
+Usage: install-tailnet-dns [--dry-run] [--base-dir DIR]
+
+Installs the launchd DNS responder that answers cloudflare-tunnel
+hostnames on the Mac mini tailnet address. Requires root on macOS
+because it binds port 53 and writes a LaunchDaemon.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) DRY_RUN="true"; shift ;;
+    --base-dir) BASE_DIR="${2:?}"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage; exit 2 ;;
+  esac
+done
+
+host_field() {
+  local key="$1"
+  awk -v key="${key}" '
+    $1 == "host:" { in_host=1; next }
+    in_host && $1 == "services:" { exit }
+    in_host && $1 == key ":" { print $2; exit }
+  ' "${BASE_DIR}/hosts/${HOST}/services.yaml"
+}
+
+overlay_value() {
+  local key="$1"
+  local overlay="${HOMELAB_PRIVATE_CONFIG_DIR:-${HOME}/homelab-private-config}/${HOST}/shared.env"
+  local service_overlay="${HOMELAB_PRIVATE_CONFIG_DIR:-${HOME}/homelab-private-config}/${HOST}/tailnet-dns.env"
+  local file
+  for file in "${service_overlay}" "${overlay}"; do
+    if [[ -f "${file}" ]]; then
+      local value
+      value="$(awk -F= -v key="${key}" '$1 == key { print substr($0, index($0, "=") + 1); exit }' "${file}")"
+      if [[ -n "${value}" ]]; then
+        printf '%s\n' "${value}"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+BIND_ADDR="$(overlay_value TAILNET_DNS_BIND_ADDR || true)"
+ANSWER_ADDR="$(overlay_value TAILNET_DNS_ANSWER_ADDR || true)"
+HOST_TAILNET="$(host_field tailnet_addr)"
+BIND_ADDR="${BIND_ADDR:-${HOST_TAILNET}}"
+ANSWER_ADDR="${ANSWER_ADDR:-${HOST_TAILNET}}"
+
+if [[ -z "${BIND_ADDR}" || -z "${ANSWER_ADDR}" ]]; then
+  echo "No tailnet address in private overlay or hosts/${HOST}/services.yaml" >&2
+  exit 2
+fi
+
+NAMES="$("${BASE_DIR}/scripts/generate-tailnet-dns-names" --base-dir "${BASE_DIR}" --host "${HOST}")"
+if [[ -z "${NAMES}" ]]; then
+  echo "No cloudflare-tunnel hostnames to serve" >&2
+  exit 2
+fi
+
+if [[ "${DRY_RUN}" == "true" ]]; then
+  echo "Would write names for:"
+  printf '%s\n' "${NAMES}"
+  echo "Would bind DNS on the configured tailnet address port 53 UDP+TCP"
+  echo "Would serve /health on 127.0.0.1:8113"
+  echo "Would install LaunchDaemon ${LABEL} (touches the host)"
+  exit 0
+fi
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "install-tailnet-dns runs on macOS" >&2
+  exit 2
+fi
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "install-tailnet-dns needs root to bind port 53 and write ${PLIST_DST}" >&2
+  exit 2
+fi
+
+mkdir -p "${RUNTIME_DIR}" "${LOG_DIR}"
+printf '%s\n' "${NAMES}" > "${RUNTIME_DIR}/names.txt"
+install -m 755 "${BASE_DIR}/scripts/tailnet_dns_responder.py" "${RUNTIME_DIR}/tailnet_dns_responder.py"
+
+tmp_plist="$(mktemp)"
+sed \
+  -e "s|@RESPONDER@|${RUNTIME_DIR}/tailnet_dns_responder.py|g" \
+  -e "s|@NAMES_FILE@|${RUNTIME_DIR}/names.txt|g" \
+  -e "s|@BIND_ADDR@|${BIND_ADDR}|g" \
+  -e "s|@ANSWER_ADDR@|${ANSWER_ADDR}|g" \
+  -e "s|@LOG_DIR@|${LOG_DIR}|g" \
+  "${BASE_DIR}/scripts/launchd/${LABEL}.plist" > "${tmp_plist}"
+install -m 644 "${tmp_plist}" "${PLIST_DST}"
+rm -f "${tmp_plist}"
+
+launchctl bootout "system/${LABEL}" >/dev/null 2>&1 || true
+launchctl bootstrap system "${PLIST_DST}"
+launchctl enable "system/${LABEL}"
+launchctl kickstart -k "system/${LABEL}"
+
+echo "Installed ${LABEL}"

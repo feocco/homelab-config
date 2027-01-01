@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Print every enabled route hostname with route_public_dns: cloudflare-tunnel."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import pathlib
+import sys
+
+
+def load_cloudflare_sync(base_dir: pathlib.Path):
+    path = base_dir / "scripts" / "sync-cloudflare-dns"
+    loader = importlib.machinery.SourceFileLoader("sync_cloudflare_dns", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def tunnel_hostnames(base_dir: pathlib.Path, host_name: str) -> list[str]:
+    cf = load_cloudflare_sync(base_dir)
+    _host, services = cf.parse_host_file(base_dir / "hosts" / host_name / "services.yaml")
+    names: set[str] = set()
+    for _service, entry in services.items():
+        if entry.get("enabled") is False:
+            continue
+        manifest = cf.parse_ops(base_dir / str(entry["path"]) / "ops.yaml")
+        if manifest.get("route_dns") != "unifi" or manifest.get("route_https") is not True:
+            continue
+        if str(manifest.get("route_public_dns") or "cloudflare-dns-only") != "cloudflare-tunnel":
+            continue
+        names.update(cf.route_hostnames(manifest))
+    return sorted(names)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base-dir", default=str(pathlib.Path(__file__).resolve().parents[1]))
+    parser.add_argument("--host", default="macmini")
+    args = parser.parse_args(argv)
+    for name in tunnel_hostnames(pathlib.Path(args.base_dir), args.host):
+        print(name)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

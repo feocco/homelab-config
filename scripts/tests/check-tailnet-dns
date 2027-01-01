@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "${REPO_DIR}/scripts/tests/lib-test-helpers"
+tmp="$(mktemp -d)"
+trap 'rm -rf "${tmp}"; [[ -n "${pid:-}" ]] && kill "${pid}" >/dev/null 2>&1 || true' EXIT
+
+chmod +x "${REPO_DIR}/scripts/generate-tailnet-dns-names" \
+  "${REPO_DIR}/scripts/tailnet_dns_responder.py" \
+  "${REPO_DIR}/scripts/install-tailnet-dns" \
+  "${REPO_DIR}/scripts/check-tailnet-dns-bind"
+
+"${REPO_DIR}/scripts/generate-tailnet-dns-names" >"${tmp}/names"
+assert_contains "${tmp}/names" 'mealie.feocco.com'
+if grep -qx 'home.feocco.com' "${tmp}/names"; then
+  echo "home.feocco.com must stay off the tunnel responder" >&2
+  exit 1
+fi
+
+"${REPO_DIR}/scripts/install-tailnet-dns" --dry-run --base-dir "${REPO_DIR}" >"${tmp}/install"
+assert_contains "${tmp}/install" 'mealie.feocco.com'
+assert_contains "${tmp}/install" 'touches the host'
+
+python3 - "${REPO_DIR}" "${tmp}" <<'PY'
+import ipaddress
+import pathlib
+import socket
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+
+repo = pathlib.Path(sys.argv[1])
+tmp = pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(repo / "scripts"))
+import tailnet_dns_responder as dns
+
+names = {"mealie.feocco.com"}
+answer = ipaddress.IPv4Address("100.64.0.10")
+
+def query(qname: str, qtype: int) -> bytes:
+    packet = dns.HEADER.pack(0x1111, 0x0100, 1, 0, 0, 0) + dns.encode_name(qname) + struct.pack("!HH", qtype, 1)
+    return dns.build_response(packet, names, answer)
+
+a = query("mealie.feocco.com", dns.QTYPE_A)
+ident, flags, qd, an, ns, ar = dns.HEADER.unpack_from(a)
+assert ident == 0x1111 and (flags & 0xF) == 0 and an == 1, (flags, an)
+qname, offset = dns.decode_name(a, dns.HEADER.size)
+offset += 4
+_name, offset = dns.decode_name(a, offset)
+rtype, _cls, _ttl, rdlen = struct.unpack_from("!HHIH", a, offset)
+rdata = a[offset + 10 : offset + 10 + rdlen]
+assert rtype == dns.QTYPE_A and rdata == answer.packed
+
+aaaa = query("mealie.feocco.com", dns.QTYPE_AAAA)
+_ident, flags, _qd, an, _ns, _ar = dns.HEADER.unpack_from(aaaa)
+assert (flags & 0xF) == 0 and an == 0, (flags, an)
+
+refused = query("home.feocco.com", dns.QTYPE_A)
+_ident, flags, _qd, an, _ns, _ar = dns.HEADER.unpack_from(refused)
+assert (flags & 0xF) == dns.RCODE_REFUSED and an == 0, (flags, an)
+
+# Live sockets on high ports. The production process uses the same code on port 53.
+dns_port = 15353
+health_port = 18113
+bind = "127.0.0.1"
+# The responder refuses a non-tailnet bind in main(); exercise the servers directly.
+state = dns.DnsState(names, answer, bind, dns_port)
+import threading
+udp = dns.UdpServer((bind, dns_port), dns.UdpHandler)
+tcp = dns.TcpServer((bind, dns_port), dns.TcpHandler)
+udp.state = state
+tcp.state = state
+dns.HealthHandler.state = state
+health = dns.ThreadingHTTPServer((bind, health_port), dns.HealthHandler)
+for target in (udp.serve_forever, tcp.serve_forever, health.serve_forever):
+    threading.Thread(target=target, daemon=True).start()
+deadline = time.time() + 2
+answers = []
+while time.time() < deadline:
+    try:
+        answers = dns.query_a(bind, dns_port, "mealie.feocco.com")
+        break
+    except OSError:
+        time.sleep(0.05)
+assert answers == [str(answer)], answers
+
+# TCP path
+packet = dns.HEADER.pack(0x2222, 0x0100, 1, 0, 0, 0) + dns.encode_name("mealie.feocco.com") + struct.pack("!HH", dns.QTYPE_A, 1)
+with socket.create_connection((bind, dns_port), timeout=2) as sock:
+    sock.sendall(struct.pack("!H", len(packet)) + packet)
+    length = struct.unpack("!H", sock.recv(2))[0]
+    payload = sock.recv(length)
+assert dns.query_a  # keep import used
+ident, flags, _qd, an, _ns, _ar = dns.HEADER.unpack_from(payload)
+assert ident == 0x2222 and an == 1
+
+with urllib.request.urlopen(f"http://{bind}:{health_port}/health", timeout=2) as response:
+    assert response.status == 200
+    assert response.read() == b"ok\n"
+
+udp.shutdown(); tcp.shutdown(); health.shutdown()
+print("tailnet dns responder checks passed")
+PY

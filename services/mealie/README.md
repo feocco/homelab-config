@@ -1,12 +1,14 @@
 # Mealie
 
 Mealie runs on the Mac mini and is published at `https://mealie.feocco.com`.
-LAN clients should reach this hostname through UniFi local DNS and Caddy,
-bypassing Cloudflare Access. Off-LAN clients that resolve public DNS should use
-the Cloudflare Tunnel and Access policy before reaching Mealie. The old
-`https://mealie.home.feocco.com` hostname redirects to the canonical URL.
-Mealie password login remains enabled for app accounts, households, recipes,
-meal plans, and admin settings.
+LAN clients without Tailscale reach this hostname through UniFi local DNS and
+Caddy, bypassing Cloudflare Access. Tailnet clients, including a phone that is
+on Tailscale and on the home network at the same time, resolve the hostname
+through the Mac mini tailnet DNS responder and reach Caddy. Off-network
+clients that are not on Tailscale use the Cloudflare Tunnel and Access policy.
+The old `https://mealie.home.feocco.com` hostname redirects to the canonical
+URL. Mealie password login remains enabled for app accounts, households,
+recipes, meal plans, and admin settings.
 
 ## Runtime
 
@@ -24,13 +26,29 @@ The Docker port binds to `127.0.0.1`; do not add router port forwarding.
 
 Keep the same hostname for local and remote access:
 
-- UniFi local DNS: `mealie.feocco.com -> 192.168.1.43`, served by Caddy.
+- UniFi local DNS: `mealie.feocco.com` to the Mac mini LAN address, served by
+  Caddy.
+- Tailscale split DNS: `mealie.feocco.com` to the Mac mini tailnet DNS
+  responder, which answers with the Mac mini tailnet address. Caddy serves
+  HTTPS on that path.
 - Cloudflare public DNS/Tunnel: `mealie.feocco.com`, protected by Cloudflare
   Access.
 
-This avoids a Cloudflare login on the trusted LAN while preserving the Access
-gate outside the network. If a local device still sees Cloudflare Access, check
-that it is using UniFi DNS rather than public DNS or encrypted DNS.
+This avoids a Cloudflare login on the trusted LAN and on the tailnet while
+preserving the Access gate outside the network. Tailscale DNS overrides UniFi,
+so a device with Tailscale on does not use the UniFi record. If a tailnet
+device still sees Cloudflare Access, check that the responder is healthy at
+`http://127.0.0.1:8113/health` on the Mac mini and that split DNS for
+`mealie.feocco.com` points at the responder. If a LAN device without Tailscale
+still sees Cloudflare Access, check that it is using UniFi DNS rather than
+public DNS or encrypted DNS.
+
+Install or refresh the responder on the Mac mini with
+`sudo ./scripts/install-tailnet-dns`. The installer reads the bind address
+from `$HOME/homelab-private-config/macmini/tailnet-dns.env` or
+`shared.env` when those files set `TAILNET_DNS_BIND_ADDR`, otherwise from
+`hosts/macmini/services.yaml`. The name list comes from
+`scripts/generate-tailnet-dns-names`.
 
 ## Cloudflare
 

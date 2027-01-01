@@ -49,8 +49,7 @@ centrally here, in `scripts/lib/homelab_catalog.py` (Caddy), and in
 - Off-LAN: Cloudflare DNS-only A record to `host.tailnet_addr` (default
   `route_public_dns`), so it resolves publicly but is reachable only over
   Tailscale.
-- Tailnet clients: Tailscale split DNS sends `home.feocco.com` (and each
-  LAN-routed hostname outside it, such as `mealie.feocco.com`) to Cloudflare's
+- Tailnet clients: Tailscale split DNS sends `home.feocco.com` to Cloudflare's
   public resolvers, so a device with Tailscale on gets the tailnet address even
   at home. This keeps Android 17 phones working: Android drops app traffic to
   RFC1918 addresses on Wi-Fi unless the app holds the Local network
@@ -58,6 +57,11 @@ centrally here, in `scripts/lib/homelab_catalog.py` (Caddy), and in
   is exempt. `scripts/sync-tailscale-split-dns` owns this setting and
   `scripts/tests/check-tailnet-split-dns` fails CI if a LAN-routed name would
   resolve to anything but a tailnet address for tailnet clients.
+- Tailnet clients and `route_public_dns: cloudflare-tunnel` names: public
+  resolvers return the Tunnel addresses, so split DNS sends those names to the
+  Mac mini tailnet DNS responder. The responder answers with the Mac mini
+  tailnet address. Caddy then serves the route. Off-network clients that are
+  not on Tailscale still use public DNS, the Tunnel, and Access.
 - A second hostname for the same service and port goes in
   `route_extra_hostnames:` (a second name for one service and port). It gets the same Caddy, UniFi, and Cloudflare
   treatment as `route_hostname`.
@@ -191,16 +195,22 @@ route_public_dns: cloudflare-tunnel
 
 The DNS paths are intentionally different for the same hostname:
 
-- On the LAN, UniFi local DNS answers the public hostname and sends clients to
-  Caddy on the Mac mini bind address.
-- Off the LAN, normal public DNS reaches Cloudflare Tunnel and Access.
+- On the LAN without Tailscale, UniFi local DNS answers the public hostname
+  and sends clients to Caddy on the Mac mini bind address.
+- On the tailnet, Tailscale split DNS sends the hostname to the Mac mini
+  tailnet DNS responder, which answers with the Mac mini tailnet address.
+  Caddy listens on that host, so the client never uses the Tunnel.
+- Off the LAN and off Tailscale, normal public DNS reaches Cloudflare Tunnel
+  and Access.
 
 This is one of several route patterns, not the default for every service. It
 does not require Tailscale for off-LAN users. A phone that is not on the home
 network and is not connected to Tailscale uses public DNS, reaches Cloudflare,
-and gets the Access policy. A phone on the home Wi-Fi uses UniFi DNS and
-reaches Caddy directly, as long as it is not bypassing local DNS with encrypted
-DNS or a manually configured public resolver.
+and gets the Access policy. A phone on the home Wi-Fi without Tailscale uses
+UniFi DNS and reaches Caddy directly, as long as it is not bypassing local DNS
+with encrypted DNS or a manually configured public resolver. A phone with
+Tailscale on uses split DNS even at home, because Tailscale DNS overrides
+UniFi.
 
 Prefer `route_dns_alias_target` when the public Cloudflare hostname has `AAAA`
 records. A local A record override can still allow public IPv6 answers to leak

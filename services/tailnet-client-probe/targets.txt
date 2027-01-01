@@ -14,6 +14,7 @@ instacart-history-service.home.feocco.com
 inventory.home.feocco.com
 laundry-monitor.home.feocco.com
 mealie-planner.home.feocco.com
+mealie.feocco.com
 mealie.home.feocco.com
 pirate-radio.home.feocco.com
 plant-monitor.home.feocco.com

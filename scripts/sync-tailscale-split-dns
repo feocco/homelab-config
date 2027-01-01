@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Route homelab DNS names for tailnet clients to public DNS (Tailscale split DNS).
+"""Route homelab DNS names for tailnet clients (Tailscale split DNS).
 
 Why: UniFi LAN DNS answers *.home.feocco.com with the Mac mini LAN address
 (192.168.1.43). Android 17 treats RFC1918 addresses on Wi-Fi as "local network"
@@ -7,8 +7,15 @@ and drops an app's packets unless it holds ACCESS_LOCAL_NETWORK. Chrome 156 on
 Android 17 can lose that grant (REVOKED_COMPAT) and then loops 32 restarts into
 ERR_TOO_MANY_RETRIES (crbug.com/579403238). Traffic over a VPN interface is not
 "local network", so a phone with Tailscale on works if it resolves homelab
-names to tailnet addresses. Split DNS makes every tailnet client ask Cloudflare,
-which serves the DNS-only tailnet A records written by sync-cloudflare-dns.
+names to tailnet addresses.
+
+home.feocco.com names use Cloudflare public resolvers. Those names have
+DNS-only tailnet A records from sync-cloudflare-dns.
+
+cloudflare-tunnel names such as mealie.feocco.com cannot use public
+resolvers. Public DNS for those names is the Tunnel, so 1.1.1.1 returns
+Cloudflare addresses and the client hits Access. Split DNS sends those
+names to the Mac mini tailnet DNS responder instead.
 """
 
 from __future__ import annotations
@@ -77,6 +84,8 @@ def desired_split_dns(base_dir: pathlib.Path, host_name: str) -> tuple[SplitDns,
     cf = load_cloudflare_sync(base_dir)
     dns_only, tunnel, retired = lan_routed_hostnames(cf, base_dir, host_name)
     answers = {record["name"]: record["value"] for record in cf.desired_records(base_dir, host_name)}
+    host, _services = cf.parse_host_file(base_dir / "hosts" / host_name / "services.yaml")
+    responder = str(host.get("tailnet_addr") or "")
 
     problems: list[str] = []
     for name in sorted(dns_only):
@@ -85,6 +94,14 @@ def desired_split_dns(base_dir: pathlib.Path, host_name: str) -> tuple[SplitDns,
             problems.append(f"{name}: no Cloudflare DNS-only record, so tailnet clients would get NXDOMAIN")
         elif ipaddress.ip_address(value) not in TAILNET_V4:
             problems.append(f"{name}: Cloudflare answer {value} is not a tailnet address")
+    if tunnel:
+        try:
+            responder_ip = ipaddress.ip_address(responder)
+        except ValueError:
+            problems.append(f"{host_name}: tailnet_addr {responder or 'unset'} is not an IP address")
+        else:
+            if responder_ip not in TAILNET_V4:
+                problems.append(f"{host_name}: tailnet_addr {responder} is not a tailnet address")
     if problems:
         raise SystemExit("Split DNS would hand tailnet clients unusable answers:\n- " + "\n- ".join(problems))
 
@@ -92,8 +109,12 @@ def desired_split_dns(base_dir: pathlib.Path, host_name: str) -> tuple[SplitDns,
         f"{name}: retired LAN-only redirect; tailnet clients resolve it from public DNS only"
         for name in sorted(retired)
     ]
-    domains = sorted({split_domain(name) for name in dns_only | tunnel})
-    return {domain: list(SPLIT_DNS_NAMESERVERS) for domain in domains}, warnings
+    desired: SplitDns = {}
+    for name in dns_only:
+        desired[split_domain(name)] = list(SPLIT_DNS_NAMESERVERS)
+    for name in tunnel:
+        desired[split_domain(name)] = [responder]
+    return dict(sorted(desired.items())), warnings
 
 
 def api_key() -> str:

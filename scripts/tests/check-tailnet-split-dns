@@ -3,6 +3,9 @@
 # homelab name to a tailnet address, never the RFC1918 LAN address. Android 17
 # drops app traffic to RFC1918 on Wi-Fi without ACCESS_LOCAL_NETWORK, which
 # Chrome 156 turns into ERR_TOO_MANY_RETRIES.
+#
+# cloudflare-tunnel names cannot use public resolvers: those resolvers return
+# the Tunnel addresses. Split DNS sends them to the Mac mini responder.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -10,9 +13,15 @@ source "${REPO_DIR}/scripts/tests/lib-test-helpers"
 tmp="$(mktemp -d)"
 trap 'rm -rf "${tmp}"' EXIT
 
+tailnet_addr="$(awk '$1 == "tailnet_addr:" { print $2; exit }' "${REPO_DIR}/hosts/macmini/services.yaml")"
+
 "${REPO_DIR}/scripts/sync-tailscale-split-dns" --dry-run >"${tmp}/plan" 2>"${tmp}/warn"
 assert_contains "${tmp}/plan" 'Would set Tailscale split DNS home.feocco.com -> 1.1.1.1, 1.0.0.1'
-assert_contains "${tmp}/plan" 'Would set Tailscale split DNS mealie.feocco.com -> 1.1.1.1, 1.0.0.1'
+assert_contains "${tmp}/plan" "Would set Tailscale split DNS mealie.feocco.com -> ${tailnet_addr}"
+if grep -q 'mealie.feocco.com -> 1.1.1.1' "${tmp}/plan"; then
+  echo "mealie.feocco.com must not use public resolvers for tailnet clients" >&2
+  exit 1
+fi
 
 # Every Cloudflare answer a tailnet client gets for home.feocco.com names is a tailnet address.
 "${REPO_DIR}/scripts/sync-cloudflare-dns" --dry-run | python3 -c '
@@ -31,7 +40,15 @@ echo '{"example.com": ["9.9.9.9"]}' >"${tmp}/unset.json"
 assert_fails "${tmp}/out" env TAILSCALE_API_KEY=test TAILSCALE_SPLIT_DNS_FIXTURE="${tmp}/unset.json" \
   "${REPO_DIR}/scripts/sync-tailscale-split-dns" --check
 assert_contains "${tmp}/out" 'home.feocco.com: unset != '
-echo '{"home.feocco.com": ["1.1.1.1", "1.0.0.1"], "mealie.feocco.com": ["1.1.1.1", "1.0.0.1"], "example.com": ["9.9.9.9"]}' >"${tmp}/ok.json"
+python3 - "${tmp}/ok.json" "${tailnet_addr}" <<'PY'
+import json, pathlib, sys
+path, addr = sys.argv[1], sys.argv[2]
+pathlib.Path(path).write_text(json.dumps({
+    "home.feocco.com": ["1.1.1.1", "1.0.0.1"],
+    "mealie.feocco.com": [addr],
+    "example.com": ["9.9.9.9"],
+}))
+PY
 TAILSCALE_API_KEY=test TAILSCALE_SPLIT_DNS_FIXTURE="${tmp}/ok.json" \
   "${REPO_DIR}/scripts/sync-tailscale-split-dns" --check >"${tmp}/ok"
 assert_contains "${tmp}/ok" 'Tailscale split DNS matches route manifests.'

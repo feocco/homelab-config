@@ -34,13 +34,20 @@ For each hostname in `targets.txt`:
 ## Targets
 
 `targets.txt` is every DNS-only route name from
-`scripts/sync-cloudflare-dns --dry-run`. The probe reads that file at the
-start of every cycle, so a deploy that updates it applies on the next cycle
-even when Compose leaves the container running. `scripts/tests/check-tailnet-client-probe`
-fails CI when it drifts. Regenerate with:
+`scripts/sync-cloudflare-dns --dry-run`, plus every
+`route_public_dns: cloudflare-tunnel` hostname from
+`scripts/generate-tailnet-dns-names`. The tunnel names must resolve to a
+tailnet address through the Mac mini DNS responder. The probe reads that
+file at the start of every cycle, so a deploy that updates it applies on
+the next cycle even when Compose leaves the container running.
+`scripts/tests/check-tailnet-client-probe` fails CI when it drifts.
+Regenerate with:
 
 ```sh
-./scripts/sync-cloudflare-dns --dry-run | sed -E 's/^Would upsert Cloudflare A ([^ ]+) .*/\1/' | LC_ALL=C sort
+{
+  ./scripts/sync-cloudflare-dns --dry-run | sed -E 's/^Would upsert Cloudflare A ([^ ]+) .*/\1/'
+  ./scripts/generate-tailnet-dns-names
+} | sed '/^$/d' | LC_ALL=C sort
 ```
 
 ## Run once by hand
@@ -53,4 +60,6 @@ docker compose run --rm tailnet-client-probe python /src/probe.py --once
 
 The probe checks the server side of the path: DNS answers and HTTPS over the
 tailnet. It cannot see a phone's permission state, so Chrome's own bug can
-still show up for a site reached by a LAN address.
+still show up for a site reached by a LAN address. If the tailnet DNS
+responder is down, `mealie.feocco.com` fails to resolve here and the probe
+alerts.
