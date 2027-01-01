@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import pathlib
 import re
@@ -505,6 +506,8 @@ def route_entries(base_dir: pathlib.Path, host: str | None = None) -> list[dict[
             target_port = manifest.get("route_target_port") or manifest.get("http_port")
             extra_hostnames = manifest.get("route_extra_hostnames")
             extra = [str(value) for value in extra_hostnames if str(value)] if isinstance(extra_hostnames, list) else []
+            allow_cidrs = manifest.get("route_allow_cidrs")
+            cidrs = [str(value) for value in allow_cidrs if str(value)] if isinstance(allow_cidrs, list) else []
             for route_name in [hostname, *extra]:
                 entries.append(
                     {
@@ -528,6 +531,9 @@ def route_entries(base_dir: pathlib.Path, host: str | None = None) -> list[dict[
                         if isinstance(manifest.get("route_auth_bypass_paths"), list)
                         else [],
                         "proxy_secret_env": manifest_value(manifest, "route_proxy_secret_env"),
+                        # Extra hostnames can be LAN/tailnet-only even when the
+                        # primary hostname is a public tunnel route.
+                        "allow_cidrs": cidrs if route_name != hostname else [],
                     }
                 )
     return sorted(entries, key=lambda row: (str(row["hostname"]), str(row["service"])))
@@ -678,6 +684,28 @@ def caddy_config(base_dir: pathlib.Path, host: str | None = None) -> str:
             route_action = f"\t{HSTS_HEADER}\n\treverse_proxy host.docker.internal:{target_port}"
         else:
             route_action = f"\treverse_proxy host.docker.internal:{target_port}"
+        allow_cidrs = [str(value) for value in entry.get("allow_cidrs") or [] if str(value)]
+        if allow_cidrs:
+            if redirect_to or entry.get("auth") in {"authentik_forward_auth", "idp"}:
+                raise SystemExit(
+                    f"{hostname}: route_allow_cidrs is only supported on unauthenticated reverse-proxy extras"
+                )
+            for cidr in allow_cidrs:
+                try:
+                    ipaddress.ip_network(cidr, strict=False)
+                except ValueError as exc:
+                    raise SystemExit(f"{hostname}: invalid route_allow_cidrs entry {cidr}") from exc
+            route_action = "\n".join(
+                [
+                    f"\t@allowed remote_ip {' '.join(allow_cidrs)}",
+                    "\thandle @allowed {",
+                    f"\t\treverse_proxy host.docker.internal:{target_port}",
+                    "\t}",
+                    "\thandle {",
+                    '\t\trespond "Forbidden" 403',
+                    "\t}",
+                ]
+            )
         lines.extend(
             [
                 f"{hostname} {{",
