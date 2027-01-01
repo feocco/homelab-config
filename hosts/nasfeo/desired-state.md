@@ -38,7 +38,8 @@ The checker starts a package only after `synopkg status` confirms it is
 stopped. A status string such as `not started` is stopped. On DSM 6.2.4,
 `synopkg status` exits 4 and prints `package status is stopped but unit is
 active` with `Status: [310]` while the package is running. The checker
-treats status 310 and `unit is active` as running. It does not install a
+treats the package as running only when the exit code is 4 and the output
+contains both `[310]` and `unit is active`. It does not install a
 missing package and it does not downgrade a package.
 
 ## Tailnet and runner

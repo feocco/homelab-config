@@ -361,8 +361,16 @@ dsm624 = (
 )
 if drift.parse_package_status(4, dsm624) != "running":
     fail("DSM 6.2.4 synopkg status 310 must count as running")
-if drift.parse_package_status(4, "package status is stopped but unit is active\n") != "running":
-    fail("DSM 6.2.4 unit is active must count as running")
+if drift.parse_package_status(4, "[310] service failed\n") == "running":
+    fail("exit 4 with only [310] must not count as running")
+if drift.parse_package_status(4, "Status: [310] service failed\n") == "running":
+    fail("exit 4 with Status: [310] and no unit is active must not count as running")
+if drift.parse_package_status(1, dsm624) == "running":
+    fail("exit 1 with both DSM 310 markers must not count as running")
+if drift.parse_package_status(255, dsm624) == "running":
+    fail("exit 255 with both DSM 310 markers must not count as running")
+if drift.parse_package_status(4, "package status is stopped but unit is active\n") == "running":
+    fail("exit 4 with only unit is active must not count as running")
 if drift.parse_package_status(0, "not started\n") != "stopped":
     fail("not started must still count as stopped")
 

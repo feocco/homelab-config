@@ -393,8 +393,8 @@ def parse_package_status(status_code: int, status_text: str) -> str:
         return "running"
     if lowered in {"stopped", "stop", "pkgctl-status-stopped"}:
         return "stopped"
-    # DSM 6.2.4 synopkg status exits 4 and prints this while the package is running.
-    if re.search(r"status:\s*\[310\]", lowered) or "unit is active" in lowered:
+    # DSM 6.2.4 synopkg status exits 4 and prints both markers while running.
+    if status_code == 4 and "[310]" in text and "unit is active" in lowered:
         return "running"
     if re.search(r"\bis started\b", lowered) and "not started" not in lowered:
         return "running"
