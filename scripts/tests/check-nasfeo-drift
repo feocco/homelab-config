@@ -69,6 +69,8 @@ class MockState:
         self.notify_calls = 0
         self.dispatch_calls = 0
         self.dsm_status = 200
+        self.deploy_status = 200
+        self.deploy_in_progress = False
         self.last_seen = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -118,7 +120,11 @@ def start_mock(state: MockState) -> tuple[ThreadingHTTPServer, str]:
                 )
                 return
             if "/actions/workflows/deploy.yml/runs" in self.path:
-                self._send(200, {"workflow_runs": []})
+                if state.deploy_status != 200:
+                    self._send(state.deploy_status, {"message": "unavailable"})
+                    return
+                runs = [{"id": 1}] if state.deploy_in_progress else []
+                self._send(200, {"workflow_runs": runs})
                 return
             if self.path.startswith("/tailnet/-/devices"):
                 self._send(
@@ -179,6 +185,9 @@ def out(text: str, code: int = 0) -> None:
 
 if command.strip() == "printf ok":
     out("ok")
+if scenario.get("docker_down") and command.startswith("docker "):
+    sys.stderr.write("Cannot connect to the Docker daemon\\n")
+    raise SystemExit(1)
 if "watchdog-maintenance" in command or "maintenance" in command and "echo present" in command:
     out("absent\\n")
 if ".nasfeo-drift-write" in command:
@@ -281,6 +290,7 @@ state=enabled
         "missing_containers": [],
         "inspect_error": {},
         "docker_top_fail": False,
+        "docker_down": False,
         "scheduled_tasks": tasks,
     }
 
@@ -471,17 +481,17 @@ try:
             fail(f"Tailscale attempts should cap at 3: {saved}")
         if checks.get("package:Docker", {}).get("attempts") != 3:
             fail(f"Docker attempts should cap at 3: {saved}")
-        if mock_state.notify_calls != 2:
+        if mock_state.notify_calls != 1:
             fail(
-                "failed delivery should retry on the next run, "
+                "failed delivery should send once after 5 consecutive failures, "
                 f"got {mock_state.notify_calls} calls"
             )
         mock_state.notify_status = 200
         retry = run(["--state-dir", str(notice_state)], env=env)
-        if mock_state.notify_calls != 3:
+        if mock_state.notify_calls != 2:
             fail(f"failed notice must retry:\n{retry.stdout} calls={mock_state.notify_calls}")
         again = run(["--state-dir", str(notice_state)], env=env)
-        if mock_state.notify_calls != 3:
+        if mock_state.notify_calls != 2:
             fail(f"successful notice must not repeat:\n{again.stdout} calls={mock_state.notify_calls}")
         if "already delivered for these checks" not in again.stdout:
             fail(f"second notice after delivery must be skipped:\n{again.stdout}")
@@ -499,37 +509,141 @@ try:
         saved = json.loads((notice_state / "state.json").read_text(encoding="utf-8"))
         if (saved.get("checks") or {}).get("package:Git", {}).get("attempts") != 3:
             fail(f"Git attempts should cap at 3 after its own delay: {saved}")
-        if mock_state.notify_calls != 4:
+        if mock_state.notify_calls != 3:
             fail(
                 "new failure must send its own notice after earlier checks were notified, "
                 f"got {mock_state.notify_calls}"
             )
 
-        # NAS unreachable: skip remediation, send exactly one notice.
+        def run_notice_case(label: str, state_dir: Path, case_env: dict[str, str], expect_skip: str) -> subprocess.CompletedProcess[str]:
+            mock_state.notify_calls = 0
+            mock_state.notify_status = 200
+            last = None
+            for index in range(8):
+                last = run(["--state-dir", str(state_dir)], env=case_env)
+                if index < 4 and mock_state.notify_calls:
+                    fail(f"{label} notified before 5 consecutive failures:\n{last.stdout}")
+            if last is None:
+                fail(f"{label} produced no output")
+            if expect_skip not in last.stdout:
+                fail(f"{label} missing skip text {expect_skip!r}:\n{last.stdout}")
+            if mock_state.notify_calls != 1:
+                fail(f"{label} must send exactly one notice, got {mock_state.notify_calls}:\n{last.stdout}")
+            return last
+
+        # Docker unavailable, runner offline, GitHub reports the runner offline.
+        mock_state.dsm_status = 200
+        mock_state.runners_status = 200
+        mock_state.runner_online = False
+        mock_state.deploy_status = 200
+        mock_state.deploy_in_progress = False
+        scenario = healthy_scenario()
+        scenario["docker_down"] = True
+        write_fake_ssh(ssh, log_path, scenario)
+        docker_offline_state = home / "docker-offline-state"
+        docker_offline_state.mkdir()
+        docker_offline = run_notice_case(
+            "docker-down GitHub-offline",
+            docker_offline_state,
+            live_env(base, ssh, home),
+            "process listing failed",
+        )
+        ssh_log = Path(str(ssh) + ".log").read_text(encoding="utf-8")
+        if "docker restart github-runner-homelab" in ssh_log:
+            fail(f"docker-down GitHub-offline restarted the runner:\n{docker_offline.stdout}{ssh_log}")
+        print("--- docker-down GitHub-offline ---")
+        print(docker_offline.stdout)
+        print(f"notify_calls={mock_state.notify_calls}")
+
+        # Docker unavailable, runner offline, GitHub runners API returns 403.
+        mock_state.runners_status = 403
+        write_fake_ssh(ssh, log_path, scenario)
+        docker_403_state = home / "docker-403-state"
+        docker_403_state.mkdir()
+        docker_403 = run_notice_case(
+            "docker-down 403",
+            docker_403_state,
+            live_env(base, ssh, home),
+            "process listing failed",
+        )
+        ssh_log = Path(str(ssh) + ".log").read_text(encoding="utf-8")
+        if "docker restart github-runner-homelab" in ssh_log:
+            fail(f"docker-down 403 restarted the runner:\n{docker_403.stdout}{ssh_log}")
+        print("--- docker-down 403 ---")
+        print(docker_403.stdout)
+        print(f"notify_calls={mock_state.notify_calls}")
+
+        # Deploy stuck in progress still notifies once.
+        mock_state.runners_status = 200
+        mock_state.runner_online = True
+        mock_state.deploy_in_progress = True
+        scenario = healthy_scenario()
+        scenario["stopped_packages"] = ["Tailscale"]
+        write_fake_ssh(ssh, log_path, scenario)
+        deploy_busy_state = home / "deploy-busy-state"
+        deploy_busy_state.mkdir()
+        deploy_busy = run_notice_case(
+            "deploy in progress",
+            deploy_busy_state,
+            live_env(base, ssh, home),
+            "Deploy workflow run is in progress",
+        )
+        print("--- deploy in progress ---")
+        print(deploy_busy.stdout)
+        print(f"notify_calls={mock_state.notify_calls}")
+
+        # Unreadable Deploy status still notifies once.
+        mock_state.deploy_in_progress = False
+        mock_state.deploy_status = 500
+        write_fake_ssh(ssh, log_path, scenario)
+        deploy_unknown_state = home / "deploy-unknown-state"
+        deploy_unknown_state.mkdir()
+        deploy_unknown = run_notice_case(
+            "unreadable Deploy status",
+            deploy_unknown_state,
+            live_env(base, ssh, home),
+            "Deploy workflow state could not be read",
+        )
+        print("--- unreadable Deploy status ---")
+        print(deploy_unknown.stdout)
+        print(f"notify_calls={mock_state.notify_calls}")
+
+        # NAS unreachable: skip remediation, send exactly one notice, no mutating SSH.
         mock_state.dsm_status = 503
+        mock_state.deploy_status = 200
         mock_state.notify_calls = 0
         mock_state.notify_status = 200
         down_ssh = home / "down-ssh"
-        down_ssh.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        down_log = home / "down-ssh.log"
+        down_ssh.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + str(down_log) + "'\nexit 1\n",
+            encoding="utf-8",
+        )
         down_ssh.chmod(down_ssh.stat().st_mode | stat.S_IEXEC)
+        down_log.write_text("", encoding="utf-8")
         down_state = home / "down-state"
         down_state.mkdir()
         down_env = live_env(base, down_ssh, home)
-        first_down = run(["--state-dir", str(down_state)], env=down_env)
-        if mock_state.notify_calls:
-            fail(f"first NAS-down run must not notify yet:\n{first_down.stdout}")
-        second_down = run(["--state-dir", str(down_state)], env=down_env)
-        if "maintenance state could not be read" not in second_down.stdout:
-            fail(f"NAS-down run must skip remediation:\n{second_down.stdout}")
+        last_down = None
+        for index in range(8):
+            last_down = run(["--state-dir", str(down_state)], env=down_env)
+            if index < 4 and mock_state.notify_calls:
+                fail(f"NAS-down notified before 5 consecutive failures:\n{last_down.stdout}")
+        if last_down is None or "maintenance state could not be read" not in last_down.stdout:
+            fail(f"NAS-down run must skip remediation:\n{'' if last_down is None else last_down.stdout}")
         if mock_state.notify_calls != 1:
             fail(
-                "unreachable NAS must send exactly one notice after the threshold, "
-                f"got {mock_state.notify_calls}:\n{second_down.stdout}"
+                "unreachable NAS must send exactly one notice, "
+                f"got {mock_state.notify_calls}:\n{last_down.stdout}"
             )
-        for _ in range(6):
-            run(["--state-dir", str(down_state)], env=down_env)
-        if mock_state.notify_calls != 1:
-            fail(f"NAS-down notices must stay at one, got {mock_state.notify_calls}")
+        down_commands = down_log.read_text(encoding="utf-8")
+        for mutating in ("synopkg start", "docker start", "docker restart", "nasfeo-drift-write"):
+            if mutating in down_commands:
+                fail(f"unreachable NAS ran mutating SSH command {mutating}:\n{down_commands}")
+        print("--- unreachable NAS ---")
+        print(last_down.stdout)
+        print(f"notify_calls={mock_state.notify_calls}")
+        print("mutating_ssh=none")
 finally:
     server.shutdown()
 

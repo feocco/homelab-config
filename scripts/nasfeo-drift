@@ -875,10 +875,15 @@ def maintenance_state(spec: dict[str, Any], ssh_host: str = "", ssh_user: str = 
         + "; file="
         + nas_file
         + "; "
-        "if [ ! -e \"$parent\" ]; then echo absent; "
-        "elif [ ! -d \"$parent\" ] || [ ! -r \"$parent\" ] || [ ! -x \"$parent\" ]; then echo unknown; "
-        "elif [ -e \"$file\" ]; then echo present; "
-        "else echo absent; fi",
+        "path=\"$parent\"; "
+        "while [ \"$path\" != \"/\" ] && [ \"$path\" != \".\" ] && [ \"$path\" != \"\" ]; do "
+        "if [ -e \"$path\" ]; then "
+        "if [ ! -r \"$path\" ] || [ ! -x \"$path\" ]; then echo unknown; exit 0; fi; "
+        "break; "
+        "fi; "
+        "path=$(dirname \"$path\"); "
+        "done; "
+        "if [ -e \"$file\" ]; then echo present; else echo absent; fi",
     )
     if code != 0:
         return "unknown"
@@ -1008,9 +1013,9 @@ def remediate_live(
                 {"ref": "main", "inputs": {"host": "nasfeo", "service": service}},
             )
             entry["attempts"] = int(entry.get("attempts") or 0) + 1
+            dispatched = True
             if status in {200, 204}:
                 state.setdefault("dispatch", {})[service] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-                dispatched = True
             actions.append(f"redeploy-container {service} dispatch_status={status}")
         elif action == "disable-key-expiry":
             status, body = request_json("GET", f"{tailscale_api()}/tailnet/-/devices", token_ts)
@@ -1101,10 +1106,15 @@ def checks_past_threshold(report: Report, state: dict[str, Any], threshold: int)
     return ready
 
 
-def pending_notice_checks(report: Report, state: dict[str, Any], threshold: int) -> list[Check]:
+def notice_after_runs(threshold: int, cap: int) -> int:
+    return threshold + cap
+
+
+def pending_notice_checks(report: Report, state: dict[str, Any], notice_after: int) -> list[Check]:
     pending: list[Check] = []
-    for check in checks_past_threshold(report, state, threshold):
-        if not check_entry(state, check.name).get("notified"):
+    for check in report.failed:
+        consecutive = int(check_entry(state, check.name).get("consecutive") or 0)
+        if consecutive >= notice_after and not check_entry(state, check.name).get("notified"):
             pending.append(check)
     return pending
 
@@ -1113,11 +1123,11 @@ def maybe_notify(
     spec: dict[str, Any],
     state: dict[str, Any],
     report: Report,
-    threshold: int,
+    notice_after: int,
     message: str,
     dry_run: bool,
 ) -> None:
-    pending = pending_notice_checks(report, state, threshold)
+    pending = pending_notice_checks(report, state, notice_after)
     if not pending:
         print("notify skipped: already delivered for these checks")
         return
@@ -1195,7 +1205,20 @@ def main() -> int:
         state["incident"] = now
     threshold = int(spec.get("consecutive_failures_before_remediation") or 2)
     cap = int(spec.get("max_remediation_attempts") or 3)
+    notice_after = notice_after_runs(threshold, cap)
     ready = checks_past_threshold(report, state, threshold)
+
+    def finish_failed(current: Report) -> int:
+        maybe_notify(
+            spec,
+            state,
+            current,
+            notice_after,
+            "nasfeo drift remains",
+            args.dry_run,
+        )
+        persist(state)
+        return 1
 
     if not ready:
         print(f"remediation deferred: no check has failed {threshold} consecutive runs")
@@ -1216,34 +1239,15 @@ def main() -> int:
         return 1
     if maint == "unknown":
         print("remediation skipped: maintenance state could not be read")
-        maybe_notify(
-            spec,
-            state,
-            report,
-            threshold,
-            "nasfeo drift remains and remediation could not run",
-            args.dry_run,
-        )
-        persist(state)
-        return 1
+        return finish_failed(report)
 
     deploy_state = deploy_running(os.environ.get("GITHUB_TOKEN", "").strip())
     if deploy_state is True:
         print("remediation skipped: a Deploy workflow run is in progress")
-        persist(state)
-        return 1
+        return finish_failed(report)
     if deploy_state is None and args.fixture is None:
         print("remediation skipped: Deploy workflow state could not be read")
-        maybe_notify(
-            spec,
-            state,
-            report,
-            threshold,
-            "nasfeo drift remains and Deploy state could not be read",
-            args.dry_run,
-        )
-        persist(state)
-        return 1
+        return finish_failed(report)
 
     ready_report = Report(
         checks=ready,
@@ -1251,24 +1255,13 @@ def main() -> int:
         skipped_reason=report.skipped_reason,
         runner_online=report.runner_online,
     )
-    if incident_stuck(ready_report, state, cap) and all(
+    remediable_ready = [check for check in ready if check.remediate]
+    if remediable_ready and all(
         int(check_entry(state, check.name).get("attempts") or 0) >= cap
-        for check in ready
-        if check.remediate
+        for check in remediable_ready
     ):
-        remediable_ready = [check for check in ready if check.remediate]
-        if remediable_ready or int(state.get("rounds") or 0) >= cap:
-            print("remediation stopped: per-check attempts reached the cap")
-            maybe_notify(
-                spec,
-                state,
-                report,
-                threshold,
-                "nasfeo drift remains after remediation attempts",
-                args.dry_run,
-            )
-            persist(state)
-            return 1
+        print("remediation stopped: per-check attempts reached the cap")
+        return finish_failed(report)
 
     state["rounds"] = int(state.get("rounds") or 0) + 1
     if args.fixture is not None:
@@ -1289,44 +1282,24 @@ def main() -> int:
                 entry = check_entry(state, check.name)
                 if int(entry.get("attempts") or 0) < cap:
                     entry["attempts"] = int(entry.get("attempts") or 0) + 1
-            if incident_stuck(ready_report, state, cap):
-                maybe_notify(
-                    spec,
-                    state,
-                    report,
-                    threshold,
-                    "nasfeo drift remains after remediation attempts",
-                    args.dry_run,
-                )
-    else:
-        actions = remediate_live(spec, host_doc, ready_report, ssh_user, args.dry_run, state, cap)
-        for line in actions:
-            print(line)
-        if not args.dry_run:
-            report = live_checks(spec, host_doc, ssh_user, False)
-            apply_simulation(report, args.simulate_failure)
-            print("recheck:")
-            print_report(report)
-            if not report.failed:
-                state = empty_state() | {"updated_at": now}
-            else:
-                reset_recovered_checks(report, state)
-                ready_after = checks_past_threshold(report, state, threshold)
-                stuck_report = Report(checks=ready_after, runner_online=report.runner_online)
-                if incident_stuck(stuck_report, state, cap):
-                    maybe_notify(
-                        spec,
-                        state,
-                        report,
-                        threshold,
-                        "nasfeo drift remediation failed",
-                        False,
-                    )
-                elif report.failed:
-                    print("remediation did not restore desired state")
+        return finish_failed(report)
 
-    persist(state)
-    return 0 if not report.failed else 1
+    actions = remediate_live(spec, host_doc, ready_report, ssh_user, args.dry_run, state, cap)
+    for line in actions:
+        print(line)
+    if not args.dry_run:
+        report = live_checks(spec, host_doc, ssh_user, False)
+        apply_simulation(report, args.simulate_failure)
+        print("recheck:")
+        print_report(report)
+        if not report.failed:
+            state = empty_state() | {"updated_at": now}
+            persist(state)
+            return 0
+        reset_recovered_checks(report, state)
+        if report.failed:
+            print("remediation did not restore desired state")
+    return finish_failed(report)
 
 
 if __name__ == "__main__":

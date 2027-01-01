@@ -84,8 +84,8 @@ Each check may try at most 3 times. The checker skips remediation when:
 - the Deploy workflow state cannot be read
 - `--dry-run` is set
 
-When maintenance or Deploy state cannot be read, the checker still sends
-the once-per-check notice after that check's threshold.
+A check that stays failed for 5 consecutive runs sends one notice,
+whether remediation ran, was skipped, or waited behind a Deploy.
 
 Allowed actions:
 
@@ -106,11 +106,11 @@ Forbidden actions:
 - install missing packages
 
 Joe is notified through homelab-functions `notify_joe` with
-`source_bot` set to `Engineer Bot` when remediation fails, or when
-remediation cannot run because maintenance or Deploy state is unreadable.
-The checker sends one notice for the checks that are due, tracks delivery
-per check, and retries only when delivery failed. A later, different
-failure gets its own notice.
+`source_bot` set to `Engineer Bot` after a check has failed for 5
+consecutive runs. The checker sends one notice for the checks that are
+due, marks a check notified only when that notice is delivered, and
+retries only when delivery failed. A later, different failure gets its
+own notice.
 
 ## Pause the checker
 
