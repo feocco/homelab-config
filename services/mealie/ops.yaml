@@ -23,6 +23,11 @@ route_https: true
 route_dns: unifi
 route_dns_alias_target: mealie.home.feocco.com
 route_public_dns: cloudflare-tunnel
+route_extra_hostnames:
+  - mealie.home.feocco.com
+route_allow_cidrs:
+  - 100.64.0.0/10
+  - 192.168.1.0/24
 dashboard_name: Mealie
 dashboard_group: Daily Ops
 dashboard_description: Recipes and meal planning

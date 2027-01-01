@@ -204,8 +204,6 @@ def desired_records(base_dir: pathlib.Path, host_name: str) -> list[dict[str, st
         if not hostnames or manifest.get("route_https") is not True:
             continue
         active_hostnames.update(hostnames)
-        if str(manifest.get("route_public_dns") or "cloudflare-dns-only") == "cloudflare-tunnel":
-            continue
         tailscale_service = str(manifest.get("route_tailscale_service") or "")
         if tailscale_service:
             if tailscale_service not in named_services:
@@ -213,6 +211,14 @@ def desired_records(base_dir: pathlib.Path, host_name: str) -> list[dict[str, st
             value = named_services[tailscale_service]
         else:
             value = tailnet_addr
+        public_dns = str(manifest.get("route_public_dns") or "cloudflare-dns-only")
+        if public_dns == "cloudflare-tunnel":
+            # The tunnel hostname stays Cloudflare-managed. Extra *.home names
+            # still need DNS-only A records so tailnet clients can reach Caddy.
+            for hostname in hostnames[1:]:
+                if hostname == "home.feocco.com" or hostname.endswith(".home.feocco.com"):
+                    records.append({"service": service, "type": "A", "name": hostname, "value": value})
+            continue
         for hostname in hostnames:
             records.append({"service": service, "type": "A", "name": hostname, "value": value})
     if services.get("caddy", {}).get("enabled") is not False:
@@ -222,7 +228,7 @@ def desired_records(base_dir: pathlib.Path, host_name: str) -> list[dict[str, st
                 continue
             # Keep every documented retired hostname, not only those with a
             # named Tailscale service. Otherwise prune would delete redirects
-            # such as homarr.home.feocco.com and mealie.home.feocco.com.
+            # such as homarr.home.feocco.com and pirate-radio.home.feocco.com.
             tailscale_service = route.get("tailscale_service", "")
             if tailscale_service:
                 if tailscale_service not in named_services:

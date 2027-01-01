@@ -4,7 +4,9 @@
 Every hostname under home.feocco.com (route_hostname or route_extra_hostnames)
 must use the central path: Caddy HTTPS (route_https: true) + UniFi LAN DNS
 (route_dns: unifi) + Cloudflare DNS-only A record to the host tailnet address
-(route_public_dns unset or cloudflare-dns-only). See services/caddy/README.md "Default route convention".
+(route_public_dns unset or cloudflare-dns-only). An extra *.home hostname on a
+service whose primary route is a Cloudflare Tunnel name outside home.feocco.com
+still uses that home path. See services/caddy/README.md "Default route convention".
 """
 import pathlib
 import re
@@ -37,8 +39,17 @@ for ops in sorted(REPO.glob("services/*/ops.yaml")):
             errors.append(f"{service}: {name} must set route_https: true")
         if scalar("route_dns") != "unifi":
             errors.append(f"{service}: {name} must set route_dns: unifi")
-        if scalar("route_public_dns") not in ("", "cloudflare-dns-only"):
-            errors.append(f"{service}: {name} under {DOMAIN} must not use route_public_dns={scalar('route_public_dns')}")
+        public_dns = scalar("route_public_dns")
+        primary = scalar("route_hostname")
+        extra_of_tunnel = (
+            name != primary
+            and public_dns == "cloudflare-tunnel"
+            and not (primary == DOMAIN or primary.endswith("." + DOMAIN))
+        )
+        if extra_of_tunnel:
+            continue
+        if public_dns not in ("", "cloudflare-dns-only"):
+            errors.append(f"{service}: {name} under {DOMAIN} must not use route_public_dns={public_dns}")
 
 if errors:
     print("Route convention violations:", *errors, sep="\n  ", file=sys.stderr)
