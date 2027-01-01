@@ -60,7 +60,7 @@ extra_containers:
   - github-runner-homelab
 
 schedules:
-  - name: hl-snapshot hourly
+  - name: hl-snapshot hourly (docker, home-assistant-backup)
     kind: snapshot
   - name: hl-runner-watchdog
     kind: watchdog

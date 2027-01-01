@@ -88,7 +88,7 @@ access on the `docker` share's ACL and any NAS user could read it over SMB.
 
 ## Rollback
 
-- NAS: delete DSM Task Scheduler task `hl-snapshot hourly`, then
+- NAS: delete DSM Task Scheduler task `hl-snapshot hourly (docker, home-assistant-backup)`, then
   `sudo synosharesnapshot delete <share> <snapshot>` for each snapshot; remove
   `/usr/local/bin/hl-snapshot`.
 - NAS Time Machine: turn off Time Machine in File Services, SMB, Advanced; delete the

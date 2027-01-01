@@ -2,6 +2,8 @@
 
 This is the written desired state for nasfeo. `scripts/nasfeo-drift` checks it.
 The machine-readable copy is `hosts/nasfeo/desired-state.yaml`.
+The checker reads that file and `hosts/nasfeo/services.yaml` with the
+Python standard library. The Mac mini runner does not need PyYAML.
 
 The Mac mini runner runs the check every 30 minutes. The check still reports
 when the NAS is down, because it does not run on nasfeo.
@@ -33,8 +35,12 @@ These Package Center packages are installed and running:
 Package Center trust level is Synology-only.
 
 The checker starts a package only after `synopkg status` confirms it is
-stopped. A status string such as `not started` is stopped. It does not
-install a missing package and it does not downgrade a package.
+stopped. A status string such as `not started` is stopped. On DSM 6.2.4,
+`synopkg status` exits 4 and prints `package status is stopped but unit is
+active` with `Status: [310]` while the package is running. The checker
+treats the package as running only when the exit code is 4 and the output
+contains both `[310]` and `unit is active`. It does not install a
+missing package and it does not downgrade a package.
 
 ## Tailnet and runner
 
@@ -66,8 +72,9 @@ offline, because that job runs on the nasfeo runner.
 
 ## Schedules and photos
 
-- DSM Task Scheduler task `hl-snapshot hourly` is enabled in
-  `/usr/syno/etc/scheduled_tasks` (`state=enabled`).
+- DSM Task Scheduler task `hl-snapshot hourly (docker, home-assistant-backup)`
+  is enabled in `/usr/syno/etc/scheduled_tasks` (`state=enabled`). The
+  checker matches that exact name.
 - DSM Task Scheduler task `hl-runner-watchdog` is enabled in that same
   file.
 - Photo share `/volume1/photo` exists and is not empty.
