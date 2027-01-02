@@ -89,8 +89,9 @@ mkdir -p "${stale_tmp}/services"
 printf '# Streaming Sessions\n' > "${stale_tmp}/services/streaming-sessions.md"
 printf '# leftover kafka\n' > "${stale_tmp}/services/streaming-sessions-kafka.md"
 printf '# leftover postgres\n' > "${stale_tmp}/services/streaming-sessions-postgres.md"
+printf '# Mealie Planner\n' > "${stale_tmp}/services/mealie-planner.md"
 "${REPO_DIR}/scripts/generate-docs-service-index" --output "${stale_tmp}/service-index.md"
-for stale in streaming-sessions.md streaming-sessions-kafka.md streaming-sessions-postgres.md; do
+for stale in streaming-sessions.md streaming-sessions-kafka.md streaming-sessions-postgres.md mealie-planner.md; do
   if [[ -f "${stale_tmp}/services/${stale}" ]]; then
     echo "Docs generator must delete retired service page ${stale}" >&2
     exit 1
@@ -98,6 +99,10 @@ for stale in streaming-sessions.md streaming-sessions-kafka.md streaming-session
 done
 if grep -qi 'streaming' "${stale_tmp}/service-index.md" "${stale_tmp}/services-nav.yaml"; then
   echo "Generated docs index and nav must not advertise streaming-sessions" >&2
+  exit 1
+fi
+if grep -qi 'mealie-planner' "${stale_tmp}/service-index.md" "${stale_tmp}/services-nav.yaml"; then
+  echo "Generated docs index and nav must not advertise mealie-planner" >&2
   exit 1
 fi
 rm -rf "${stale_tmp}"

@@ -67,10 +67,6 @@ services:
     path: services/mealie
     enabled: true
 
-  mealie-planner:
-    path: services/mealie-planner
-    enabled: true
-
   instacart-history-service:
     path: services/instacart-history-service
     enabled: true

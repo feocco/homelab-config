@@ -10,3 +10,4 @@ services:
   - streaming-sessions
   - streaming-sessions-kafka
   - streaming-sessions-postgres
+  - mealie-planner

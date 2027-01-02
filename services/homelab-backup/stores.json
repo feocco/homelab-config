@@ -95,13 +95,6 @@
       "source": "data/app/users"
     },
     {
-      "service": "mealie-planner",
-      "name": "planner",
-      "kind": "sqlite",
-      "path": "/stores/mealie-planner/data/planner.sqlite3",
-      "source": "data/planner.sqlite3"
-    },
-    {
       "service": "pirate-radio",
       "name": "pirate-radio",
       "kind": "postgres",

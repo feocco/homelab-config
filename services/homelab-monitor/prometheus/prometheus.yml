@@ -81,11 +81,6 @@ scrape_configs:
           service: hello-nas
           host: macmini
       - targets:
-          - http://host.docker.internal:8097/health
-        labels:
-          service: mealie-planner
-          host: macmini
-      - targets:
           - http://host.docker.internal:8104/health
         labels:
           service: bedtime
