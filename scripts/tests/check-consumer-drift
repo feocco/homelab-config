@@ -1,35 +1,21 @@
 #!/usr/bin/env python3
-"""Compare effective consumer config between two repo roots.
-
-Generalizes check-compose-logging --compare-resolved. Reloads both trees;
-does not trust dump JSON. Exit 0 only when every consumer matches.
-
-Usage:
-  scripts/tests/check-consumer-drift
-  scripts/tests/check-consumer-drift --self-test
-  scripts/tests/check-consumer-drift --dump-resolved [REPO]
-  scripts/tests/check-consumer-drift --compare-resolved BASELINE_ROOT CANDIDATE_ROOT
-"""
+"""Compare effective consumer config between two repo roots."""
 
 from __future__ import annotations
 
 import argparse
-import importlib.machinery
-import importlib.util
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 REPO = Path(__file__).resolve().parents[2]
-SRE_CATALOG = Path("services/homelab-sre-agent/config/services.yaml")
+SCRIPTS = REPO / "scripts" / "tests"
 PROM = Path("services/homelab-monitor/prometheus/prometheus.yml")
-RULES = Path("services/homelab-monitor/grafana/provisioning/alerting/rules.yml")
-PROBE_TARGETS = Path("services/tailnet-client-probe/targets.txt")
+SRE = Path("services/homelab-sre-agent/config/services.yaml")
 HOMEPAGE_PROBE = """\
       - targets:
           - http://host.docker.internal:7576/
@@ -38,337 +24,159 @@ HOMEPAGE_PROBE = """\
           host: macmini
 """
 
-
-def load_script(name: str) -> Any:
-    path = REPO / "scripts" / "tests" / name
-    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(path))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot import {path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[loader.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-LOGGING = load_script("check-compose-logging")
-SRE = load_script("check-sre-services-catalog")
-BLACKBOX = load_script("check-blackbox-targets")
-
-
-class CheckError(ValueError):
-    """Consumer config cannot be loaded or compared."""
-
-
-def load_yaml(path: Path) -> Any:
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise CheckError(f"{path}: {exc.strerror or exc}") from exc
-    try:
-        return yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        raise CheckError(f"{path}: not valid YAML ({exc})") from exc
-
-
-def resolve_sre(root: Path) -> dict[str, Any]:
-    path = root / SRE_CATALOG
-    try:
-        return SRE.dump_resolved(SRE.load_catalog(path))
-    except SRE.CatalogError as exc:
-        raise CheckError(str(exc)) from exc
-
-
-def resolve_blackbox(root: Path) -> list[dict[str, Any]]:
-    payload = load_yaml(root / PROM)
-    if not isinstance(payload, dict):
-        raise CheckError(f"{PROM}: must contain a YAML mapping")
-    probes: list[dict[str, Any]] = []
-    for job in payload.get("scrape_configs") or []:
-        if not isinstance(job, dict):
-            continue
-        params = job.get("params") or {}
-        modules = params.get("module") if isinstance(params, dict) else None
-        metrics_path = job.get("metrics_path")
-        if metrics_path != "/probe" and not modules:
-            continue
-        module = ""
-        if isinstance(modules, list) and modules:
-            module = str(modules[0])
-        elif isinstance(modules, str):
-            module = modules
-        job_name = str(job.get("job_name") or "")
-        for static in job.get("static_configs") or []:
-            if not isinstance(static, dict):
+# Nested scrape jobs, restart regex, and Serve maps cannot dump as a file plus key.
+RENDER = r"""
+import importlib.machinery, importlib.util, json, sys, yaml
+from pathlib import Path
+mode, root = sys.argv[1], Path(sys.argv[2])
+try:
+    if mode == "blackbox":
+        payload = yaml.safe_load((root / "services/homelab-monitor/prometheus/prometheus.yml").read_text())
+        probes = []
+        for job in payload.get("scrape_configs") or []:
+            params = job.get("params") or {}
+            modules = params.get("module") if isinstance(params, dict) else None
+            if job.get("metrics_path") != "/probe" and not modules:
                 continue
-            labels = {
-                str(key): str(value)
-                for key, value in (static.get("labels") or {}).items()
-            }
-            for target in static.get("targets") or []:
-                probes.append(
-                    {
-                        "job": job_name,
-                        "labels": labels,
-                        "module": module,
-                        "target": str(target),
-                    }
-                )
-    probes.sort(
-        key=lambda item: (
-            item["job"],
-            item["target"],
-            item["module"],
-            json.dumps(item["labels"], sort_keys=True),
-        )
-    )
-    return probes
+            module = str(modules[0] if isinstance(modules, list) and modules else (modules or ""))
+            for static in job.get("static_configs") or []:
+                labels = {str(k): str(v) for k, v in (static.get("labels") or {}).items()}
+                for target in static.get("targets") or []:
+                    probes.append({"job": str(job.get("job_name") or ""), "labels": labels, "module": module, "target": str(target)})
+        probes.sort(key=lambda item: (item["job"], item["target"], item["module"], json.dumps(item["labels"], sort_keys=True)))
+        print(json.dumps(probes, sort_keys=True))
+    elif mode == "grafana_restart":
+        path = Path(sys.argv[3]) / "check-blackbox-targets"
+        loader = importlib.machinery.SourceFileLoader("check_blackbox_targets", str(path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        helper = importlib.util.module_from_spec(spec)
+        loader.exec_module(helper)
+        text = (root / "services/homelab-monitor/grafana/provisioning/alerting/rules.yml").read_text()
+        print(json.dumps(sorted(helper.restart_names(text))))
+    elif mode == "tailnet_client_probe":
+        lines = (root / "services/tailnet-client-probe/targets.txt").read_text().splitlines()
+        print(json.dumps(sorted(line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#"))))
+    elif mode == "tailscale_serve":
+        handlers = []
+        for path in sorted(root.glob("hosts/*/tailscale-serve.yaml")):
+            payload = yaml.safe_load(path.read_text()) or {}
+            host = path.parent.name
+            for name, raw in (payload.get("services") or {}).items():
+                entry = raw if isinstance(raw, dict) else {}
+                handlers.append({"enabled": bool(entry.get("enabled")), "host": host, "http_port": entry.get("http_port"), "kind": "legacy", "name": str(name), "target": entry.get("target") or ""})
+            for name, raw in (payload.get("named_services") or {}).items():
+                entry = raw if isinstance(raw, dict) else {}
+                handlers.append({"enabled": bool(entry.get("enabled")), "host": host, "kind": "named", "name": str(name), "service": entry.get("service") or "", "tailvip": entry.get("tailvip") or "", "target": entry.get("target") or "", "tcp_port": entry.get("tcp_port")})
+        handlers.sort(key=lambda item: (item["host"], item["kind"], item["name"]))
+        print(json.dumps(handlers, sort_keys=True))
+    else:
+        raise SystemExit(f"unknown consumer {mode}")
+except Exception as exc:
+    raise SystemExit(f"{mode}: {exc.__class__.__name__}: {exc}") from None
+"""
+
+CONSUMERS = (
+    ("sre_catalog", [str(SCRIPTS / "check-sre-services-catalog"), "--dump-resolved", "{root}/services/homelab-sre-agent/config/services.yaml"]),
+    ("blackbox", [sys.executable, "-c", RENDER, "blackbox", "{root}"]),
+    ("grafana_restart", [sys.executable, "-c", RENDER, "grafana_restart", "{root}", str(SCRIPTS)]),
+    ("tailnet_client_probe", [sys.executable, "-c", RENDER, "tailnet_client_probe", "{root}"]),
+    ("tailscale_serve", [sys.executable, "-c", RENDER, "tailscale_serve", "{root}"]),
+)
 
 
-def resolve_restart(root: Path) -> list[str]:
-    path = root / RULES
+def short_error(text: str, fallback: str) -> str:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return fallback
+    if lines[0].startswith("FAIL "):
+        return lines[0][5:]
+    return lines[-1] if any(line.startswith("Traceback") for line in lines) else lines[0]
+
+
+def run(argv: list[str], root: Path) -> Any:
+    cmd = [part.replace("{root}", str(root)) for part in argv]
+    proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise ValueError(short_error(proc.stderr or proc.stdout, f"{cmd[0]} failed"))
     try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise CheckError(f"{path}: {exc.strerror or exc}") from exc
-    try:
-        return sorted(BLACKBOX.restart_names(text))
-    except SystemExit as exc:
-        raise CheckError(str(exc)) from exc
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{cmd[0]}: render did not print JSON ({exc})") from exc
 
 
-def resolve_probe_targets(root: Path) -> list[str]:
-    path = root / PROBE_TARGETS
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
-        raise CheckError(f"{path}: {exc.strerror or exc}") from exc
-    return sorted(
-        line.strip()
-        for line in lines
-        if line.strip() and not line.lstrip().startswith("#")
-    )
-
-
-def resolve_serve(root: Path) -> list[dict[str, Any]]:
-    handlers: list[dict[str, Any]] = []
-    for path in sorted(root.glob("hosts/*/tailscale-serve.yaml")):
-        payload = load_yaml(path) or {}
-        if not isinstance(payload, dict):
-            raise CheckError(f"{path.relative_to(root)}: must contain a YAML mapping")
-        host = path.parent.name
-        for name, raw in (payload.get("services") or {}).items():
-            entry = raw if isinstance(raw, dict) else {}
-            handlers.append(
-                {
-                    "enabled": bool(entry.get("enabled")),
-                    "host": host,
-                    "http_port": entry.get("http_port"),
-                    "kind": "legacy",
-                    "name": str(name),
-                    "target": entry.get("target") or "",
-                }
-            )
-        for name, raw in (payload.get("named_services") or {}).items():
-            entry = raw if isinstance(raw, dict) else {}
-            handlers.append(
-                {
-                    "enabled": bool(entry.get("enabled")),
-                    "host": host,
-                    "kind": "named",
-                    "name": str(name),
-                    "service": entry.get("service") or "",
-                    "tailvip": entry.get("tailvip") or "",
-                    "target": entry.get("target") or "",
-                    "tcp_port": entry.get("tcp_port"),
-                }
-            )
-    handlers.sort(key=lambda item: (item["host"], item["kind"], item["name"]))
-    return handlers
-
-
-def resolve_repo(root: Path) -> dict[str, Any]:
-    try:
-        logging = LOGGING.resolve_repo(root)
-    except LOGGING.CheckError as exc:
-        raise CheckError(str(exc)) from exc
-    return {
-        "blackbox": resolve_blackbox(root),
-        "compose_logging": logging,
-        "grafana_restart": resolve_restart(root),
-        "sre_catalog": resolve_sre(root),
-        "tailnet_client_probe": resolve_probe_targets(root),
-        "tailscale_serve": resolve_serve(root),
-    }
-
-
-def compare_list(label: str, baseline: list[Any], candidate: list[Any]) -> list[str]:
+def diff_values(name: str, baseline: Any, candidate: Any) -> list[str]:
     if baseline == candidate:
         return []
-    diffs: list[str] = []
-    baseline_keys = [json.dumps(item, sort_keys=True) for item in baseline]
-    candidate_keys = [json.dumps(item, sort_keys=True) for item in candidate]
-    missing = [item for item in baseline_keys if item not in candidate_keys]
-    extra = [item for item in candidate_keys if item not in baseline_keys]
-    for item in missing:
-        diffs.append(f"{label} missing {item}")
-    for item in extra:
-        diffs.append(f"{label} extra {item}")
-    if not missing and not extra:
-        diffs.append(f"{label} order differs")
-    return diffs
+    if isinstance(baseline, list) and isinstance(candidate, list):
+        left = [json.dumps(item, sort_keys=True) for item in baseline]
+        right = [json.dumps(item, sort_keys=True) for item in candidate]
+        diffs = [f"{name} missing {item}" for item in left if item not in right]
+        diffs.extend(f"{name} extra {item}" for item in right if item not in left)
+        return diffs or [f"{name} order differs"]
+    if isinstance(baseline, dict) and isinstance(candidate, dict):
+        return [f"{name} {key} differs" for key in sorted(set(baseline) | set(candidate)) if baseline.get(key) != candidate.get(key)]
+    return [f"{name} differs"]
 
 
 def compare_resolved(baseline_root: Path, candidate_root: Path) -> list[str]:
-    baseline = resolve_repo(baseline_root)
-    candidate = resolve_repo(candidate_root)
-    diffs: list[str] = []
-    try:
-        logging_diffs = LOGGING.compare_resolved(baseline_root, candidate_root)
-    except LOGGING.CheckError as exc:
-        raise CheckError(str(exc)) from exc
-    diffs.extend(f"compose_logging {item}" for item in logging_diffs)
-    try:
-        sre_diffs = SRE.compare_resolved(
-            SRE.load_catalog(baseline_root / SRE_CATALOG),
-            SRE.load_catalog(candidate_root / SRE_CATALOG),
-        )
-    except SRE.CatalogError as exc:
-        raise CheckError(str(exc)) from exc
-    diffs.extend(f"sre_catalog {item}" for item in sre_diffs)
-    diffs.extend(compare_list("blackbox", baseline["blackbox"], candidate["blackbox"]))
-    diffs.extend(
-        compare_list(
-            "grafana_restart",
-            baseline["grafana_restart"],
-            candidate["grafana_restart"],
-        )
+    logging = subprocess.run(
+        [str(SCRIPTS / "check-compose-logging"), "--compare-resolved", str(baseline_root), str(candidate_root)],
+        check=False, capture_output=True, text=True,
     )
-    diffs.extend(
-        compare_list(
-            "tailnet_client_probe",
-            baseline["tailnet_client_probe"],
-            candidate["tailnet_client_probe"],
-        )
-    )
-    diffs.extend(
-        compare_list(
-            "tailscale_serve",
-            baseline["tailscale_serve"],
-            candidate["tailscale_serve"],
-        )
-    )
+    diffs = [f"compose_logging {line}" for line in logging.stderr.splitlines() if line and not line.startswith("Resolved")]
+    if logging.returncode != 0 and not diffs:
+        diffs.append(f"compose_logging {short_error(logging.stderr or logging.stdout, 'compare failed')}")
+    for name, cmd in CONSUMERS:
+        diffs.extend(diff_values(name, run(cmd, baseline_root), run(cmd, candidate_root)))
     return diffs
-
-
-def copy_repo(src: Path, dest: Path) -> None:
-    shutil.copytree(
-        src,
-        dest,
-        ignore=shutil.ignore_patterns(".git", "__pycache__", "artifacts", ".homelab-deploy-state"),
-        dirs_exist_ok=False,
-    )
 
 
 def self_test() -> None:
     identity = compare_resolved(REPO, REPO)
     if identity:
         raise AssertionError(f"self-test identity drifted: {identity}")
+    ignore = shutil.ignore_patterns(".git", "__pycache__", "artifacts", ".homelab-deploy-state")
     with tempfile.TemporaryDirectory() as tmp:
-        candidate = Path(tmp) / "candidate"
-        copy_repo(REPO, candidate)
-        prom = candidate / PROM
+        probe, issue = Path(tmp) / "probe", Path(tmp) / "issue"
+        shutil.copytree(REPO, probe, ignore=ignore)
+        prom = probe / PROM
         text = prom.read_text(encoding="utf-8")
         if HOMEPAGE_PROBE not in text:
             raise AssertionError("self-test homepage probe block missing from prometheus.yml")
         prom.write_text(text.replace(HOMEPAGE_PROBE, "", 1), encoding="utf-8")
-        diffs = compare_resolved(REPO, candidate)
-        if not diffs:
-            raise AssertionError("self-test probe removal compared equal")
+        diffs = compare_resolved(REPO, probe)
         if not any("blackbox" in item and "homepage" in item for item in diffs):
             raise AssertionError(f"self-test probe removal diffs: {diffs}")
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Compare effective consumer config between two repo roots."
-    )
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--self-test", action="store_true", help="run built-in fixtures only")
-    group.add_argument(
-        "--dump-resolved",
-        nargs="?",
-        const="",
-        metavar="REPO",
-        help="print canonical resolved consumer JSON",
-    )
-    group.add_argument(
-        "--compare-resolved",
-        nargs=2,
-        metavar=("BASELINE_ROOT", "CANDIDATE_ROOT"),
-        help="compare two repo roots through resolve, not dump JSON",
-    )
-    return parser
+        shutil.copytree(REPO, issue, ignore=ignore)
+        catalog = issue / SRE
+        old = "defaults:\n  issue_repo: feocco/homelab-config\n"
+        catalog_text = catalog.read_text(encoding="utf-8")
+        if old not in catalog_text:
+            raise AssertionError("self-test defaults.issue_repo block missing from SRE catalog")
+        catalog.write_text(catalog_text.replace(old, "defaults:\n  issue_repo: feocco/other-repo\n", 1), encoding="utf-8")
+        diffs = compare_resolved(REPO, issue)
+        if not any("sre_catalog" in item and "default_issue_repo" in item for item in diffs):
+            raise AssertionError(f"self-test issue_repo mutation diffs: {diffs}")
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
+    parser = argparse.ArgumentParser(description="Compare effective consumer config between two repo roots.")
+    parser.add_argument("--compare-resolved", nargs=2, metavar=("BASELINE_ROOT", "CANDIDATE_ROOT"))
     args = parser.parse_args(argv)
-
-    if args.self_test:
+    if args.compare_resolved is None:
         self_test()
         print("check-consumer-drift self-test passed")
         return 0
-
-    if args.dump_resolved is not None:
-        repo_root = LOGGING.resolve_repo_root(args.dump_resolved or None)
-        try:
-            payload = resolve_repo(repo_root)
-        except CheckError as exc:
-            print(f"FAIL {exc}", file=sys.stderr)
-            return 1
-        json.dump(payload, sys.stdout, indent=2, sort_keys=True)
-        sys.stdout.write("\n")
-        return 0
-
-    if args.compare_resolved is not None:
-        baseline_root = LOGGING.resolve_repo_root(args.compare_resolved[0])
-        candidate_root = LOGGING.resolve_repo_root(args.compare_resolved[1])
-        try:
-            diffs = compare_resolved(baseline_root, candidate_root)
-        except CheckError as exc:
-            print(f"FAIL {exc}", file=sys.stderr)
-            return 1
-        if diffs:
-            print("Resolved consumer config mismatch:", file=sys.stderr)
-            for diff in diffs:
-                print(diff, file=sys.stderr)
-            return 1
-        resolved = resolve_repo(baseline_root)
-        print(
-            "Resolved consumer config matches "
-            f"({len(resolved['blackbox'])} blackbox probes, "
-            f"{len(resolved['sre_catalog']['services'])} SRE services, "
-            f"{len(resolved['grafana_restart'])} restart containers, "
-            f"{len(resolved['tailnet_client_probe'])} tailnet probe targets, "
-            f"{len(resolved['tailscale_serve'])} serve handlers, "
-            f"{len(resolved['compose_logging'])} logging containers): "
-            f"{baseline_root} == {candidate_root}"
-        )
-        return 0
-
-    self_test()
     try:
-        diffs = compare_resolved(REPO, REPO)
-    except CheckError as exc:
+        diffs = compare_resolved(Path(args.compare_resolved[0]).resolve(), Path(args.compare_resolved[1]).resolve())
+    except ValueError as exc:
         print(f"FAIL {exc}", file=sys.stderr)
         return 1
     if diffs:
         print("Resolved consumer config mismatch:", file=sys.stderr)
-        for diff in diffs:
-            print(diff, file=sys.stderr)
+        print("\n".join(diffs), file=sys.stderr)
         return 1
-    print("check-consumer-drift self-test passed")
+    print(f"Resolved consumer config matches: {args.compare_resolved[0]} == {args.compare_resolved[1]}")
     return 0
 
 
