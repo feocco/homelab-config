@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""Label inactive pull requests stale, then close them if they stay inactive.
+
+The daily workflow is the intended caller. The script lists open pull
+requests, including drafts, and never lists issues. It never merges a pull
+request and never deletes a branch.
+
+Activity is the latest commit, review, review comment, or conversation
+comment that is not one of this script's own stale comments. GitHub's
+updated_at is ignored because labeling and commenting would reset it.
+
+A pull request labeled keep-open is left alone. If it already has the stale
+label, that label is removed.
+
+Usage:
+  scripts/stale-prs
+  scripts/stale-prs --dry-run
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
+
+
+GITHUB_API = "https://api.github.com"
+STALE_LABEL = "stale"
+KEEP_OPEN_LABEL = "keep-open"
+STALE_MARKER = "<!-- stale-pr-bot -->"
+STALE_AFTER = timedelta(days=7)
+CLOSE_AFTER = timedelta(days=7)
+PAGE_LIMIT = 20
+RETRY_STATUSES = {502, 503, 504}
+Getter = Callable[[str], tuple[int, Any]]
+Writer = Callable[[str, str, dict[str, Any] | None], tuple[int, Any]]
+
+STALE_COMMENT = (
+    f"{STALE_MARKER}\n"
+    "This pull request has had no activity for 7 days. It will close in "
+    "7 days unless there is new activity. Add the `keep-open` label to "
+    "exempt it. The branch is kept if it closes, so it can be reopened."
+)
+CLOSE_COMMENT = (
+    f"{STALE_MARKER}\n"
+    "Closing this pull request after 7 more days with no activity. The "
+    "branch is kept. Reopen the pull request to continue the work."
+)
+
+
+class GitHubAPIError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Decision:
+    number: int
+    action: str
+    reason: str
+
+
+def parse_time(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    text = value.replace("Z", "+00:00")
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def label_names(pull: dict[str, Any]) -> set[str]:
+    names: set[str] = set()
+    for label in pull.get("labels") or []:
+        if isinstance(label, dict) and label.get("name"):
+            names.add(str(label["name"]))
+        elif isinstance(label, str):
+            names.add(label)
+    return names
+
+
+def is_bot_comment(comment: dict[str, Any]) -> bool:
+    body = str(comment.get("body") or "")
+    return STALE_MARKER in body
+
+
+def latest_activity(
+    pull: dict[str, Any],
+    commits: list[dict[str, Any]],
+    comments: list[dict[str, Any]],
+    reviews: list[dict[str, Any]],
+    review_comments: list[dict[str, Any]],
+) -> datetime:
+    times: list[datetime] = []
+    created = parse_time(pull.get("created_at"))
+    if created:
+        times.append(created)
+    for commit in commits:
+        detail = commit.get("commit") or {}
+        for key in ("committer", "author"):
+            stamp = parse_time((detail.get(key) or {}).get("date"))
+            if stamp:
+                times.append(stamp)
+    for comment in comments:
+        if is_bot_comment(comment):
+            continue
+        stamp = parse_time(comment.get("created_at"))
+        if stamp:
+            times.append(stamp)
+    for review in reviews:
+        stamp = parse_time(review.get("submitted_at") or review.get("created_at"))
+        if stamp:
+            times.append(stamp)
+    for comment in review_comments:
+        stamp = parse_time(comment.get("created_at"))
+        if stamp:
+            times.append(stamp)
+    if not times:
+        raise GitHubAPIError(f"pull request {pull.get('number')} has no activity timestamp")
+    return max(times)
+
+
+def stale_labeled_at(events: list[dict[str, Any]], comments: list[dict[str, Any]]) -> datetime | None:
+    times: list[datetime] = []
+    for event in events:
+        if event.get("event") != "labeled":
+            continue
+        label = event.get("label") or {}
+        name = label.get("name") if isinstance(label, dict) else label
+        if name != STALE_LABEL:
+            continue
+        stamp = parse_time(event.get("created_at"))
+        if stamp:
+            times.append(stamp)
+    for comment in comments:
+        if not is_bot_comment(comment):
+            continue
+        stamp = parse_time(comment.get("created_at"))
+        if stamp:
+            times.append(stamp)
+    return max(times) if times else None
+
+
+def decide(
+    pull: dict[str, Any],
+    *,
+    last_activity: datetime,
+    labeled_at: datetime | None,
+    now: datetime,
+) -> Decision:
+    number = int(pull["number"])
+    labels = label_names(pull)
+    if KEEP_OPEN_LABEL in labels:
+        if STALE_LABEL in labels:
+            return Decision(number, "unstale", "keep-open exemption")
+        return Decision(number, "skip", "keep-open exemption")
+    if STALE_LABEL in labels:
+        if labeled_at is None:
+            return Decision(number, "wait", "stale label has no timestamp yet")
+        if last_activity > labeled_at:
+            return Decision(number, "unstale", "activity after stale label")
+        if now - labeled_at >= CLOSE_AFTER:
+            return Decision(number, "close", "inactive for 7 days after stale label")
+        return Decision(number, "wait", "stale, still inside the close window")
+    if now - last_activity >= STALE_AFTER:
+        return Decision(number, "mark-stale", "no activity for 7 days")
+    return Decision(number, "skip", "recent activity")
+
+
+class GitHub:
+    def __init__(self, token: str, api: str = GITHUB_API) -> None:
+        self.token = token
+        self.api = api.rstrip("/")
+
+    def _request(
+        self, method: str, path: str, payload: dict[str, Any] | None = None
+    ) -> tuple[int, Any]:
+        url = path if path.startswith("http") else f"{self.api}{path}"
+        data = None if payload is None else json.dumps(payload).encode("utf-8")
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {self.token}",
+            "User-Agent": "homelab-stale-prs",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        last_error: Exception | None = None
+        for _ in range(3):
+            request = urllib.request.Request(url, data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    raw = response.read()
+                    body = json.loads(raw.decode("utf-8")) if raw else None
+                    return response.status, body
+            except urllib.error.HTTPError as error:
+                raw = error.read()
+                try:
+                    body = json.loads(raw.decode("utf-8")) if raw else None
+                except json.JSONDecodeError:
+                    body = raw.decode("utf-8", errors="replace")
+                if error.code in RETRY_STATUSES:
+                    last_error = error
+                    continue
+                return error.code, body
+            except urllib.error.URLError as error:
+                last_error = error
+        raise GitHubAPIError(f"{method} {url} failed: {last_error}")
+
+    def get(self, path: str) -> tuple[int, Any]:
+        return self._request("GET", path)
+
+    def write(self, method: str, path: str, payload: dict[str, Any] | None = None) -> tuple[int, Any]:
+        return self._request(method, path, payload)
+
+
+def paged(get: Getter, path: str) -> list[Any]:
+    items: list[Any] = []
+    parsed = urllib.parse.urlsplit(path)
+    query = urllib.parse.parse_qs(parsed.query)
+    query["per_page"] = ["100"]
+    page = 1
+    while page <= PAGE_LIMIT:
+        query["page"] = [str(page)]
+        next_path = urllib.parse.urlunsplit(
+            (
+                parsed.scheme,
+                parsed.netloc,
+                parsed.path,
+                urllib.parse.urlencode({key: values[0] for key, values in query.items()}),
+                parsed.fragment,
+            )
+        )
+        status, body = get(next_path)
+        if status != 200 or not isinstance(body, list):
+            raise GitHubAPIError(f"GET {next_path} returned {status}")
+        items.extend(body)
+        if len(body) < 100:
+            return items
+        page += 1
+    raise GitHubAPIError(f"GET {path} exceeded {PAGE_LIMIT} pages")
+
+
+def ensure_label(github: GitHub, repo: str, name: str, color: str, description: str, dry_run: bool) -> None:
+    status, _ = github.get(f"/repos/{repo}/labels/{urllib.parse.quote(name)}")
+    if status == 200:
+        return
+    if status != 404:
+        raise GitHubAPIError(f"GET label {name} returned {status}")
+    if dry_run:
+        print(f"dry-run: would create label {name}")
+        return
+    status, body = github.write(
+        "POST",
+        f"/repos/{repo}/labels",
+        {"name": name, "color": color, "description": description},
+    )
+    if status not in {200, 201}:
+        raise GitHubAPIError(f"POST label {name} returned {status}: {body}")
+
+
+def add_label(github: GitHub, repo: str, number: int, name: str, dry_run: bool) -> None:
+    if dry_run:
+        print(f"dry-run: would add label {name} to #{number}")
+        return
+    status, body = github.write(
+        "POST",
+        f"/repos/{repo}/issues/{number}/labels",
+        {"labels": [name]},
+    )
+    if status not in {200, 201}:
+        raise GitHubAPIError(f"POST labels on #{number} returned {status}: {body}")
+
+
+def remove_label(github: GitHub, repo: str, number: int, name: str, dry_run: bool) -> None:
+    if dry_run:
+        print(f"dry-run: would remove label {name} from #{number}")
+        return
+    status, body = github.write(
+        "DELETE",
+        f"/repos/{repo}/issues/{number}/labels/{urllib.parse.quote(name)}",
+    )
+    if status not in {200, 204, 404}:
+        raise GitHubAPIError(f"DELETE label {name} on #{number} returned {status}: {body}")
+
+
+def post_comment(github: GitHub, repo: str, number: int, body: str, dry_run: bool) -> None:
+    if dry_run:
+        print(f"dry-run: would comment on #{number}")
+        return
+    status, response = github.write(
+        "POST",
+        f"/repos/{repo}/issues/{number}/comments",
+        {"body": body},
+    )
+    if status not in {200, 201}:
+        raise GitHubAPIError(f"POST comment on #{number} returned {status}: {response}")
+
+
+def close_pull(github: GitHub, repo: str, number: int, dry_run: bool) -> None:
+    if dry_run:
+        print(f"dry-run: would close #{number} and keep the branch")
+        return
+    status, body = github.write(
+        "PATCH",
+        f"/repos/{repo}/pulls/{number}",
+        {"state": "closed"},
+    )
+    if status != 200:
+        raise GitHubAPIError(f"PATCH close #{number} returned {status}: {body}")
+
+
+def has_comment(comments: list[dict[str, Any]], needle: str) -> bool:
+    return any(needle in str(comment.get("body") or "") for comment in comments)
+
+
+def process_repo(
+    github: GitHub,
+    repo: str,
+    *,
+    dry_run: bool,
+    now: datetime,
+) -> list[Decision]:
+    ensure_label(
+        github,
+        repo,
+        STALE_LABEL,
+        "cccccc",
+        "No activity for 7 days. Closes after 7 more days unless there is activity.",
+        dry_run,
+    )
+    ensure_label(
+        github,
+        repo,
+        KEEP_OPEN_LABEL,
+        "0e8a16",
+        "Exempt from the stale pull request closer.",
+        dry_run,
+    )
+    pulls = paged(github.get, f"/repos/{repo}/pulls?state=open")
+    decisions: list[Decision] = []
+    for pull in pulls:
+        number = int(pull["number"])
+        commits = paged(github.get, f"/repos/{repo}/pulls/{number}/commits")
+        comments = paged(github.get, f"/repos/{repo}/issues/{number}/comments")
+        reviews = paged(github.get, f"/repos/{repo}/pulls/{number}/reviews")
+        review_comments = paged(github.get, f"/repos/{repo}/pulls/{number}/comments")
+        events = paged(github.get, f"/repos/{repo}/issues/{number}/events")
+        last_activity = latest_activity(pull, commits, comments, reviews, review_comments)
+        labeled_at = stale_labeled_at(events, comments)
+        decision = decide(pull, last_activity=last_activity, labeled_at=labeled_at, now=now)
+        decisions.append(decision)
+        draft = "draft" if pull.get("draft") else "ready"
+        print(
+            f"#{number} {draft} action={decision.action} "
+            f"last_activity={last_activity.strftime('%Y-%m-%dT%H:%M:%SZ')} "
+            f"reason={decision.reason}"
+        )
+        if decision.action == "mark-stale":
+            add_label(github, repo, number, STALE_LABEL, dry_run)
+            if not has_comment(comments, "will close in 7 days"):
+                post_comment(github, repo, number, STALE_COMMENT, dry_run)
+        elif decision.action == "wait":
+            if not has_comment(comments, "will close in 7 days"):
+                post_comment(github, repo, number, STALE_COMMENT, dry_run)
+        elif decision.action == "unstale":
+            remove_label(github, repo, number, STALE_LABEL, dry_run)
+        elif decision.action == "close":
+            if not has_comment(comments, "Closing this pull request after 7 more days"):
+                post_comment(github, repo, number, CLOSE_COMMENT, dry_run)
+            close_pull(github, repo, number, dry_run)
+    return decisions
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--dry-run", action="store_true", help="print actions, change nothing")
+    parser.add_argument(
+        "--repo",
+        default=os.environ.get("GITHUB_REPOSITORY", "feocco/homelab-config"),
+        help="owner/name (default: $GITHUB_REPOSITORY or feocco/homelab-config)",
+    )
+    parser.add_argument(
+        "--api",
+        default=os.environ.get("GITHUB_API_URL", GITHUB_API),
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--now",
+        default="",
+        help=argparse.SUPPRESS,
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    token = (
+        os.environ.get("GITHUB_TOKEN")
+        or os.environ.get("GH_TOKEN")
+        or ""
+    ).strip()
+    if not token:
+        print("GITHUB_TOKEN is unset", file=sys.stderr)
+        return 2
+    now = parse_time(args.now) if args.now else datetime.now(timezone.utc)
+    if now is None:
+        print("invalid --now", file=sys.stderr)
+        return 2
+    github = GitHub(token, args.api)
+    mode = "dry-run" if args.dry_run else "apply"
+    print(f"stale-prs {mode} repo={args.repo} now={now.strftime('%Y-%m-%dT%H:%M:%SZ')}")
+    try:
+        decisions = process_repo(github, args.repo, dry_run=args.dry_run, now=now)
+    except GitHubAPIError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    counts: dict[str, int] = {}
+    for decision in decisions:
+        counts[decision.action] = counts.get(decision.action, 0) + 1
+    summary = " ".join(f"{name}={counts[name]}" for name in sorted(counts))
+    print(f"stale-prs done pulls={len(decisions)} {summary}".rstrip())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

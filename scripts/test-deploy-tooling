@@ -157,6 +157,7 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-main-deploy-ref offline
   run_check check-runner-watch offline
   run_check check-runner-watchdog offline
+  run_check check-stale-prs offline
   run_check check-nasfeo-drift offline
   run_check check-verify offline
   run_check check-deploy-service-choices offline
