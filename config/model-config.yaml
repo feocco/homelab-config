@@ -1,0 +1,12 @@
+# Default Grok model for coding agents and homelab services.
+# Deploys do not read this file. Running services keep the model in their own
+# services/*/.env.config. See config/model-adoption.md before changing it.
+model: grok-5-beta
+reasoning_effort: medium
+context: 256k
+
+# Limits for adopting a newer Grok release. Prices are USD per million tokens
+# and match the grok-5-beta list price on Jan 2, 2027.
+max_input_usd_per_mtok: 2.00
+max_output_usd_per_mtok: 6.00
+max_added_usd_per_month: 25

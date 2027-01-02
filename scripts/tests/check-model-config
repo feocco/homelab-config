@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Agent instructions, the scaffold and release detection follow config/model-config.yaml."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "scripts" / "lib"))
+from model_config import CONFIG, grok_rank, load_model_config  # noqa: E402
+
+RULE = ".cursor/rules/pstack-models.mdc"
+SCAFFOLD = REPO / ".agents/skills/homelab-service-scaffold/scripts/scaffold_homelab_service.py"
+DETECT = REPO / "scripts/detect-grok-releases"
+ROLES = {
+    "feature, refactoring",
+    "bug-fix",
+    "perf-issue",
+    "hillclimb",
+    "judgment and prose",
+    "arena runners",
+    "arena cross-judge pool",
+    "swarm workers",
+    "interrogate reviewers",
+}
+MODEL_ID = re.compile(r"\bgrok[- ]\d+(?:\.\d+)?(?:-[a-z0-9]+)*|\b(?:gpt|claude|gemini)-\d[\w.-]*", re.I)
+
+
+def run(*args: str | Path) -> subprocess.CompletedProcess[str]:
+    env = {k: v for k, v in os.environ.items() if k not in ("XAI_API_KEY", "CURSOR_API_KEY")}
+    return subprocess.run([sys.executable, *map(str, args)], capture_output=True, text=True, env=env)
+
+
+def check_rule(config: dict[str, str], errors: list[str]) -> None:
+    text = (REPO / RULE).read_text(encoding="utf-8")
+    _, front, body = text.split("---\n", 2)
+    if "alwaysApply: true" not in front.splitlines():
+        errors.append(f"{RULE} must set alwaysApply: true")
+    parent = f"# parent: {config['model']} reasoning_effort={config['reasoning_effort']} context={config['context']}"
+    if parent not in body.splitlines():
+        errors.append(f"{RULE} must contain '{parent}' to match config/model-config.yaml")
+    roles = {}
+    for line in body.splitlines():
+        if line.strip() and not line.startswith("#"):
+            role, _, value = line.partition(":")
+            roles[role.strip()] = value.strip()
+    for role in sorted(ROLES - roles.keys()):
+        errors.append(f"{RULE} is missing '{role}: inherit-parent'")
+    for role, value in roles.items():
+        if value != "inherit-parent":
+            errors.append(f"{RULE}: set '{role}' to a single inherit-parent")
+
+
+def check_no_stray_ids(errors: list[str]) -> None:
+    paths = [REPO / "AGENTS.md", REPO / "config/model-adoption.md", DETECT]
+    for folder in (".agents", ".cursor/rules", ".cursor/skills"):
+        paths += [p for p in (REPO / folder).rglob("*") if p.is_file() and "__pycache__" not in p.parts]
+    for path in paths:
+        rel = path.relative_to(REPO).as_posix()
+        for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if rel == RULE and line.startswith("# parent:"):
+                continue
+            for match in MODEL_ID.findall(line):
+                errors.append(f"{rel}:{number} hardcodes {match}. Read it from config/model-config.yaml.")
+
+
+def check_scaffold(config: dict[str, str], tmp: Path, errors: list[str]) -> None:
+    out = tmp / "svc"
+    proc = run(SCAFFOLD, "--name", "svc", "--output-dir", out, "--with-xai")
+    if proc.returncode:
+        errors.append(f"scaffold failed: {proc.stderr}")
+        return
+    env = (out / ".env.example").read_text(encoding="utf-8").splitlines()
+    for line in (f"XAI_MODEL={config['model']}", f"XAI_REASONING_EFFORT={config['reasoning_effort']}"):
+        if line not in env:
+            errors.append(f"scaffold .env.example is missing {line}")
+    if (out / RULE).read_text(encoding="utf-8") != (REPO / RULE).read_text(encoding="utf-8"):
+        errors.append(f"scaffold must copy {RULE}")
+    plain = tmp / "plain"
+    proc = run(SCAFFOLD, "--name", "plain", "--output-dir", plain)
+    if proc.returncode or "XAI_" in (plain / ".env.example").read_text(encoding="utf-8"):
+        errors.append("scaffold without --with-xai must succeed and add no XAI_ settings")
+
+
+def check_detect(config: dict[str, str], tmp: Path, errors: list[str]) -> None:
+    major = grok_rank(config["model"])[0]
+    older, good, costly = f"grok-{major - 1}", f"grok-{major + 1}", f"grok-{major + 2}"
+    cheap = {"prompt_text_token_price": 100, "completion_text_token_price": 100}
+    pricey = {"prompt_text_token_price": 100, "completion_text_token_price": 10**9}
+    xai = {"data": [
+        {"id": older, **cheap},
+        {"id": good, **cheap},
+        {"id": costly, **pricey},
+        {"id": f"{good}-tts", **cheap},
+        {"id": "latest", **cheap},
+    ]}
+    params = [
+        {"id": key, "values": [{"value": config[key]}]} for key in ("reasoning_effort", "context")
+    ]
+    cursor = {"items": [
+        {"id": config["model"], "parameters": params},
+        {"id": good, "parameters": params},
+        {"id": f"grok-{major + 3}"},
+    ]}
+    (tmp / "xai.json").write_text(json.dumps(xai))
+    (tmp / "cursor.json").write_text(json.dumps(cursor))
+    args = (DETECT, "--xai-catalog", tmp / "xai.json", "--cursor-catalog", tmp / "cursor.json")
+    before = CONFIG.read_bytes()
+    first, second = run(*args), run(*args)
+    if first.returncode:
+        errors.append(f"detect-grok-releases failed: {first.stderr}")
+        return
+    if first.stdout != second.stdout or CONFIG.read_bytes() != before:
+        errors.append("detect-grok-releases must be read-only and repeatable")
+    lines = first.stdout.splitlines()
+    for expected in (
+        f"xai: {config['model']} is not listed",
+        f"xai: {good} candidate",
+        f"cursor: {config['model']} is listed",
+        f"cursor: {good} candidate",
+    ):
+        if expected not in lines:
+            errors.append(f"detect-grok-releases output is missing '{expected}':\n{first.stdout}")
+    for expected in (f"xai: {costly} hold, output", f"cursor: grok-{major + 3} hold, no reasoning_effort"):
+        if not any(line.startswith(expected) for line in lines):
+            errors.append(f"detect-grok-releases output is missing '{expected}':\n{first.stdout}")
+    if older in first.stdout or "-tts" in first.stdout or "latest" in first.stdout:
+        errors.append(f"detect-grok-releases reported an older or specialized model:\n{first.stdout}")
+
+    bad = tmp / "bad.yaml"
+    bad.write_text(CONFIG.read_text(encoding="utf-8").replace(f"model: {config['model']}", "model: other-vendor-1"))
+    if run(DETECT, "--config", bad, *args[1:]).returncode == 0:
+        errors.append("a non-Grok model in the config must be rejected")
+
+
+def main() -> int:
+    config = load_model_config()
+    errors: list[str] = []
+    check_rule(config, errors)
+    check_no_stray_ids(errors)
+    with tempfile.TemporaryDirectory() as name:
+        check_scaffold(config, Path(name), errors)
+        check_detect(config, Path(name), errors)
+    if errors:
+        print("\n".join(errors))
+        return 1
+    print(f"model config: ok ({config['model']}, {config['reasoning_effort']}, {config['context']})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

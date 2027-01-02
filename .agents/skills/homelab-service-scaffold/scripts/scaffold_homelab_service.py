@@ -8,6 +8,10 @@ import re
 import sys
 from pathlib import Path
 
+REPO = Path(__file__).resolve().parents[4]
+MODEL_RULE = ".cursor/rules/pstack-models.mdc"
+XAI_BASE_URL = "https://api.grok.com/v1"
+
 
 def slugify(value: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
@@ -28,7 +32,19 @@ def write_file(path: Path, content: str) -> None:
     path.write_text(content.rstrip() + "\n", encoding="utf-8")
 
 
-def render_env(service: str, port: int, home_assistant: bool, openai: bool, stateful: bool) -> str:
+def load_xai_settings() -> dict[str, str]:
+    sys.path.insert(0, str(REPO / "scripts" / "lib"))
+    from model_config import load_model_config
+
+    config = load_model_config()
+    return {
+        "XAI_BASE_URL": XAI_BASE_URL,
+        "XAI_MODEL": config["model"],
+        "XAI_REASONING_EFFORT": config["reasoning_effort"],
+    }
+
+
+def render_env(service: str, port: int, home_assistant: bool, xai: dict[str, str], stateful: bool) -> str:
     lines = [
         "SERVICE_HOST=0.0.0.0",
         f"SERVICE_PORT={port}",
@@ -45,17 +61,16 @@ def render_env(service: str, port: int, home_assistant: bool, openai: bool, stat
                 "HOMELAB_FUNCTIONS_TOKEN=replace_me",
             ]
         )
-    if openai:
-        lines.extend(["OPENAI_API_KEY=replace_me", "OPENAI_MODEL=gpt-5-mini"])
+    if xai:
+        lines.append("XAI_API_KEY=replace_me")
+        lines.extend(f"{name}={value}" for name, value in xai.items())
     return "\n".join(lines)
 
 
-def render_pyproject(service: str, package: str, home_assistant: bool, openai: bool) -> str:
+def render_pyproject(service: str, package: str, home_assistant: bool) -> str:
     deps = ['"python-dotenv>=1.0.0"']
     if home_assistant:
         deps.append('"homelab-functions @ https://github.com/feocco/homelab-functions/archive/refs/heads/main.zip"')
-    if openai:
-        deps.append('"openai>=1.99.0"')
     dep_block = "\n".join(f"  {dep}," for dep in deps)
     if dep_block:
         dep_block = "\n" + dep_block + "\n"
@@ -97,6 +112,10 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[4]
+MODEL_RULE = ".cursor/rules/pstack-models.mdc"
+XAI_BASE_URL = "https://api.grok.com/v1"
 
 from dotenv import load_dotenv
 
@@ -207,7 +226,7 @@ def render_architecture(service: str, description: str) -> str:
 """
 
 
-def render_configuration(service: str, port: int, home_assistant: bool, openai: bool, stateful: bool) -> str:
+def render_configuration(service: str, port: int, home_assistant: bool, xai: dict[str, str], stateful: bool) -> str:
     rows = [
         ("SERVICE_HOST", "0.0.0.0", "HTTP bind host inside the container."),
         ("SERVICE_PORT", str(port), "HTTP bind port inside the container."),
@@ -224,8 +243,15 @@ def render_configuration(service: str, port: int, home_assistant: bool, openai: 
                 ("HOMELAB_FUNCTIONS_TOKEN", "", "Notification/helper service token."),
             ]
         )
-    if openai:
-        rows.append(("OPENAI_API_KEY", "", "OpenAI API key."))
+    if xai:
+        rows.extend(
+            [
+                ("XAI_API_KEY", "", "xAI API key."),
+                ("XAI_BASE_URL", xai["XAI_BASE_URL"], "xAI API base URL. Call `/responses`."),
+                ("XAI_MODEL", xai["XAI_MODEL"], "Grok model. Confirm the key lists it at `/models` before deploying."),
+                ("XAI_REASONING_EFFORT", xai["XAI_REASONING_EFFORT"], "Grok reasoning effort."),
+            ]
+        )
 
     table = "\n".join(f"| `{name}` | `{default}` | {desc} |" for name, default, desc in rows)
     return f"""
@@ -240,12 +266,12 @@ Use `.env.example` for placeholders only. Real values belong in ignored local
 """
 
 
-def render_security(home_assistant: bool, openai: bool, stateful: bool) -> str:
+def render_security(home_assistant: bool, xai: dict[str, str], stateful: bool) -> str:
     secret_notes = []
     if home_assistant:
         secret_notes.append("- Home Assistant tokens are secrets and must not be committed.")
-    if openai:
-        secret_notes.append("- OpenAI API keys are secrets and must not be committed.")
+    if xai:
+        secret_notes.append("- xAI API keys are secrets and must not be committed.")
     if stateful:
         secret_notes.append("- Runtime data under `data/` is local state and must not be committed.")
     if not secret_notes:
@@ -319,15 +345,18 @@ def scaffold(args: argparse.Namespace) -> Path:
     if output_dir.exists() and any(output_dir.iterdir()) and not args.force:
         raise SystemExit(f"{output_dir} exists and is not empty; pass --force to overwrite scaffold files")
 
+    xai = load_xai_settings() if args.with_xai else {}
+
     files = {
+        MODEL_RULE: (REPO / MODEL_RULE).read_text(encoding="utf-8"),
         "README.md": render_readme(service, package, description, args.port, args.stateful),
         "docs/architecture.md": render_architecture(service, description),
-        "docs/configuration.md": render_configuration(service, args.port, args.with_home_assistant, args.with_openai, args.stateful),
-        "docs/security.md": render_security(args.with_home_assistant, args.with_openai, args.stateful),
-        ".env.example": render_env(service, args.port, args.with_home_assistant, args.with_openai, args.stateful),
+        "docs/configuration.md": render_configuration(service, args.port, args.with_home_assistant, xai, args.stateful),
+        "docs/security.md": render_security(args.with_home_assistant, xai, args.stateful),
+        ".env.example": render_env(service, args.port, args.with_home_assistant, xai, args.stateful),
         ".gitignore": render_gitignore(args.stateful),
         ".dockerignore": ".git\n.env\n.venv\n.pytest_cache\n__pycache__\n*.egg-info\ndata\n",
-        "pyproject.toml": render_pyproject(service, package, args.with_home_assistant, args.with_openai),
+        "pyproject.toml": render_pyproject(service, package, args.with_home_assistant),
         "Dockerfile": render_dockerfile(package, args.port),
         ".github/workflows/container.yml": render_workflow(service),
         f"{package}/__init__.py": f'"""Package for {service}."""\n',
@@ -352,7 +381,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=8000, help="Default HTTP port.")
     parser.add_argument("--output-dir", "--path", default="", help="Directory to create. Defaults to ./<name>.")
     parser.add_argument("--with-home-assistant", action="store_true", help="Add Home Assistant env/dependency placeholders.")
-    parser.add_argument("--with-openai", action="store_true", help="Add OpenAI env/dependency placeholders.")
+    parser.add_argument("--with-xai", action="store_true", help="Add xAI env placeholders with the model from config/model-config.yaml.")
     parser.add_argument("--stateful", action="store_true", help="Add data/.gitkeep and state docs.")
     parser.add_argument("--force", action="store_true", help="Overwrite scaffold-managed files in an existing directory.")
     return parser.parse_args(argv)
