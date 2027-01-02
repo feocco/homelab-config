@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# mealie.home.feocco.com is a direct Mealie route, not a retired redirect.
+# Access control is reachability of the Mac mini LAN and tailnet addresses.
+# Do not gate this site on Caddy remote_ip: #231 showed that a tailnet
+# allow list 403s every tailnet client. The exact peer address was not captured.
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "${REPO_DIR}/scripts/tests/lib-test-helpers"
+
+if grep -q 'mealie.home.feocco.com' "${REPO_DIR}/services/caddy/retired-routes.yaml"; then
+  echo "mealie.home.feocco.com must not be listed in retired-routes.yaml" >&2
+  exit 1
+fi
+
+if grep -q 'route_allow_cidrs:' "${REPO_DIR}/services/mealie/ops.yaml"; then
+  echo "mealie.home must not declare route_allow_cidrs" >&2
+  exit 1
+fi
+
+caddy_tmp="$(mktemp -d)"
+"${REPO_DIR}/scripts/generate-caddy-config" --host macmini --output "${caddy_tmp}/Caddyfile"
+python3 - "${caddy_tmp}/Caddyfile" <<'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+block = re.search(r"^mealie\.home\.feocco\.com \{\n(.*?)^\}", text, re.M | re.S)
+assert block, "generated Caddyfile is missing mealie.home.feocco.com"
+body = block.group(1)
+assert "tls {" in body and "dns cloudflare {env.CLOUDFLARE_API_TOKEN}" in body, "mealie.home must use the home TLS pattern"
+assert "reverse_proxy host.docker.internal:9925" in body, "mealie.home must proxy to the Mealie upstream"
+assert "redir " not in body, "mealie.home must not redirect"
+assert "remote_ip" not in body, "mealie.home must not gate on Caddy remote_ip"
+assert 'respond "Forbidden" 403' not in body, "mealie.home must not 403 by source IP"
+primary = re.search(r"^mealie\.feocco\.com \{\n(.*?)^\}", text, re.M | re.S)
+assert primary, "mealie.feocco.com site block missing"
+assert "remote_ip" not in primary.group(1), "the public Mealie hostname must keep its current Caddy site"
+assert "reverse_proxy host.docker.internal:9925" in primary.group(1), "mealie.feocco.com must keep proxying Mealie"
+print("generated mealie.home Caddy site is a Mealie proxy without a source-IP allow list")
+PY
+rm -rf "${caddy_tmp}"
+
+dns_dry_run="$(
+  UNIFI_BASE_URL=https://unifi.example.invalid \
+  UNIFI_API_KEY=test-api-key \
+  "${REPO_DIR}/scripts/sync-unifi-dns" --host macmini --dry-run
+)"
+if [[ "${dns_dry_run}" != *"Would upsert A mealie.home.feocco.com -> 192.168.1.43"* ]]; then
+  echo "UniFi DNS must keep the existing mealie.home A record" >&2
+  echo "${dns_dry_run}" >&2
+  exit 1
+fi
+if [[ "${dns_dry_run}" != *"Would upsert CNAME mealie.feocco.com -> mealie.home.feocco.com"* ]]; then
+  echo "UniFi DNS must keep the Mealie split-horizon CNAME" >&2
+  echo "${dns_dry_run}" >&2
+  exit 1
+fi
+
+cloudflare_dry_run="$("${REPO_DIR}/scripts/sync-cloudflare-dns" --host macmini --dry-run)"
+if [[ "${cloudflare_dry_run}" == *"mealie.feocco.com"* ]]; then
+  echo "Cloudflare DNS must still skip the tunnel-managed mealie.feocco.com name" >&2
+  echo "${cloudflare_dry_run}" >&2
+  exit 1
+fi
+if [[ "${cloudflare_dry_run}" != *"Would upsert Cloudflare A mealie.home.feocco.com -> 100.81.237.11 (DNS only)"* ]]; then
+  echo "Cloudflare DNS must keep the existing mealie.home tailnet A record" >&2
+  echo "${cloudflare_dry_run}" >&2
+  exit 1
+fi
+
+echo "mealie.home route checks passed"

@@ -19,13 +19,13 @@ assert_contains "${caddy_tmp}/Caddyfile" 'redir https://reader.home.feocco.com{u
 assert_contains "${caddy_tmp}/Caddyfile" 'mealie.feocco.com {'
 assert_contains "${caddy_tmp}/Caddyfile" 'reverse_proxy host.docker.internal:9925'
 assert_contains "${caddy_tmp}/Caddyfile" 'mealie.home.feocco.com {'
-assert_contains "${caddy_tmp}/Caddyfile" 'redir https://mealie.feocco.com{uri} 308'
 assert_contains "${caddy_tmp}/Caddyfile" 'tls {'
 assert_contains "${caddy_tmp}/Caddyfile" 'dns cloudflare {env.CLOUDFLARE_API_TOKEN}'
 assert_contains "${caddy_tmp}/Caddyfile" 'http://home.arpa {'
-python3 - "${caddy_tmp}/Caddyfile" <<'PY'
+python3 - "${caddy_tmp}/Caddyfile" "${REPO_DIR}/services/caddy/retired-routes.yaml" <<'PY'
 import re, sys
 text = open(sys.argv[1]).read()
+retired_routes = open(sys.argv[2]).read()
 block = re.search(r"^homelab-functions\.home\.feocco\.com \{\n(.*?)^\}", text, re.M | re.S)
 assert block, "homelab-functions site block missing"
 body = block.group(1)
@@ -37,6 +37,13 @@ global_options = text.split("\n}\n", 1)[0]
 assert 'request>uri regexp "(?i)listen(/|%2F|%252F)[A-Za-z0-9_-]+" "listen${1}REDACTED"' in global_options, "Caddy logs must redact /listen/ links, raw or percent-encoded, anywhere in the URI"
 assert "request>headers>Referer delete" in global_options, "Caddy logs must drop the Referer header"
 assert "request>headers>X-Homelab-Proxy-Auth delete" in global_options, "Caddy logs must drop the proxy-auth header"
+mealie_home = re.search(r"^mealie\.home\.feocco\.com \{\n(.*?)^\}", text, re.M | re.S)
+assert mealie_home, "mealie.home.feocco.com site block missing"
+mealie_home_body = mealie_home.group(1)
+assert "reverse_proxy host.docker.internal:9925" in mealie_home_body, "mealie.home must proxy to Mealie"
+assert "redir https://mealie.feocco.com" not in mealie_home_body, "mealie.home must not redirect to the tunnel hostname"
+assert "remote_ip" not in mealie_home_body, "mealie.home must not gate on Caddy remote_ip"
+assert "mealie.home.feocco.com" not in retired_routes, "mealie.home must not stay retired"
 bypass_handle = body.split("handle @idp_bypass {")[1].split("\t}")[0]
 auth_handle = body.split("\thandle {")[1]
 assert "request_header -X-Homelab-Proxy-Auth" in body.split("handle")[0], "client proxy-auth copies must be stripped at site level"
@@ -78,7 +85,7 @@ if [[ "${dns_dry_run}" != *"Would upsert CNAME mealie.feocco.com -> mealie.home.
   exit 1
 fi
 if [[ "${dns_dry_run}" != *"Would upsert A mealie.home.feocco.com -> 192.168.1.43"* ]]; then
-  echo "UniFi DNS dry-run should show retired Mealie hostname A record upsert" >&2
+  echo "UniFi DNS dry-run should show Mealie home hostname A record upsert" >&2
   echo "${dns_dry_run}" >&2
   exit 1
 fi
@@ -172,7 +179,7 @@ if [[ "${cloudflare_dry_run}" != *"Would upsert Cloudflare A reader.home.feocco.
    [[ "${cloudflare_dry_run}" != *"Would upsert Cloudflare A pirate-radio.home.feocco.com -> 100.120.139.67 (DNS only)"* ]] || \
    [[ "${cloudflare_dry_run}" != *"Would upsert Cloudflare A homarr.home.feocco.com -> 100.81.237.11 (DNS only)"* ]] || \
    [[ "${cloudflare_dry_run}" != *"Would upsert Cloudflare A mealie.home.feocco.com -> 100.81.237.11 (DNS only)"* ]]; then
-  echo "Cloudflare DNS dry-run should keep active, retired Pirate Radio, and retired redirect hostnames" >&2
+  echo "Cloudflare DNS dry-run should keep active, retired Pirate Radio, and Mealie home hostnames" >&2
   echo "${cloudflare_dry_run}" >&2
   exit 1
 fi
