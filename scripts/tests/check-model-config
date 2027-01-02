@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Agent instructions, the scaffold and release detection follow config/model-config.yaml."""
+"""Agent instructions and the scaffold follow config/model-config.json."""
 
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 import sys
@@ -12,12 +11,9 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / "scripts" / "lib"))
-from model_config import CONFIG, grok_rank, load_model_config  # noqa: E402
-
+CONFIG = "config/model-config.json"
 RULE = ".cursor/rules/pstack-models.mdc"
 SCAFFOLD = REPO / ".agents/skills/homelab-service-scaffold/scripts/scaffold_homelab_service.py"
-DETECT = REPO / "scripts/detect-grok-releases"
 ROLES = {
     "feature, refactoring",
     "bug-fix",
@@ -32,9 +28,41 @@ ROLES = {
 MODEL_ID = re.compile(r"\bgrok[- ]\d+(?:\.\d+)?(?:-[a-z0-9]+)*|\b(?:gpt|claude|gemini)-\d[\w.-]*", re.I)
 
 
+
+# Imports <package>.config as if it lived at the container path. CI cannot
+# always write to /app, so the loader serves the generated source from there.
+IMPORT_AT = """
+import importlib.abc, importlib.machinery, importlib.util, sys, types
+from pathlib import Path
+
+source, target, package = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+
+class Loader(importlib.machinery.SourceFileLoader):
+    def get_data(self, path):
+        return (source / Path(path).relative_to(target)).read_bytes()
+
+class Finder(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target_module=None):
+        if name.split(".")[0] != package:
+            return None
+        base = target.joinpath(*name.split("."))
+        if (source / base.relative_to(target)).is_dir():
+            file = str(base / "__init__.py")
+            return importlib.util.spec_from_file_location(name, file, loader=Loader(name, file), submodule_search_locations=[str(base)])
+        file = str(base) + ".py"
+        return importlib.util.spec_from_file_location(name, file, loader=Loader(name, file))
+
+sys.dont_write_bytecode = True
+sys.modules["dotenv"] = types.SimpleNamespace(load_dotenv=lambda: None)
+sys.meta_path.insert(0, Finder())
+config = importlib.import_module(package + ".config")
+assert config.__file__ == str(target / package / "config.py"), config.__file__
+print(config.load_settings().service_name)
+"""
+
+
 def run(*args: str | Path) -> subprocess.CompletedProcess[str]:
-    env = {k: v for k, v in os.environ.items() if k not in ("XAI_API_KEY", "CURSOR_API_KEY")}
-    return subprocess.run([sys.executable, *map(str, args)], capture_output=True, text=True, env=env)
+    return subprocess.run([sys.executable, *map(str, args)], capture_output=True, text=True)
 
 
 def check_rule(config: dict[str, str], errors: list[str]) -> None:
@@ -44,7 +72,7 @@ def check_rule(config: dict[str, str], errors: list[str]) -> None:
         errors.append(f"{RULE} must set alwaysApply: true")
     parent = f"# parent: {config['model']} reasoning_effort={config['reasoning_effort']} context={config['context']}"
     if parent not in body.splitlines():
-        errors.append(f"{RULE} must contain '{parent}' to match config/model-config.yaml")
+        errors.append(f"{RULE} must contain '{parent}' to match config/model-config.json")
     roles = {}
     for line in body.splitlines():
         if line.strip() and not line.startswith("#"):
@@ -58,7 +86,7 @@ def check_rule(config: dict[str, str], errors: list[str]) -> None:
 
 
 def check_no_stray_ids(errors: list[str]) -> None:
-    paths = [REPO / "AGENTS.md", REPO / "config/model-adoption.md", DETECT]
+    paths = [REPO / "AGENTS.md"]
     for folder in (".agents", ".cursor/rules", ".cursor/skills"):
         paths += [p for p in (REPO / folder).rglob("*") if p.is_file() and "__pycache__" not in p.parts]
     for path in paths:
@@ -67,7 +95,14 @@ def check_no_stray_ids(errors: list[str]) -> None:
             if rel == RULE and line.startswith("# parent:"):
                 continue
             for match in MODEL_ID.findall(line):
-                errors.append(f"{rel}:{number} hardcodes {match}. Read it from config/model-config.yaml.")
+                errors.append(f"{rel}:{number} hardcodes {match}. Read it from config/model-config.json.")
+
+
+def check_container_import(out: Path, errors: list[str]) -> None:
+    workdir = re.search(r"^WORKDIR (\S+)$", (out / "Dockerfile").read_text(encoding="utf-8"), re.M).group(1)
+    proc = run("-c", IMPORT_AT, out, workdir, out.name)
+    if proc.returncode or proc.stdout.strip() != out.name:
+        errors.append(f"{workdir}/{out.name}/config.py does not import in the container:\n{proc.stderr}")
 
 
 def check_scaffold(config: dict[str, str], tmp: Path, errors: list[str]) -> None:
@@ -76,6 +111,7 @@ def check_scaffold(config: dict[str, str], tmp: Path, errors: list[str]) -> None
     if proc.returncode:
         errors.append(f"scaffold failed: {proc.stderr}")
         return
+    check_container_import(out, errors)
     env = (out / ".env.example").read_text(encoding="utf-8").splitlines()
     for line in (f"XAI_MODEL={config['model']}", f"XAI_REASONING_EFFORT={config['reasoning_effort']}"):
         if line not in env:
@@ -86,67 +122,20 @@ def check_scaffold(config: dict[str, str], tmp: Path, errors: list[str]) -> None
     proc = run(SCAFFOLD, "--name", "plain", "--output-dir", plain)
     if proc.returncode or "XAI_" in (plain / ".env.example").read_text(encoding="utf-8"):
         errors.append("scaffold without --with-xai must succeed and add no XAI_ settings")
-
-
-def check_detect(config: dict[str, str], tmp: Path, errors: list[str]) -> None:
-    major = grok_rank(config["model"])[0]
-    older, good, costly = f"grok-{major - 1}", f"grok-{major + 1}", f"grok-{major + 2}"
-    cheap = {"prompt_text_token_price": 100, "completion_text_token_price": 100}
-    pricey = {"prompt_text_token_price": 100, "completion_text_token_price": 10**9}
-    xai = {"data": [
-        {"id": older, **cheap},
-        {"id": good, **cheap},
-        {"id": costly, **pricey},
-        {"id": f"{good}-tts", **cheap},
-        {"id": "latest", **cheap},
-    ]}
-    params = [
-        {"id": key, "values": [{"value": config[key]}]} for key in ("reasoning_effort", "context")
-    ]
-    cursor = {"items": [
-        {"id": config["model"], "parameters": params},
-        {"id": good, "parameters": params},
-        {"id": f"grok-{major + 3}"},
-    ]}
-    (tmp / "xai.json").write_text(json.dumps(xai))
-    (tmp / "cursor.json").write_text(json.dumps(cursor))
-    args = (DETECT, "--xai-catalog", tmp / "xai.json", "--cursor-catalog", tmp / "cursor.json")
-    before = CONFIG.read_bytes()
-    first, second = run(*args), run(*args)
-    if first.returncode:
-        errors.append(f"detect-grok-releases failed: {first.stderr}")
         return
-    if first.stdout != second.stdout or CONFIG.read_bytes() != before:
-        errors.append("detect-grok-releases must be read-only and repeatable")
-    lines = first.stdout.splitlines()
-    for expected in (
-        f"xai: {config['model']} is not listed",
-        f"xai: {good} candidate",
-        f"cursor: {config['model']} is listed",
-        f"cursor: {good} candidate",
-    ):
-        if expected not in lines:
-            errors.append(f"detect-grok-releases output is missing '{expected}':\n{first.stdout}")
-    for expected in (f"xai: {costly} hold, output", f"cursor: grok-{major + 3} hold, no reasoning_effort"):
-        if not any(line.startswith(expected) for line in lines):
-            errors.append(f"detect-grok-releases output is missing '{expected}':\n{first.stdout}")
-    if older in first.stdout or "-tts" in first.stdout or "latest" in first.stdout:
-        errors.append(f"detect-grok-releases reported an older or specialized model:\n{first.stdout}")
-
-    bad = tmp / "bad.yaml"
-    bad.write_text(CONFIG.read_text(encoding="utf-8").replace(f"model: {config['model']}", "model: other-vendor-1"))
-    if run(DETECT, "--config", bad, *args[1:]).returncode == 0:
-        errors.append("a non-Grok model in the config must be rejected")
+    check_container_import(plain, errors)
 
 
 def main() -> int:
-    config = load_model_config()
+    config = json.loads((REPO / CONFIG).read_text(encoding="utf-8"))
+    if not re.fullmatch(r"grok-\d+(\.\d+)?(-[a-z0-9]+)*", config["model"]):
+        print(f"{CONFIG}: model {config['model']!r} is not a versioned Grok id")
+        return 1
     errors: list[str] = []
     check_rule(config, errors)
     check_no_stray_ids(errors)
     with tempfile.TemporaryDirectory() as name:
         check_scaffold(config, Path(name), errors)
-        check_detect(config, Path(name), errors)
     if errors:
         print("\n".join(errors))
         return 1

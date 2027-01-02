@@ -34,9 +34,8 @@ Useful flags:
 - `--with-home-assistant` to include Home Assistant env placeholders and
   `homelab-functions` dependency.
 - `--with-xai` to include an `XAI_API_KEY` placeholder and the Grok model and
-  reasoning effort from `config/model-config.yaml`. Before deploying, run
-  `scripts/detect-grok-releases` in `homelab-config` and confirm that xAI
-  lists that model for the service's key.
+  reasoning effort from `config/model-config.json`. Before deploying, confirm
+  that `GET /v1/models` lists that model for the service's xAI key.
 - `--stateful` to add `data/.gitkeep` and state docs.
 
 Every generated repo gets a copy of `.cursor/rules/pstack-models.mdc`, so its

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -33,10 +34,7 @@ def write_file(path: Path, content: str) -> None:
 
 
 def load_xai_settings() -> dict[str, str]:
-    sys.path.insert(0, str(REPO / "scripts" / "lib"))
-    from model_config import load_model_config
-
-    config = load_model_config()
+    config = json.loads((REPO / "config" / "model-config.json").read_text(encoding="utf-8"))
     return {
         "XAI_BASE_URL": XAI_BASE_URL,
         "XAI_MODEL": config["model"],
@@ -112,10 +110,6 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-
-REPO = Path(__file__).resolve().parents[4]
-MODEL_RULE = ".cursor/rules/pstack-models.mdc"
-XAI_BASE_URL = "https://api.grok.com/v1"
 
 from dotenv import load_dotenv
 
@@ -381,7 +375,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=8000, help="Default HTTP port.")
     parser.add_argument("--output-dir", "--path", default="", help="Directory to create. Defaults to ./<name>.")
     parser.add_argument("--with-home-assistant", action="store_true", help="Add Home Assistant env/dependency placeholders.")
-    parser.add_argument("--with-xai", action="store_true", help="Add xAI env placeholders with the model from config/model-config.yaml.")
+    parser.add_argument("--with-xai", action="store_true", help="Add xAI env placeholders with the model from config/model-config.json.")
     parser.add_argument("--stateful", action="store_true", help="Add data/.gitkeep and state docs.")
     parser.add_argument("--force", action="store_true", help="Overwrite scaffold-managed files in an existing directory.")
     return parser.parse_args(argv)

@@ -18,11 +18,11 @@
 - Run one `homelab-log-watcher` per Docker host. The central
   `homelab-sre-agent` runs on `macmini`.
 - Coding agents run only on the xAI Grok model, effort and context in
-  `config/model-config.yaml`, for every role. Never fall back to Claude,
+  `config/model-config.json`, for every role. Never fall back to Claude,
   OpenAI, Google or an older Grok model. Use one implementer and one reviewer
   per task. `.cursor/rules/pstack-models.mdc` applies this to pstack, and
   `scripts/tests/check-model-config` fails when the two disagree. Deploys do
-  not read that config. `config/model-adoption.md` covers new Grok releases.
+  not read that config, and running services keep their own `.env.config`.
 
 ## Engineering Charter
 
