@@ -6,10 +6,13 @@ bypassing Cloudflare Access. Off-LAN clients that resolve public DNS should use
 the Cloudflare Tunnel and Access policy before reaching Mealie.
 `https://mealie.home.feocco.com` is a direct Caddy route to the same Mealie
 upstream for clients that can reach the Mac mini LAN or tailnet address.
-Caddy does not filter that hostname by source IP. Mealie password login
-remains enabled for app accounts, households, recipes, meal plans, and admin
-settings. `BASE_URL` stays `https://mealie.feocco.com` because password login
-does not use it, and OIDC is off.
+Caddy does not filter that hostname by source IP. Public DNS for that name
+is a DNS-only A record to the Mac mini tailnet address, which is not
+reachable from the public internet. `https://mealie.feocco.com` stays behind
+Cloudflare Access. Mealie password login remains enabled for app accounts,
+households, recipes, meal plans, and admin settings. `BASE_URL` stays
+`https://mealie.feocco.com` because password login does not use it, and OIDC
+is off.
 
 The chef bot is a dedicated non-admin Mealie user. Create or refresh it with
 `scripts/authentik-sa app onboard mealie`. That command is the only supported

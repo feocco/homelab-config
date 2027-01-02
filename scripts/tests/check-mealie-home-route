@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # mealie.home.feocco.com is a direct Mealie route, not a retired redirect.
 # Access control is reachability of the Mac mini LAN and tailnet addresses.
-# Do not gate this site on Caddy remote_ip: OrbStack publishes Caddy on
-# 0.0.0.0:443, and #231 showed that a tailnet allow list 403s tailnet clients.
+# Do not gate this site on Caddy remote_ip: #231 showed that a tailnet
+# allow list 403s every tailnet client. The exact peer address was not captured.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

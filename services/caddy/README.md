@@ -65,8 +65,8 @@ centrally here, in `scripts/lib/homelab_catalog.py` (Caddy), and in
   hostname. That extra name still gets a UniFi A record and a Cloudflare
   DNS-only A record to the host tailnet address. Reachability of those
   private addresses is the access control. Do not gate the extra site on
-  Caddy `remote_ip`: the Mac mini publishes Caddy through OrbStack, and
-  #231 showed that a tailnet allow list then 403s every tailnet client.
+  Caddy `remote_ip`: #231 showed that a tailnet allow list 403s every
+  tailnet client. The exact peer address Caddy saw was not captured.
 - After merge, publish records with
   `./scripts/dispatch-route-dns --mode apply --watch` and deploy Caddy. Split
   DNS is a separate provider:
