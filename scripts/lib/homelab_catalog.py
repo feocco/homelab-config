@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import re
 import sys
+import tempfile
 import urllib.parse
 from typing import Any
 
@@ -194,6 +196,12 @@ def parse_prometheus_services(path: pathlib.Path) -> set[str]:
     return services
 
 
+SRE_POLICY = "services/homelab-sre-agent/config/sre-policy.yaml"
+SRE_CATALOG = "services/homelab-sre-agent/config/services.yaml"
+COMPOSE_IMAGE_DEFAULT = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*:-(.+)\}$")
+PINNED_SRE_IMAGES = frozenset({"postgres:16-alpine", "postgres:17-alpine"})
+
+
 def parse_sre(path: pathlib.Path) -> dict[str, dict[str, Any]]:
     services: dict[str, dict[str, Any]] = {}
     if not path.exists():
@@ -211,7 +219,12 @@ def parse_sre(path: pathlib.Path) -> dict[str, dict[str, Any]]:
         match = re.match(r"^  ([^:\s][^:]*):\s*$", line)
         if match:
             current = match.group(1)
-            services[current] = {"source_repo": "", "sre_enabled": False}
+            services[current] = {
+                "source_repo": "",
+                "issue_repo": "",
+                "sre_enabled": False,
+                "autofix": False,
+            }
             section = ""
             continue
         if not current:
@@ -219,6 +232,10 @@ def parse_sre(path: pathlib.Path) -> dict[str, dict[str, Any]]:
         match = re.match(r"^    ([A-Za-z_]+):\s*$", line)
         if match:
             section = match.group(1)
+            continue
+        match = re.match(r"^    issue_repo:\s*(.+)\s*$", line)
+        if match:
+            services[current]["issue_repo"] = str(clean_scalar(match.group(1)))
             continue
         if section == "source":
             match = re.match(r"^      repo:\s*(.+)\s*$", line)
@@ -229,6 +246,14 @@ def parse_sre(path: pathlib.Path) -> dict[str, dict[str, Any]]:
             match = re.match(r"^      enabled:\s*(.+)\s*$", line)
             if match:
                 services[current]["sre_enabled"] = clean_scalar(match.group(1)) is True
+                continue
+            match = re.match(r"^      autofix:\s*(.+)\s*$", line)
+            if match:
+                services[current]["autofix"] = clean_scalar(match.group(1)) is True
+                continue
+            match = re.match(r"^      repo_daily_limit:\s*(.+)\s*$", line)
+            if match:
+                services[current]["repo_daily_limit"] = clean_scalar(match.group(1))
     return services
 
 
@@ -253,7 +278,7 @@ def display_name(service: str) -> str:
 def build_catalog(base_dir: pathlib.Path) -> dict[str, Any]:
     manifests = service_manifests(base_dir)
     monitored = parse_prometheus_services(base_dir / "services/homelab-monitor/prometheus/prometheus.yml")
-    sre = parse_sre(base_dir / "services/homelab-sre-agent/config/services.yaml")
+    sre = parse_sre(base_dir / SRE_POLICY)
     rows: list[dict[str, Any]] = []
 
     for host in host_names(base_dir):
@@ -1093,4 +1118,140 @@ def main_caddy(argv: list[str] | None = None) -> int:
         output = pathlib.Path(args.output)
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(payload)
+    return 0
+
+
+def sre_image_pattern(raw: str) -> str:
+    image = str(raw).strip().strip("'\"")
+    match = COMPOSE_IMAGE_DEFAULT.fullmatch(image)
+    if match:
+        image = match.group(1).strip()
+    image = image.split("@", 1)[0]
+    if image in PINNED_SRE_IMAGES or re.fullmatch(r".+:[0-9a-f]{40}", image):
+        return image
+    leaf = image.rsplit("/", 1)[-1]
+    return f"{image}*" if ":" not in leaf else f"{image.rsplit(':', 1)[0]}:*"
+
+
+def sre_catalog_rows(base_dir: pathlib.Path) -> dict[str, dict[str, Any]]:
+    rows: dict[str, dict[str, Any]] = {}
+    for row in build_catalog(base_dir)["services"]:
+        current = rows.get(row["service"])
+        if current is None or (row.get("enabled") is True and current.get("enabled") is not True):
+            rows[str(row["service"])] = row
+    return rows
+
+
+def sre_services_payload(base_dir: pathlib.Path) -> dict[str, Any]:
+    policy = parse_sre(base_dir / SRE_POLICY)
+    rows = sre_catalog_rows(base_dir)
+    services: dict[str, Any] = {}
+    for name, meta in policy.items():
+        row = rows.get(name, {})
+        path = str(row.get("path") or f"services/{name}")
+        images: list[str] = []
+        raw_images = row.get("images") or parse_compose(base_dir / path / "docker-compose.yml")["images"]
+        for raw in raw_images:
+            pattern = sre_image_pattern(str(raw))
+            if pattern not in images:
+                images.append(pattern)
+        entry: dict[str, Any] = {
+            "containers": [str(item) for item in (row.get("containers") or [name])],
+            "images": images,
+            "source": {"repo": str(meta.get("source_repo") or row.get("source_repo") or "feocco/homelab-config")},
+            "deploy": {"path": path},
+            "runbook_url": f"https://github.com/feocco/homelab-config/tree/main/{path}",
+            "labels": ["homelab-sre", name],
+            "sre": {
+                "enabled": row.get("sre_enabled") is True,
+                "autofix": meta.get("autofix") is True,
+            },
+        }
+        if meta.get("issue_repo"):
+            entry["issue_repo"] = str(meta["issue_repo"])
+        if "repo_daily_limit" in meta:
+            entry["sre"]["repo_daily_limit"] = meta["repo_daily_limit"]
+        services[name] = entry
+    return {
+        "defaults": {"issue_repo": "feocco/homelab-config", "deploy_repo": "feocco/homelab-config"},
+        "services": services,
+    }
+
+
+def dump_sre_services(payload: dict[str, Any]) -> str:
+    lines = [
+        "defaults:",
+        f"  issue_repo: {payload['defaults']['issue_repo']}",
+        f"  deploy_repo: {payload['defaults']['deploy_repo']}",
+        "",
+        "services:",
+    ]
+    for name, entry in payload["services"].items():
+        lines.extend(
+            [
+                f"  {name}:",
+                "    containers:",
+                *[f"      - {item}" for item in entry["containers"]],
+                "    images:",
+                *[f"      - {item}" for item in entry["images"]],
+                "    source:",
+                f"      repo: {entry['source']['repo']}",
+            ]
+        )
+        if entry.get("issue_repo"):
+            lines.append(f"    issue_repo: {entry['issue_repo']}")
+        lines.extend(
+            [
+                "    deploy:",
+                f"      path: {entry['deploy']['path']}",
+                f"    runbook_url: {entry['runbook_url']}",
+                "    labels:",
+                *[f"      - {item}" for item in entry["labels"]],
+                "    sre:",
+                f"      enabled: {'true' if entry['sre']['enabled'] else 'false'}",
+                f"      autofix: {'true' if entry['sre']['autofix'] else 'false'}",
+            ]
+        )
+        if "repo_daily_limit" in entry["sre"]:
+            lines.append(f"      repo_daily_limit: {entry['sre']['repo_daily_limit']}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def write_sre_services(base_dir: pathlib.Path, output: pathlib.Path) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    payload = dump_sre_services(sre_services_payload(base_dir))
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{output.name}.", suffix=".tmp", dir=str(output.parent))
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, output)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def ensure_sre_services(base_dir: pathlib.Path) -> pathlib.Path:
+    output = base_dir / SRE_CATALOG
+    if not output.exists():
+        write_sre_services(base_dir, output)
+    return output
+
+
+def main_sre_services(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--base-dir", default=str(pathlib.Path(__file__).resolve().parents[2]))
+    parser.add_argument("--output")
+    parser.add_argument("--if-missing", action="store_true")
+    args = parser.parse_args(argv)
+    base_dir = pathlib.Path(args.base_dir)
+    output = pathlib.Path(args.output) if args.output else base_dir / SRE_CATALOG
+    if args.if_missing and output.exists():
+        return 0
+    write_sre_services(base_dir, output)
     return 0

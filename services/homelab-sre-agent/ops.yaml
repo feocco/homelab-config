@@ -25,6 +25,10 @@ dashboard_group: Runtime Services
 dashboard_description: Homelab SRE triage agent
 dashboard_icon: mdi-robot
 dashboard_url: https://homelab-sre-agent.home.feocco.com/incidents
+redeploy_on:
+  - ^scripts/(generate-sre-services|lib/homelab_catalog.py)$
+  - ^services/[^/]+/(ops.yaml|docker-compose.yml)$
+  - ^services/homelab-sre-agent/config/sre-policy.yaml$
 secrets:
   - HA_URL
   - HA_LONG_LIVED_TOKEN

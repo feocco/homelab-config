@@ -96,6 +96,11 @@ def problems(service: str, patterns: list[str], images: list[str | None]) -> lis
 
 def scan(root: Path) -> list[str]:
     catalog = root / CATALOG
+    generator = root / "scripts" / "generate-sre-services"
+    if not catalog.is_file() and generator.is_file():
+        import subprocess
+
+        subprocess.run([str(generator), "--base-dir", str(root)], check=True)
     if not catalog.is_file():
         return [f"missing {CATALOG}"]
     found: list[str] = []

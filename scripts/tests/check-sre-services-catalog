@@ -551,6 +551,17 @@ def compare_resolved(baseline: ServiceCatalog, candidate: ServiceCatalog) -> lis
     return diffs
 
 
+def ensure_default_catalog() -> None:
+    path = REPO / DEFAULT_CATALOG
+    if path.exists():
+        return
+    generator = REPO / "scripts" / "generate-sre-services"
+    if generator.is_file():
+        import subprocess
+
+        subprocess.run([str(generator), "--base-dir", str(REPO)], check=True)
+
+
 def resolve_catalog_path(value: str | None) -> Path:
     raw = Path(value) if value else DEFAULT_CATALOG
     if raw.is_absolute():
@@ -558,6 +569,8 @@ def resolve_catalog_path(value: str | None) -> Path:
     cwd_candidate = Path.cwd() / raw
     if cwd_candidate.exists():
         return cwd_candidate
+    if not value:
+        ensure_default_catalog()
     return REPO / raw
 
 
