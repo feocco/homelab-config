@@ -5,9 +5,10 @@ The daily workflow is the intended caller. The script lists open pull
 requests, including drafts, and never lists issues. It never merges a pull
 request and never deletes a branch.
 
-Activity is the latest commit, review, review comment, or conversation
-comment that is not one of this script's own stale comments. GitHub's
-updated_at is ignored because labeling and commenting would reset it.
+Activity is the latest commit, review, review comment, conversation
+comment that is not one of this script's own stale comments, or reopen.
+GitHub's updated_at is ignored because labeling and commenting would
+reset it.
 
 A pull request labeled keep-open is left alone. If it already has the stale
 label, that label is removed.
@@ -97,6 +98,7 @@ def latest_activity(
     comments: list[dict[str, Any]],
     reviews: list[dict[str, Any]],
     review_comments: list[dict[str, Any]],
+    events: list[dict[str, Any]],
 ) -> datetime:
     times: list[datetime] = []
     created = parse_time(pull.get("created_at"))
@@ -120,6 +122,12 @@ def latest_activity(
             times.append(stamp)
     for comment in review_comments:
         stamp = parse_time(comment.get("created_at"))
+        if stamp:
+            times.append(stamp)
+    for event in events:
+        if event.get("event") != "reopened":
+            continue
+        stamp = parse_time(event.get("created_at"))
         if stamp:
             times.append(stamp)
     if not times:
@@ -317,8 +325,16 @@ def close_pull(github: GitHub, repo: str, number: int, dry_run: bool) -> None:
         raise GitHubAPIError(f"PATCH close #{number} returned {status}: {body}")
 
 
-def has_comment(comments: list[dict[str, Any]], needle: str) -> bool:
-    return any(needle in str(comment.get("body") or "") for comment in comments)
+def has_comment_since(
+    comments: list[dict[str, Any]], needle: str, since: datetime | None
+) -> bool:
+    for comment in comments:
+        if needle not in str(comment.get("body") or ""):
+            continue
+        stamp = parse_time(comment.get("created_at"))
+        if since is None or (stamp is not None and stamp >= since):
+            return True
+    return False
 
 
 def process_repo(
@@ -353,7 +369,9 @@ def process_repo(
         reviews = paged(github.get, f"/repos/{repo}/pulls/{number}/reviews")
         review_comments = paged(github.get, f"/repos/{repo}/pulls/{number}/comments")
         events = paged(github.get, f"/repos/{repo}/issues/{number}/events")
-        last_activity = latest_activity(pull, commits, comments, reviews, review_comments)
+        last_activity = latest_activity(
+            pull, commits, comments, reviews, review_comments, events
+        )
         labeled_at = stale_labeled_at(events, comments)
         decision = decide(pull, last_activity=last_activity, labeled_at=labeled_at, now=now)
         decisions.append(decision)
@@ -363,18 +381,22 @@ def process_repo(
             f"last_activity={last_activity.strftime('%Y-%m-%dT%H:%M:%SZ')} "
             f"reason={decision.reason}"
         )
+        cycle_start = labeled_at or last_activity
         if decision.action == "mark-stale":
             add_label(github, repo, number, STALE_LABEL, dry_run)
-            if not has_comment(comments, "will close in 7 days"):
+            if not has_comment_since(comments, "will close in 7 days", last_activity):
                 post_comment(github, repo, number, STALE_COMMENT, dry_run)
         elif decision.action == "wait":
-            if not has_comment(comments, "will close in 7 days"):
+            if not has_comment_since(comments, "will close in 7 days", cycle_start):
                 post_comment(github, repo, number, STALE_COMMENT, dry_run)
         elif decision.action == "unstale":
             remove_label(github, repo, number, STALE_LABEL, dry_run)
         elif decision.action == "close":
-            if not has_comment(comments, "Closing this pull request after 7 more days"):
+            if not has_comment_since(
+                comments, "Closing this pull request after 7 more days", cycle_start
+            ):
                 post_comment(github, repo, number, CLOSE_COMMENT, dry_run)
+            remove_label(github, repo, number, STALE_LABEL, dry_run)
             close_pull(github, repo, number, dry_run)
     return decisions
 

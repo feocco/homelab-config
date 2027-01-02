@@ -45,12 +45,32 @@ class FakeGitHub:
         labels: list[str] | None = None,
         stale_days: int | None = None,
         extra_comment_days: int | None = None,
+        prior_warning_days: int | None = None,
+        prior_close_days: int | None = None,
+        reopened_days: int | None = None,
     ) -> None:
         label_objs = [{"name": name} for name in (labels or [])]
         created = iso(timedelta(days=days_idle + 1))
         idle = iso(timedelta(days=days_idle))
         comments = []
         events = []
+        if prior_warning_days is not None:
+            comments.append(
+                {
+                    "body": "<!-- stale-pr-bot -->\nwill close in 7 days",
+                    "created_at": iso(timedelta(days=prior_warning_days)),
+                }
+            )
+        if prior_close_days is not None:
+            comments.append(
+                {
+                    "body": (
+                        "<!-- stale-pr-bot -->\n"
+                        "Closing this pull request after 7 more days with no activity."
+                    ),
+                    "created_at": iso(timedelta(days=prior_close_days)),
+                }
+            )
         if stale_days is not None:
             comments.append(
                 {
@@ -70,6 +90,13 @@ class FakeGitHub:
                 {
                     "body": "still working on this",
                     "created_at": iso(timedelta(days=extra_comment_days)),
+                }
+            )
+        if reopened_days is not None:
+            events.append(
+                {
+                    "event": "reopened",
+                    "created_at": iso(timedelta(days=reopened_days)),
                 }
             )
         self.pulls[number] = {
@@ -134,7 +161,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         prefix = f"/repos/{SLUG}"
         if path == f"{prefix}/pulls":
-            self._send(200, [item["pull"] for item in self.store.pulls.values()])
+            state = (query.get("state") or ["open"])[0]
+            pulls = [item["pull"] for item in self.store.pulls.values()]
+            if state != "all":
+                pulls = [pull for pull in pulls if pull.get("state") == state]
+            self._send(200, pulls)
             return
         if path == f"{prefix}/issues":
             self._send(500, {"message": "issues must not be listed"})
@@ -278,6 +309,16 @@ def main() -> int:
     store.add_pull(6, days_idle=20, labels=["stale"], stale_days=8)
     store.add_pull(7, days_idle=20, labels=["stale"], stale_days=3)
     store.add_pull(8, days_idle=20, labels=["stale"], stale_days=8, extra_comment_days=1)
+    store.add_pull(9, days_idle=8, prior_warning_days=20)
+    store.add_pull(10, days_idle=20, reopened_days=1)
+    store.add_pull(11, days_idle=20, labels=["stale"], stale_days=8, reopened_days=1)
+    store.add_pull(
+        12,
+        days_idle=20,
+        labels=["stale"],
+        stale_days=8,
+        prior_close_days=16,
+    )
 
     Handler.store = store
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -301,8 +342,14 @@ def main() -> int:
             "#6 ready action=close",
             "#7 ready action=wait",
             "#8 ready action=unstale",
+            "#9 ready action=mark-stale",
+            "#10 ready action=skip",
+            "#11 ready action=unstale",
+            "#12 ready action=close",
             "dry-run: would add label stale to #1",
+            "dry-run: would comment on #9",
             "dry-run: would close #6 and keep the branch",
+            "dry-run: would remove label stale from #6",
         ):
             if needle not in dry.stdout:
                 fail(f"dry-run output missing {needle!r}:\n{dry.stdout}")
@@ -322,10 +369,36 @@ def main() -> int:
             fail(f"keep-open stale #5 labels {store.pulls[5]['pull']['labels']}")
         if store.pulls[6]["pull"]["state"] != "closed":
             fail("#6 was not closed")
+        if any(label["name"] == "stale" for label in store.pulls[6]["pull"]["labels"]):
+            fail("close left the stale label on #6")
         if store.pulls[7]["pull"]["state"] != "open":
             fail("#7 closed inside the wait window")
         if any(label["name"] == "stale" for label in store.pulls[8]["pull"]["labels"]):
             fail("activity did not remove stale from #8")
+        warning_bodies = [
+            comment["body"]
+            for comment in store.pulls[9]["comments"]
+            if "will close in 7 days" in str(comment.get("body") or "")
+        ]
+        if len(warning_bodies) != 2:
+            fail(f"second stale cycle on #9 posted {len(warning_bodies)} warnings")
+        if store.pulls[10]["pull"]["labels"]:
+            fail("reopened #10 was treated as inactive")
+        if store.pulls[11]["pull"]["state"] != "open":
+            fail("reopened #11 was closed")
+        if any(label["name"] == "stale" for label in store.pulls[11]["pull"]["labels"]):
+            fail("reopen did not start a fresh cycle on #11")
+        if store.pulls[12]["pull"]["state"] != "closed":
+            fail("#12 was not closed")
+        close_bodies = [
+            comment["body"]
+            for comment in store.pulls[12]["comments"]
+            if "Closing this pull request after 7 more days" in str(comment.get("body") or "")
+        ]
+        if len(close_bodies) != 2:
+            fail(f"second close cycle on #12 posted {len(close_bodies)} close comments")
+        if any(label["name"] == "stale" for label in store.pulls[12]["pull"]["labels"]):
+            fail("close left the stale label on #12")
         if any(method == "PATCH" and path.endswith("/merge") for method, path, _ in store.writes):
             fail("script merged a pull request")
         if any("/git/refs/" in path for _, path, _ in store.writes):
@@ -343,6 +416,13 @@ def main() -> int:
         ]
         if mutating:
             fail(f"second apply was not idempotent: {mutating}")
+        warning_bodies = [
+            comment["body"]
+            for comment in store.pulls[9]["comments"]
+            if "will close in 7 days" in str(comment.get("body") or "")
+        ]
+        if len(warning_bodies) != 2:
+            fail("second apply duplicated the #9 warning inside the same cycle")
     finally:
         server.shutdown()
         server.server_close()
