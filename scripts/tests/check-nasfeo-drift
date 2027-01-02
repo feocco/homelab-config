@@ -194,6 +194,12 @@ DOCKER_PREFIX = "sudo -n /usr/local/bin/docker "
 if command.startswith("docker "):
     sys.stderr.write("bare docker is not allowed\\n")
     raise SystemExit(1)
+if "synogetkeyvalue" in command:
+    sys.stderr.write("synogetkeyvalue is not on the SSH PATH\\n")
+    raise SystemExit(127)
+if "synopkg" in command and "/usr/syno/bin/synopkg" not in command:
+    sys.stderr.write("bare synopkg is not allowed\\n")
+    raise SystemExit(127)
 if command.startswith(DOCKER_PREFIX):
     command = "docker " + command[len(DOCKER_PREFIX):]
 if scenario.get("docker_down") and command.startswith("docker "):
@@ -234,9 +240,20 @@ if "synopkg status" in command:
         )
         raise SystemExit(4)
     out("started\\n")
-if "pkg_source_trust_level" in command:
-    out(str(scenario.get("trust_level", "0")) + "\\n")
-if "pkg_source" in command and "pkg_source_trust_level" not in command:
+if command.strip() == "cat /etc/synoinfo.conf":
+    if scenario.get("trust_read_exit"):
+        sys.stderr.write(str(scenario.get("trust_read_stderr") or "cat: command not found\\n"))
+        raise SystemExit(int(scenario.get("trust_read_exit")))
+    if scenario.get("trust_missing"):
+        out('hostname="nasfeo"\\nunique="synology_ds718+"\\n')
+    level = str(scenario.get("trust_level", "0"))
+    out(
+        'hostname="nasfeo"\\n'
+        'unique="synology_ds718+"\\n'
+        f'pkg_source_trust_level="{level}"\\n'
+        'pkg_source="syno"\\n'
+    )
+if "pkg_source" in command and "pkg_source_trust_level" not in command and "synoinfo.conf" not in command:
     sys.stderr.write("checker read pkg_source instead of pkg_source_trust_level\\n")
     raise SystemExit(1)
 if command.startswith("docker inspect -f") and "State.Status" in command and "Health" in command:
@@ -327,6 +344,9 @@ state=enabled
         "volume_ro": False,
         "volume_overlay": "",
         "trust_level": "0",
+        "trust_missing": False,
+        "trust_read_exit": 0,
+        "trust_read_stderr": "",
         "ssh_fail": False,
         "scheduled_tasks": tasks,
     }
@@ -415,6 +435,25 @@ if drift.parse_trust("1") == "synology-only":
     fail("trust level 1 must not count as synology-only")
 if drift.parse_trust("") != "":
     fail("empty trust output must stay unknown")
+if drift.synoinfo_value('pkg_source_trust_level="0"\n', "pkg_source_trust_level") != "0":
+    fail("quoted pkg_source_trust_level must parse from synoinfo.conf")
+if drift.synoinfo_value('hostname="nasfeo"\nunique="x"\n', "pkg_source_trust_level") != "":
+    fail("missing pkg_source_trust_level must stay empty")
+trust, detail = drift.package_trust_from_read(0, 'hostname="nasfeo"\npkg_source_trust_level="0"\n')
+if trust != "synology-only" or detail != "package trust is synology-only":
+    fail(f"trust level 0 from synoinfo.conf must pass: {trust!r} {detail!r}")
+trust, detail = drift.package_trust_from_read(0, 'pkg_source_trust_level="1"\n')
+if trust == "synology-only" or "package trust is 1" not in detail:
+    fail(f"non-zero trust level must stay a real value: {trust!r} {detail!r}")
+trust, detail = drift.package_trust_from_read(0, 'hostname="nasfeo"\n')
+if trust or "missing from /etc/synoinfo.conf" not in detail:
+    fail(f"missing key must surface a clear error: {trust!r} {detail!r}")
+trust, detail = drift.package_trust_from_read(127, "synogetkeyvalue: command not found\n")
+if trust or "command not found" not in detail or "exit 127" not in detail:
+    fail(f"command-not-found must surface the exit code: {trust!r} {detail!r}")
+trust, detail = drift.package_trust_from_read(1, "cat: /etc/synoinfo.conf: Permission denied\n")
+if trust or detail != "package trust read failed: exit 1":
+    fail(f"non-zero read must report the exit code: {trust!r} {detail!r}")
 rw_ok, rw_detail = drift.parse_volume_mount(
     "/dev/md2 /volume1 ext4 rw,relatime,data=ordered 0 0\n",
     "/volume1",
@@ -598,6 +637,17 @@ try:
             fail(f"docker inspect must run through sudo -n /usr/local/bin/docker:\n{ssh_log}")
         if any(line.startswith("docker ") for line in ssh_log.splitlines()):
             fail(f"bare docker command reached the NAS:\n{ssh_log}")
+        if "cat /etc/synoinfo.conf" not in ssh_log:
+            fail(f"package trust must read /etc/synoinfo.conf:\n{ssh_log}")
+        if "synogetkeyvalue" in ssh_log:
+            fail(f"package trust must not call synogetkeyvalue:\n{ssh_log}")
+        if "/usr/syno/bin/synopkg list" not in ssh_log:
+            fail(f"synopkg list must use /usr/syno/bin/synopkg:\n{ssh_log}")
+        if any(
+            "synopkg" in line and "/usr/syno/bin/synopkg" not in line
+            for line in ssh_log.splitlines()
+        ):
+            fail(f"bare synopkg command reached the NAS:\n{ssh_log}")
         print("--- DSM 6.2.4 synopkg status 310 ---")
         print(dsm_run.stdout)
 
@@ -618,8 +668,43 @@ try:
         trust_state = home / "trust-state"
         trust_state.mkdir()
         trust_run = run(["--state-dir", str(trust_state)], env=live_env(base, ssh, home))
-        if trust_run.returncode == 0 or "FAIL package-trust:" not in trust_run.stdout:
+        if trust_run.returncode == 0 or "FAIL package-trust: package trust is 1" not in trust_run.stdout:
             fail(f"trust level 1 must fail synology-only:\n{trust_run.stdout}")
+
+        trust_missing = healthy_scenario()
+        trust_missing["trust_missing"] = True
+        write_fake_ssh(ssh, log_path, trust_missing)
+        missing_trust_state = home / "trust-missing-state"
+        missing_trust_state.mkdir()
+        missing_trust_run = run(["--state-dir", str(missing_trust_state)], env=live_env(base, ssh, home))
+        if (
+            missing_trust_run.returncode == 0
+            or "FAIL package-trust: pkg_source_trust_level missing from /etc/synoinfo.conf"
+            not in missing_trust_run.stdout
+        ):
+            fail(f"missing trust key must surface a clear error:\n{missing_trust_run.stdout}")
+        if "package trust is unknown" in missing_trust_run.stdout:
+            fail(f"missing trust key must not collapse into unknown:\n{missing_trust_run.stdout}")
+        print("--- missing pkg_source_trust_level ---")
+        print(missing_trust_run.stdout)
+
+        trust_missing_bin = healthy_scenario()
+        trust_missing_bin["trust_read_exit"] = 127
+        trust_missing_bin["trust_read_stderr"] = "cat: command not found\n"
+        write_fake_ssh(ssh, log_path, trust_missing_bin)
+        missing_bin_state = home / "trust-missing-bin-state"
+        missing_bin_state.mkdir()
+        missing_bin_run = run(["--state-dir", str(missing_bin_state)], env=live_env(base, ssh, home))
+        if (
+            missing_bin_run.returncode == 0
+            or "FAIL package-trust: package trust read failed: command not found (exit 127)"
+            not in missing_bin_run.stdout
+        ):
+            fail(f"command-not-found trust read must surface exit 127:\n{missing_bin_run.stdout}")
+        if "package trust is unknown" in missing_bin_run.stdout:
+            fail(f"command-not-found must not collapse into unknown:\n{missing_bin_run.stdout}")
+        print("--- trust read command not found ---")
+        print(missing_bin_run.stdout)
 
         volume_ro = healthy_scenario()
         volume_ro["volume_ro"] = True
