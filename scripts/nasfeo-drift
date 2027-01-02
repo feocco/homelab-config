@@ -38,6 +38,8 @@ LAST_SEEN_MAX_AGE = timedelta(minutes=15)
 DISPATCH_COOLDOWN = timedelta(minutes=30)
 MISSING_CONTAINER = re.compile(r"no such (object|container)", re.I)
 DOCKER = "sudo -n /usr/local/bin/docker"
+SYNOPKG = "/usr/syno/bin/synopkg"
+SYNOINFO = "/etc/synoinfo.conf"
 
 
 @dataclass
@@ -477,6 +479,34 @@ def parse_trust(trust_text: str) -> str:
     return value
 
 
+def synoinfo_value(text: str, key: str) -> str:
+    wanted = key.strip()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        found, value = line.split("=", 1)
+        if found.strip() != wanted:
+            continue
+        return value.strip().strip('"').strip("'")
+    return ""
+
+
+def package_trust_from_read(code: int, text: str) -> tuple[str, str]:
+    if code != 0:
+        lowered = text.lower()
+        if code == 127 or "command not found" in lowered:
+            return "", f"package trust read failed: command not found (exit {code})"
+        return "", f"package trust read failed: exit {code}"
+    raw = synoinfo_value(text, "pkg_source_trust_level")
+    if raw == "":
+        return "", "pkg_source_trust_level missing from /etc/synoinfo.conf"
+    trust = parse_trust(raw)
+    if not trust:
+        return "", "pkg_source_trust_level missing from /etc/synoinfo.conf"
+    return trust, f"package trust is {trust}"
+
+
 def parse_volume_mount(mounts_text: str, volume: str) -> tuple[bool, str]:
     matched: tuple[bool, str] | None = None
     for raw in mounts_text.splitlines():
@@ -761,7 +791,7 @@ def live_checks(
         code, pkg_text = remote(
             ssh_host,
             ssh_user,
-            "PATH=/usr/syno/bin:/usr/syno/sbin:$PATH; synopkg list --name 2>/dev/null || synopkg list",
+            f"{SYNOPKG} list --name 2>/dev/null || {SYNOPKG} list",
         )
         installed = pkg_text.splitlines() if code == 0 else []
         for package in spec.get("packages") or []:
@@ -784,7 +814,7 @@ def live_checks(
             status_code, status_text = remote(
                 ssh_host,
                 ssh_user,
-                f"PATH=/usr/syno/bin:/usr/syno/sbin:$PATH; synopkg status {found}",
+                f"{SYNOPKG} status {found}",
             )
             parsed = parse_package_status(status_code, status_text)
             running = parsed == "running"
@@ -798,18 +828,13 @@ def live_checks(
                     found,
                 )
             )
-        code, trust_text = remote(
-            ssh_host,
-            ssh_user,
-            "synogetkeyvalue /etc/synoinfo.conf pkg_source_trust_level 2>/dev/null || "
-            "synogetkeyvalue /etc.defaults/synoinfo.conf pkg_source_trust_level 2>/dev/null",
-        )
-        trust = parse_trust(trust_text) if code == 0 else ""
+        code, trust_text = remote(ssh_host, ssh_user, f"cat {SYNOINFO}")
+        trust, trust_detail = package_trust_from_read(code, trust_text)
         report.checks.append(
             Check(
                 "package-trust",
-                trust == spec.get("package_trust"),
-                f"package trust is {trust or 'unknown'}",
+                bool(trust) and trust == spec.get("package_trust"),
+                trust_detail,
             )
         )
         extra = [str(item) for item in spec.get("extra_containers") or []]
@@ -1133,7 +1158,7 @@ def remediate_live(
             status_code, status_text = remote(
                 ssh_host,
                 ssh_user,
-                f"PATH=/usr/syno/bin:/usr/syno/sbin:$PATH; synopkg status {package_id}",
+                f"{SYNOPKG} status {package_id}",
             )
             if parse_package_status(status_code, status_text) != "stopped":
                 actions.append(f"start-package skipped: {package_id} is not confirmed stopped")
@@ -1141,7 +1166,7 @@ def remediate_live(
             remote(
                 ssh_host,
                 ssh_user,
-                f"PATH=/usr/syno/bin:$PATH; sudo -n synopkg start {package_id} || synopkg start {package_id}",
+                f"sudo -n {SYNOPKG} start {package_id} || {SYNOPKG} start {package_id}",
             )
             entry["attempts"] = int(entry.get("attempts") or 0) + 1
             actions.append(f"start-package {package_id}")

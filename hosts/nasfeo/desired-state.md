@@ -41,10 +41,13 @@ These Package Center packages are installed and running:
 - Moments (package id `SynologyMoments`)
 
 Package Center trust level is Synology-only. The checker reads
-`pkg_source_trust_level` from `synoinfo.conf`. Value `0` is Synology-only.
+`pkg_source_trust_level` from `/etc/synoinfo.conf` by parsing `key="value"`.
+Value `0` is Synology-only. A failed remote read reports the exit code.
+A missing key is a checker error. Synology package commands use
+`/usr/syno/bin/synopkg`, because that directory is not on the SSH PATH.
 
-The checker starts a package only after `synopkg status` confirms it is
-stopped. A status string such as `not started` is stopped. On DSM 6.2.4,
+The checker starts a package only after `/usr/syno/bin/synopkg status`
+confirms it is stopped. A status string such as `not started` is stopped. On DSM 6.2.4,
 `synopkg status` exits 4 and prints `package status is stopped but unit is
 active` with `Status: [310]` while the package is running. The checker
 treats the package as running only when the exit code is 4 and the output
