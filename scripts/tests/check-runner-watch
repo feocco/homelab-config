@@ -748,6 +748,74 @@ def workflow_on(document: dict) -> dict:
     return value
 
 
+def test_runners_token(tmp: Path) -> None:
+    """The runners listing must use RUNNER_WATCH_RUNNERS_TOKEN, and the workflow
+    run and job listings must keep using GITHUB_TOKEN. Regression for the 403
+    on every Runner watch run from Dec 5, 2026: GITHUB_TOKEN cannot be granted
+    the Administration read that GET /actions/runners needs."""
+    import importlib.machinery
+    import importlib.util
+
+    loader = importlib.machinery.SourceFileLoader("runner_watch", str(SCRIPT))
+    spec = importlib.util.spec_from_loader("runner_watch", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+
+    runners_token = "runners-read-token-not-for-logs"
+    seen: list[tuple[str, str]] = []
+    responses = {
+        runners_url(1): page([runner(1, "macmini", "online"), runner(2, "nasfeo", "online")], 2, "runners"),
+        **quiet_runs(),
+    }
+
+    def fake_getter(token: str):
+        def get(url: str):
+            seen.append((token, url))
+            entry = responses[url]
+            return entry["status"], entry["body"]
+        return get
+
+    repo = tmp / "token-repo"
+    init_repo(repo)
+    saved_getter = module.github_getter
+    saved_env = {k: os.environ.get(k) for k in ("GITHUB_TOKEN", "RUNNER_WATCH_RUNNERS_TOKEN")}
+    module.github_getter = fake_getter
+    try:
+        os.environ["GITHUB_TOKEN"] = GITHUB_TOKEN
+        os.environ["RUNNER_WATCH_RUNNERS_TOKEN"] = runners_token
+        args = module.build_parser().parse_args(
+            ["sync", "--git-repo", str(repo), "--branch", "runner-watch-state",
+             "--repo-slug", SLUG, "--now", NOW]
+        )
+        if module.command_sync(args) != 0:
+            raise AssertionError("sync with both tokens should succeed")
+    finally:
+        module.github_getter = saved_getter
+        for key, value in saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    runner_calls = [tok for tok, url in seen if "/actions/runners" in url]
+    other_calls = [tok for tok, url in seen if "/actions/runners" not in url]
+    if not runner_calls or set(runner_calls) != {runners_token}:
+        raise AssertionError(f"runners listing used the wrong token: {len(runner_calls)} calls")
+    if not other_calls or set(other_calls) != {GITHUB_TOKEN}:
+        raise AssertionError("run and job listings should keep using GITHUB_TOKEN")
+
+    env = os.environ.copy()
+    env["GITHUB_TOKEN"] = GITHUB_TOKEN
+    env.pop("RUNNER_WATCH_RUNNERS_TOKEN", None)
+    missing = run_watch(
+        ["sync", "--git-repo", str(repo), "--branch", "runner-watch-state", "--repo-slug", SLUG],
+        env=env,
+    )
+    assert_exit(missing, 1)
+    if "RUNNER_WATCH_RUNNERS_TOKEN is unset" not in missing.stderr:
+        raise AssertionError(missing.stderr)
+
+
 def test_workflows() -> None:
     detect_path = REPO / ".github" / "workflows" / "runner-watch.yml"
     notify_path = REPO / ".github" / "workflows" / "runner-watch-notify.yml"
@@ -785,6 +853,11 @@ def test_workflows() -> None:
     ]
     if secrets:
         raise AssertionError(f"notify references an unexpected secret: {secrets}")
+    detect_env = detect_job["steps"][-1].get("env", {})
+    if detect_env.get("RUNNER_WATCH_RUNNERS_TOKEN") != "${{ secrets.RUNNER_WATCH_RUNNERS_TOKEN }}":
+        raise AssertionError("detect must pass the read-only runners token by secret name")
+    if detect_env.get("GITHUB_TOKEN") != "${{ github.token }}":
+        raise AssertionError("detect must keep the workflow token for run and job listings")
     detect_permissions = detect_job["permissions"]
     if detect_permissions.get("actions") != "read" or detect_permissions.get("contents") != "write":
         raise AssertionError(detect_permissions)
@@ -802,6 +875,7 @@ def main() -> None:
             test_push_retry_and_fetch(tmp, broker)
             test_notify_failures(tmp, broker)
             test_recovery(tmp, broker)
+            test_runners_token(tmp)
         test_workflows()
     finally:
         broker.close()

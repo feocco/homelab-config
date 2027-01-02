@@ -26,6 +26,7 @@ from typing import Any, Callable
 
 GITHUB_API = "https://api.github.com"
 STATE_FILE = "state.json"
+RUNNERS_TOKEN_ENV = "RUNNER_WATCH_RUNNERS_TOKEN"
 DEFAULT_BRANCH = "runner-watch-state"
 DEFAULT_STATE_URL = "https://raw.githubusercontent.com/feocco/homelab-config/runner-watch-state/state.json"
 DEFAULT_THRESHOLD_SECONDS = 15 * 60
@@ -367,8 +368,11 @@ def collect_pages(get: Getter, url_for_page: Callable[[int], str], key: str) -> 
     return collected
 
 
-def fetch_snapshot(get: Getter, repo: str) -> dict[str, Any]:
-    runners = collect_pages(get, lambda page: runners_page(repo, page), "runners")
+def fetch_snapshot(get: Getter, repo: str, runners_get: Getter | None = None) -> dict[str, Any]:
+    """runners_get lists self-hosted runners. That endpoint needs repository
+    Administration read, which the workflow GITHUB_TOKEN cannot be granted, so
+    sync passes a separate read-only token for it."""
+    runners = collect_pages(runners_get or get, lambda page: runners_page(repo, page), "runners")
     runs: list[dict[str, Any]] = []
     seen: set[int | str] = set()
     for status in ("queued", "in_progress"):
@@ -565,13 +569,21 @@ def command_sync(args: argparse.Namespace) -> int:
     now_text = normalize_now(args.now)
     if args.github_fixture is not None:
         getter = fixture_getter(args.github_fixture)
+        runners_getter = getter
     else:
         token = os.environ.get("GITHUB_TOKEN", "").strip()
         if not token:
             die("GITHUB_TOKEN is unset")
         getter = github_getter(token)
+        runners_token = os.environ.get(RUNNERS_TOKEN_ENV, "").strip()
+        if not runners_token:
+            die(
+                f"{RUNNERS_TOKEN_ENV} is unset; listing self-hosted runners needs a "
+                "read-only token with repository Administration read"
+            )
+        runners_getter = github_getter(runners_token)
     try:
-        snapshot = fetch_snapshot(getter, repo_slug)
+        snapshot = fetch_snapshot(getter, repo_slug, runners_getter)
         detected = detect_incidents(snapshot, repo_slug, now_text, args.threshold_seconds)
     except GitHubAPIError as exc:
         die(str(exc))
