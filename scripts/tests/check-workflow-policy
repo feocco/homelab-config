@@ -288,8 +288,8 @@ PREFLIGHT_BYPASSES = (
     (
         "deploy-nasfeo no longer needs preflight",
         "deploy-nasfeo",
-        "    needs: [preflight, require-main]\n",
-        "    needs: [require-main]\n",
+        "    needs: [preflight, require-main, nasfeo-reachable]\n",
+        "    needs: [require-main, nasfeo-reachable]\n",
     ),
     (
         "deploy-macmini no longer needs require-main",

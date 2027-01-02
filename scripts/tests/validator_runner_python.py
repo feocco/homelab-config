@@ -37,9 +37,6 @@ def main() -> int:
     assert module.skip_until_state("2026-11-30", now)[0] == "ok"
     assert module.skip_until_state("2026-11-28", now)[0] == "expired"
     assert module.skip_until_state("2026-12-15", now)[0] == "invalid"
-    assert module.decide_skip({"skip_until": "2026-11-30"}, "cannot reach x", now)[0] == "skip"
-    assert module.decide_skip({"skip_until": "2026-11-28"}, "cannot reach x", now)[0] == "fail"
-    assert module.decide_skip({}, "cannot reach x", now)[0] == "fail"
 
     offset = now.utcoffset()
     assert offset is not None

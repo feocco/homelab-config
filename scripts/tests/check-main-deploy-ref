@@ -86,7 +86,7 @@ host_jobs = [
     for name, job in jobs.items()
     if name not in {"require-main", "preflight"} and isinstance(job, dict)
 ]
-if host_jobs != ["deploy-nasfeo", "deploy-macmini"]:
+if host_jobs != ["nasfeo-reachable", "deploy-nasfeo", "deploy-macmini"]:
     raise SystemExit(f"unexpected deploy jobs: {host_jobs}")
 for name in host_jobs:
     job = jobs[name]
