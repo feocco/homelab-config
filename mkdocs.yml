@@ -48,6 +48,7 @@ nav:
       - 'Proposal: Storage Backups': docs/proposals/storage-backups.md
   - Operations:
       - Owner Runbook: docs/operator-runbook.md
+      - Decommission A Service: docs/decommission.md
       - Deployment Source Of Truth: docs/deployment-source-of-truth.md
       - Deployment Validation: docs/deployment-validation.md
       - GitHub Actions Workflow Policy: docs/workflow-policy.md

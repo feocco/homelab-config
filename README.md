@@ -73,6 +73,18 @@ reload runs after any other service deploy. Runtime sync copies git-owned
 `services/*/config` files so the SRE catalog cannot stay stale. Homepage is
 force-recreated on deploy.
 
+## Decommission
+
+Retiring a service is the reverse of onboarding. Run
+`./scripts/homelab-decommission <service> --plan`, read the table, then
+`--apply` with a verified backup, then `--verify`. `--plan` is the default
+and is read-only. `--verify` exits 0 only when every surface was checked
+and no leftovers remain. Leftovers exit 1, even if some surfaces are
+unchecked. Unchecked surfaces with no leftovers exit 2. `--offline` skips
+live lookups and reads `--live-dir` fixtures. `--remove` leaves zero
+traces. `--keep-data` archives runtime data first. Details:
+[`docs/decommission.md`](docs/decommission.md).
+
 ## Non-goals
 
 - Not a public install guide or reusable product.

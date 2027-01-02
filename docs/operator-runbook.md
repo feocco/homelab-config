@@ -56,7 +56,17 @@ docs/
 ./scripts/homelab-deploy --host macmini --stop-removed --dry-run
 ./scripts/homelab-deploy --host macmini <service> --dry-run
 ./scripts/redeploy-image --host macmini <service>
+./scripts/homelab-decommission <service> --plan
+./scripts/homelab-decommission <service> --verify
 ```
+
+Decommission a retired service with plan, then apply, then verify. See
+`docs/decommission.md`. `--apply` needs `--backup-dir` and refuses while the
+service is still enabled. `--verify` exits 0 only when every surface was
+checked and no leftovers remain. Leftovers exit 1, even if some surfaces
+are unchecked. Unchecked surfaces with no leftovers exit 2 and list each
+unchecked surface with the reason. `--offline` skips live lookups and
+reads `--live-dir` fixtures.
 
 `hosts/<host>/retired-services.yaml` lists stacks that already left the host
 catalog but may still have a leftover runtime checkout or container. The

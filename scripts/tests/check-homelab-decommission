@@ -1,0 +1,823 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+TOOL = REPO / "scripts" / "homelab-decommission"
+SERVICE = "demo-svc"
+
+
+def write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def run(args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    environment = os.environ.copy()
+    if env:
+        environment.update(env)
+    return subprocess.run([str(TOOL), *args], text=True, capture_output=True, env=environment, check=False)
+
+
+def expect(condition: bool, label: str, result: subprocess.CompletedProcess[str] | None = None) -> None:
+    if not condition:
+        if result:
+            print(result.stdout, result.stderr, file=sys.stderr)
+        print(f"FAIL: {label}", file=sys.stderr)
+        raise SystemExit(1)
+    print(f"decommission: {label}")
+
+
+def seed(root: Path) -> dict[str, Path]:
+    repo = root / "repo"
+    runtime = root / "runtime"
+    live = root / "live"
+    backup = root / "backup"
+    overlay = root / "overlay"
+    secrets = root / "secrets"
+    for path in (repo, runtime, live, backup, overlay, secrets):
+        path.mkdir(parents=True)
+
+    write(repo / "services" / SERVICE / "ops.yaml", "service: demo-svc\nroute_hostname: demo-svc.home.feocco.com\ndashboard_name: Demo\n")
+    write(repo / "services" / SERVICE / "docker-compose.yml", "services:\n  demo-svc:\n    image: ghcr.io/feocco/demo-svc:latest\n")
+    write(repo / "hosts" / "macmini" / "services.yaml", "services:\n  other:\n    enabled: true\n")
+    write(repo / "hosts" / "macmini" / "retired-services.yaml", "services:\n  - demo-svc\n")
+    write(repo / "hosts" / "macmini" / "tailscale-serve.yaml", "services:\n  demo-svc:\n    enabled: true\n    http_port: 8110\n")
+    write(repo / "services" / "caddy" / "retired-routes.yaml", "redirects:\n  - hostname: demo-svc.home.feocco.com\n    to: https://home.feocco.com\n")
+    write(repo / "services" / "authentik" / "blueprints" / "70-oidc-apps.yaml", "entries:\n  - slug: demo-svc\n")
+    write(repo / "services" / "authentik" / "oidc-apps.yaml", "apps:\n  - slug: demo-svc\n")
+    write(repo / "services" / "authentik" / "service-accounts.yaml", "accounts: []\n")
+    write(
+        repo / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml",
+        "scrape_configs:\n  - job_name: blackbox-http\n    static_configs:\n      - targets:\n          - http://host.docker.internal:8110/health\n        labels:\n          service: demo-svc\n",
+    )
+    write(
+        repo / "services" / "homelab-monitor" / "grafana" / "provisioning" / "alerting" / "rules.yml",
+        "apiVersion: 1\ngroups: []\n",
+    )
+    write(repo / "services" / "homelab-sre-agent" / "config" / "services.yaml", "services:\n  demo-svc:\n    sre:\n      enabled: true\n")
+    write(repo / "services" / "homelab-functions" / "config" / "smoke-signal-targets.json", '{"targets":[{"service":"demo-svc"}]}\n')
+    write(repo / "services" / "homelab-log-watcher" / ".env.config", "LOG_WATCHER_IGNORED_CONTAINERS=demo-svc\n")
+    write(repo / "services" / "homepage" / "manual-links.yaml", "links:\n  - name: demo-svc\n")
+    write(repo / "docs" / "generated" / "services" / "demo-svc.md", "# Demo\n")
+    write(repo / "docs" / "verification-gaps.md", "| feocco/demo-svc | Retired. |\n")
+    write(repo / ".github" / "workflows" / "deploy.yml", "options:\n  - demo-svc\n")
+    write(repo / "service-secrets.yaml", "services:\n  demo-svc:\n    env:\n      - API_TOKEN\n")
+    (repo / "scripts").mkdir(exist_ok=True)
+    shutil.copy(REPO / "scripts" / "generate-docs-service-index", repo / "scripts" / "generate-docs-service-index")
+    (repo / "scripts" / "lib").mkdir(exist_ok=True)
+    shutil.copy(REPO / "scripts" / "lib" / "homelab_catalog.py", repo / "scripts" / "lib" / "homelab_catalog.py")
+
+    write(runtime / "services" / SERVICE / "data" / "state.txt", "keep-me\n")
+    (runtime / "services" / "homelab-backup" / "data").mkdir(parents=True, exist_ok=True)
+    write(
+        runtime / "services" / "homelab-backup" / "docker-compose.yml",
+        "services:\n  homelab-backup:\n    volumes:\n      - ./data:/app/data\n",
+    )
+    write(runtime / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml",
+          (repo / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml").read_text())
+    write(overlay / "macmini" / f"{SERVICE}.env", "DEMO_SVC_TOKEN=not-a-real-secret\n")
+    write(secrets / SERVICE / "oidc.env", "OIDC_CLIENT_SECRET=not-a-real-secret\n")
+
+    write(live / "dns.json", json.dumps({"demo-svc.home.feocco.com": "answers:100.64.0.9"}))
+    write(live / "prometheus-loaded.yml",
+          "scrape_configs:\n  - job_name: blackbox-http\n    static_configs:\n      - targets:\n          - http://host.docker.internal:8110/health\n        labels:\n          service: demo-svc\n")
+    write(live / "grafana-rules.json", json.dumps([
+        {"uid": "homelab_kafka_gc_pressure", "title": "Streaming Sessions Kafka GC pressure"},
+        {"uid": "demo_svc_down", "title": "demo-svc down"},
+    ]))
+    write(live / "docker.json", json.dumps({
+        "containers": ["demo-svc-api"],
+        "volumes": ["demo-svc_data"],
+        "images": ["ghcr.io/feocco/demo-svc:latest"],
+    }))
+    write(live / "authentik.json", json.dumps({"apps": [{"slug": "demo-svc"}]}))
+    write(live / "ghcr.json", json.dumps(["demo-svc"]))
+    write(live / "repo.json", json.dumps({"archived": False}))
+    write(live / "prs.json", json.dumps([]))
+    write(live / "code-search.json", json.dumps([]))
+    write(live / "ha.json", json.dumps({"entities": []}))
+    write(live / "actions-secrets.txt", "DEMO_SVC__API_TOKEN\n")
+    return {
+        "repo": repo,
+        "runtime": runtime,
+        "live": live,
+        "backup": backup,
+        "overlay": overlay,
+        "secrets": secrets,
+    }
+
+
+def common(paths: dict[str, Path]) -> list[str]:
+    return [
+        SERVICE,
+        "--repo", str(paths["repo"]),
+        "--runtime-dir", str(paths["runtime"]),
+        "--live-dir", str(paths["live"]),
+        "--overlay-root", str(paths["overlay"]),
+        "--secrets-root", str(paths["secrets"]),
+        "--offline",
+        "--host", "macmini",
+    ]
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory() as raw:
+        paths = seed(Path(raw))
+        plan = run([*common(paths), "--plan"])
+        expect(plan.returncode == 0, "plan is read-only and exits 0", plan)
+        for surface in (
+            "service-dir", "tailscale-serve", "caddy", "prometheus-file", "prometheus-loaded",
+            "grafana-db", "sre-catalog", "runtime-dir", "named-volumes", "containers",
+            "ghcr-package", "docs-generated", "docs-handwritten",
+        ):
+            expect(surface in plan.stdout, f"plan names surface {surface}", plan)
+
+        verify = run([*common(paths), "--verify"])
+        expect(verify.returncode == 1, "verify exits 1 while leftovers remain", verify)
+        expect("prometheus-loaded" in verify.stderr or "prometheus-file" in verify.stderr,
+               "verify names the stale probe leftover", verify)
+        expect("grafana-db" in verify.stderr, "verify names the DB-only Grafana rule", verify)
+
+        refused = run([*common(paths), "--apply"])
+        expect(refused.returncode != 0, "apply without a backup refuses", refused)
+
+        applied = run([*common(paths), "--apply", "--backup-dir", str(paths["backup"])])
+        expect(applied.returncode == 0, "apply succeeds after a verified backup", applied)
+        expect((paths["backup"] / f"{SERVICE}.tar.gz").is_file(), "backup archive exists")
+        record = json.loads((paths["backup"] / f"{SERVICE}.backup.json").read_text())
+        expect(record.get("restore_smoke") == "ok" and record.get("sha256") and record.get("size"),
+               "backup records size, checksum, and restore smoke")
+
+        write(paths["live"] / "prometheus-loaded.yml",
+              "scrape_configs:\n  - job_name: blackbox-http\n    static_configs:\n      - targets:\n          - http://host.docker.internal:8110/health\n        labels:\n          service: demo-svc\n")
+        write(paths["live"] / "grafana-rules.json", json.dumps([
+            {"uid": "demo_svc_db_only", "title": "demo-svc leftover rule"},
+        ]))
+        seeded = run([*common(paths), "--verify"])
+        expect(seeded.returncode == 1, "verify exits 1 on a seeded leftover", seeded)
+        expect("prometheus-loaded" in seeded.stderr, "seeded stale probe is named", seeded)
+        expect("grafana-db" in seeded.stderr, "seeded DB-only Grafana rule is named", seeded)
+
+        write(paths["live"] / "prometheus-loaded.yml", "scrape_configs: []\n")
+        write(paths["live"] / "grafana-rules.json", "[]\n")
+        write(
+            paths["repo"] / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml",
+            "scrape_configs: []\n",
+        )
+        write(
+            paths["runtime"] / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml",
+            "scrape_configs: []\n",
+        )
+        again = run([*common(paths), "--apply", "--backup-dir", str(paths["backup"])])
+        expect(again.returncode == 0, "second apply is idempotent", again)
+
+        keep_root = Path(raw) / "keep"
+        keep_paths = seed(keep_root)
+        archive_to = keep_root / "archive"
+        kept = run([
+            *common(keep_paths), "--apply", "--keep-data",
+            "--backup-dir", str(keep_paths["backup"]),
+            "--archive-to", str(archive_to),
+        ])
+        expect(kept.returncode == 0, "keep-data apply archives runtime data", kept)
+        expect((archive_to / SERVICE / "data" / "state.txt").is_file(), "keep-data copied runtime data")
+        manifest = keep_paths["repo"] / "hosts" / "retired-services.yaml"
+        expect(manifest.is_file() and SERVICE in manifest.read_text(), "keep-data records the archive manifest")
+
+        enabled = seed(Path(raw) / "enabled")
+        write(enabled["repo"] / "hosts" / "macmini" / "services.yaml",
+              f"services:\n  {SERVICE}:\n    enabled: true\n")
+        blocked = run([*common(enabled), "--apply", "--backup-dir", str(enabled["backup"])])
+        expect(blocked.returncode != 0, "apply refuses a service that is still enabled", blocked)
+
+        extra = seed(Path(raw) / "extra")
+        write(extra["runtime"] / "services" / f"{SERVICE}-kafka" / "data.txt", "kafka\n")
+        write(extra["runtime"] / ".homelab-deploy-state" / "macmini" / f"{SERVICE}.json", "{}\n")
+        write(extra["runtime"] / ".homelab-deploy-state" / "macmini" / "image-history" / f"{SERVICE}.json", "{}\n")
+        write(extra["runtime"] / "services" / "homelab-backup" / "data" / f"{SERVICE}-db" / "dump", "x\n")
+        write(extra["runtime"] / "services" / "homelab-backup" / "data" / "state.json",
+              json.dumps({f"{SERVICE}-db": {"ok": True}, "other": {}}) + "\n")
+        write(extra["runtime"] / "services" / "homepage" / "config" / "services.yaml",
+              "services:\n  Demo:\n    href: https://demo-svc.home.feocco.com\n")
+        write(extra["runtime"] / "services" / "homelab-sre-agent" / "config" / "services.yaml",
+              "services:\n  demo-svc:\n    sre:\n      enabled: true\n")
+        write(extra["repo"] / "services" / "homelab-sre-agent" / "config" / "services.yaml",
+              "services:\n  other:\n    sre:\n      enabled: true\n")
+        write(extra["live"] / "docker.json", json.dumps({
+            "containers": ["demo-svc-api"],
+            "volumes": ["demo-svc_data"],
+            "images": ["ghcr.io/feocco/demo-svc:latest"],
+            "dangling": ["sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        }))
+        write(extra["live"] / "dev-checkouts.json", json.dumps([str(Path(raw) / "Documents" / SERVICE)]))
+        write(Path(raw) / "Documents" / SERVICE / "README.md", "dev\n")
+        extra_plan = run([*common(extra), "--home", str(Path(raw)), "--plan"])
+        expect(extra_plan.returncode == 0, "extended plan exits 0", extra_plan)
+        for surface in (
+            "deploy-state", "image-history", "dangling-images", "backup-copies",
+            "sre-runtime", "homepage-runtime", "developer-checkouts",
+        ):
+            expect(surface in extra_plan.stdout, f"plan names surface {surface}", extra_plan)
+        expect("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" in extra_plan.stdout,
+               "plan names the dangling image id", extra_plan)
+        expect("retired-services.yaml" in extra_plan.stdout and "keep" in extra_plan.stdout,
+               "plan keeps the retired-services deploy control", extra_plan)
+        extra_verify = run([*common(extra), "--home", str(Path(raw)), "--verify"])
+        expect(extra_verify.returncode == 1, "extended verify exits 1 on leftovers", extra_verify)
+        expect("retired-manifest" not in extra_verify.stderr, "verify does not treat retired-services.yaml as leftover", extra_verify)
+        extra_apply = run([*common(extra), "--home", str(Path(raw)), "--apply", "--backup-dir", str(extra["backup"])])
+        expect(extra_apply.returncode == 0, "extended apply succeeds", extra_apply)
+        expect((extra["repo"] / "hosts" / "macmini" / "retired-services.yaml").is_file(),
+               "apply leaves hosts retired-services.yaml")
+        expect(SERVICE in (extra["repo"] / "hosts" / "macmini" / "retired-services.yaml").read_text(),
+               "apply keeps retired stack names")
+        expect(not (extra["runtime"] / "services" / f"{SERVICE}-kafka").exists(), "apply removes related runtime dir")
+        expect(not (extra["runtime"] / ".homelab-deploy-state" / "macmini" / f"{SERVICE}.json").exists(),
+               "apply removes deploy state")
+        expect(not (extra["runtime"] / ".homelab-deploy-state" / "macmini" / "image-history" / f"{SERVICE}.json").exists(),
+               "apply removes image history")
+        expect(not (extra["runtime"] / "services" / "homelab-backup" / "data" / f"{SERVICE}-db").exists(),
+               "apply removes backup copies")
+        backup_state = json.loads((extra["runtime"] / "services" / "homelab-backup" / "data" / "state.json").read_text())
+        expect(f"{SERVICE}-db" not in backup_state and "other" in backup_state, "apply drops backup state keys")
+        expect("demo-svc" not in (extra["runtime"] / "services" / "homelab-sre-agent" / "config" / "services.yaml").read_text(),
+               "apply refreshes the runtime SRE catalog")
+        expect((Path(raw) / "Documents" / SERVICE).is_dir(), "apply leaves developer checkout without the flag")
+        flagged = run([
+            *common(extra), "--home", str(Path(raw)), "--apply", "--backup-dir", str(extra["backup"]),
+            "--remove-dev-checkouts",
+        ])
+        expect(flagged.returncode == 0, "apply with --remove-dev-checkouts succeeds", flagged)
+        expect(not (Path(raw) / "Documents" / SERVICE).exists(), "explicit flag removes the developer checkout")
+
+        live_refuse = run([SERVICE, "--repo", str(extra["repo"]), "--runtime-dir", str(extra["runtime"]), "--apply",
+                           "--backup-dir", str(extra["backup"])])
+        expect(live_refuse.returncode != 0, "live apply refuses off the Docker host", live_refuse)
+
+        real_prom = (REPO / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml").read_text()
+        injected = real_prom.replace(
+            "          service: plant-monitor\n",
+            "          service: plant-monitor\n      - targets:\n          - http://host.docker.internal:8999/health\n        labels:\n          service: streaming-sessions\n          host: macmini\n",
+            1,
+        )
+        sys.path.insert(0, str(REPO / "scripts" / "lib"))
+        from homelab_decommission import edit_prometheus_yml, edit_grafana_rules, ensure_delete_rules, Context
+        edited = edit_prometheus_yml(injected, ["streaming-sessions"])
+        expect("streaming-sessions" not in edited, "prometheus edit drops the retired target")
+        expect("service: plant-monitor" in edited, "prometheus edit keeps neighboring targets")
+        expect("scrape_configs:" in edited, "prometheus edit leaves scrape_configs")
+        real_rules = (REPO / "services" / "homelab-monitor" / "grafana" / "provisioning" / "alerting" / "rules.yml").read_text()
+        ctx = Context(
+            service="demo-svc", repo=REPO, runtime=REPO, host="macmini", mode="apply",
+            keep_data=False, backup_dir=None, archive_to=None, offline=True, live_dir=None,
+            overlay_root=REPO, secrets_root=REPO, home=REPO, related=["demo-svc"],
+        )
+        injected_rules = real_rules.replace(
+            "      - uid: homelab_target_down\n",
+            "      - uid: demo_svc_down\n        title: demo-svc down\n      - uid: homelab_target_down\n",
+            1,
+        )
+        stripped, removed = edit_grafana_rules(injected_rules, ctx)
+        stripped = ensure_delete_rules(stripped, removed)
+        expect("demo_svc_down" in stripped.split("groups:", 1)[0], "grafana edit provisions deleteRules for the retired uid")
+        expect("uid: homelab_kafka_gc_pressure" in stripped, "grafana edit keeps the Kafka GC deleteRules entry")
+        expect("uid: homelab_target_down" in stripped.split("groups:", 1)[-1], "grafana edit keeps unrelated rules")
+
+        ghcr_root = Path(raw) / "ghcr"
+        ghcr_paths = seed(ghcr_root)
+        fake_bin = ghcr_root / "bin"
+        fake_bin.mkdir()
+        gh = fake_bin / "gh"
+        gh.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ \"$*\" == *packages* ]]; then echo 'HTTP 403' >&2; exit 1; fi\n"
+            "if [[ \"$1\" == search ]]; then echo '[]'; exit 0; fi\n"
+            "if [[ \"$1\" == api && \"$*\" == *repos/* ]]; then echo '{\"archived\":true}'; exit 0; fi\n"
+            "if [[ \"$1\" == pr ]]; then echo '[]'; exit 0; fi\n"
+            "if [[ \"$1\" == secret ]]; then exit 0; fi\n"
+            "echo 'HTTP 403' >&2\n"
+            "exit 1\n"
+        )
+        gh.chmod(0o755)
+        ghcr_plan = run(
+            [SERVICE, "--repo", str(ghcr_paths["repo"]), "--runtime-dir", str(ghcr_paths["runtime"]),
+             "--overlay-root", str(ghcr_paths["overlay"]), "--secrets-root", str(ghcr_paths["secrets"]),
+             "--plan"],
+            env={"PATH": f"{fake_bin}:{os.environ['PATH']}"},
+        )
+        expect("ghcr-package" in ghcr_plan.stdout and "token lacks read:packages" in ghcr_plan.stdout,
+               "plan reports GHCR 403 as unchecked", ghcr_plan)
+        expect(re.search(r"^ghcr-package\s+.*\bunchecked\b", ghcr_plan.stdout, re.M),
+               "GHCR 403 is unchecked, not a leftover", ghcr_plan)
+        ghcr_verify = run(
+            [SERVICE, "--repo", str(ghcr_paths["repo"]), "--runtime-dir", str(ghcr_paths["runtime"]),
+             "--overlay-root", str(ghcr_paths["overlay"]), "--secrets-root", str(ghcr_paths["secrets"]),
+             "--verify"],
+            env={"PATH": f"{fake_bin}:{os.environ['PATH']}"},
+        )
+        expect("ghcr-package: GHCR package list unavailable" not in ghcr_verify.stderr,
+               "verify does not treat GHCR 403 as a leftover", ghcr_verify)
+        expect("ghcr-package" in ghcr_verify.stderr and "read:packages" in ghcr_verify.stderr,
+               "verify lists the GHCR 403 as unchecked", ghcr_verify)
+        expect(ghcr_verify.returncode == 1, "GHCR 403 verify exits 1 while leftovers remain", ghcr_verify)
+
+        absent = seed(Path(raw) / "absent")
+        missing_runtime = Path(raw) / "absent" / "missing-runtime"
+        missing_home = Path(raw) / "absent" / "missing-home"
+        absent_args = [
+            SERVICE,
+            "--repo", str(absent["repo"]),
+            "--runtime-dir", str(missing_runtime),
+            "--live-dir", str(absent["live"]),
+            "--overlay-root", str(absent["overlay"]),
+            "--secrets-root", str(absent["secrets"]),
+            "--home", str(missing_home),
+            "--offline",
+            "--host", "macmini",
+        ]
+        absent_plan = run([*absent_args, "--plan"])
+        expect(absent_plan.returncode == 0, "absent-runtime plan exits 0", absent_plan)
+        for surface in (
+            "runtime-dir", "deploy-state", "image-history", "backup-copies",
+            "developer-checkouts", "sre-runtime", "homepage-runtime",
+        ):
+            expect(
+                re.search(rf"^{surface}\s+.*\bunchecked\b", absent_plan.stdout, re.M),
+                f"absent runtime plan marks {surface} unchecked",
+                absent_plan,
+            )
+            expect(
+                not re.search(rf"^{surface}\s+none\b", absent_plan.stdout, re.M),
+                f"absent runtime plan does not mark {surface} none",
+                absent_plan,
+            )
+        absent_verify = run([*absent_args, "--verify"])
+        expect(absent_verify.returncode == 1, "absent-runtime verify exits 1 while leftovers remain", absent_verify)
+        expect("unchecked" in absent_verify.stdout, "absent-runtime verify names unchecked surfaces", absent_verify)
+        expect("unchecked:" in absent_verify.stderr and "runtime-dir" in absent_verify.stderr,
+               "verify lists unchecked surfaces even when leftovers remain", absent_verify)
+
+        no_backup = seed(Path(raw) / "no-backup")
+        shutil.rmtree(no_backup["runtime"] / "services" / "homelab-backup" / "data")
+        no_backup_plan = run([*common(no_backup), "--plan"])
+        expect(
+            re.search(r"^backup-copies\s+.*\bunchecked\b", no_backup_plan.stdout, re.M),
+            "missing backup data dir is unchecked",
+            no_backup_plan,
+        )
+        expect(
+            not re.search(r"^backup-copies\s+none\b", no_backup_plan.stdout, re.M),
+            "missing backup data dir is not none",
+            no_backup_plan,
+        )
+
+        def write_backup_compose(paths: dict[str, Path], source: str) -> None:
+            write(
+                paths["runtime"] / "services" / "homelab-backup" / "docker-compose.yml",
+                f"services:\n  homelab-backup:\n    volumes:\n      - {source}:/app/data\n",
+            )
+
+        def clear_verify_leftovers(paths: dict[str, Path]) -> None:
+            write(paths["live"] / "prometheus-loaded.yml", "scrape_configs: []\n")
+            write(paths["live"] / "grafana-rules.json", "[]\n")
+            write(paths["repo"] / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml", "scrape_configs: []\n")
+            write(paths["runtime"] / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml", "scrape_configs: []\n")
+            write(paths["repo"] / "services" / "authentik" / "blueprints" / "70-oidc-apps.yaml", "entries: []\n")
+            write(paths["repo"] / "services" / "authentik" / "oidc-apps.yaml", "apps: []\n")
+            write(paths["repo"] / "services" / "homepage" / "manual-links.yaml", "links: []\n")
+            (paths["overlay"] / "macmini" / f"{SERVICE}.env").unlink(missing_ok=True)
+
+        ssd = seed(Path(raw) / "ssd-backup")
+        ssd_dir = Path(raw) / "ssd-backup" / "ssd" / "homelab-backup" / "data"
+        ssd_dir.mkdir(parents=True)
+        write_backup_compose(ssd, str(ssd_dir))
+        shutil.rmtree(ssd["runtime"] / "services" / "homelab-backup" / "data")
+        write(ssd_dir / f"{SERVICE}-db" / "dump", "ssd\n")
+        ssd_plan = run([*common(ssd), "--plan"])
+        expect(ssd_plan.returncode == 0, "declared SSD backup plan exits 0", ssd_plan)
+        expect(str(ssd_dir / f"{SERVICE}-db") in ssd_plan.stdout, "plan names the leftover on the declared SSD path", ssd_plan)
+        expect("backup-copies-legacy" not in ssd_plan.stdout, "SSD-only plan does not invent a legacy surface", ssd_plan)
+        ssd_apply = run([*common(ssd), "--apply", "--backup-dir", str(ssd["backup"])])
+        expect(ssd_apply.returncode == 0, "apply removes leftovers from the declared SSD path", ssd_apply)
+        expect(not (ssd_dir / f"{SERVICE}-db").exists(), "apply deleted the SSD backup leftover")
+        clear_verify_leftovers(ssd)
+        ssd_verify = run([*common(ssd), "--verify"])
+        expect(ssd_verify.returncode == 0, "verify exits 0 after the declared SSD path is clean", ssd_verify)
+        expect("verify: zero traces" in ssd_verify.stdout, "clean SSD verify reports zero traces", ssd_verify)
+
+        both = seed(Path(raw) / "both-backup")
+        both_ssd = Path(raw) / "both-backup" / "ssd" / "homelab-backup" / "data"
+        both_ssd.mkdir(parents=True)
+        write_backup_compose(both, str(both_ssd))
+        write(both_ssd / f"{SERVICE}-ssd" / "dump", "ssd\n")
+        write(both["runtime"] / "services" / "homelab-backup" / "data" / f"{SERVICE}-old" / "dump", "old\n")
+        both_plan = run([*common(both), "--plan"])
+        expect(both_plan.returncode == 0, "both backup paths plan exits 0", both_plan)
+        expect(str(both_ssd / f"{SERVICE}-ssd") in both_plan.stdout, "plan names the leftover on the declared path", both_plan)
+        expect("backup-copies-legacy" in both_plan.stdout, "plan reports the leftover ./data dir as a separate surface", both_plan)
+        expect(str(both["runtime"] / "services" / "homelab-backup" / "data" / f"{SERVICE}-old") in both_plan.stdout,
+               "plan names the leftover on the old ./data path", both_plan)
+        both_verify = run([*common(both), "--verify"])
+        expect(both_verify.returncode == 1, "verify exits 1 while leftovers remain on either backup path", both_verify)
+        expect(f"{SERVICE}-ssd" in both_verify.stderr and f"{SERVICE}-old" in both_verify.stderr,
+               "verify names leftovers from both backup paths", both_verify)
+        both_apply = run([*common(both), "--apply", "--backup-dir", str(both["backup"])])
+        expect(both_apply.returncode == 0, "apply removes leftovers from both backup paths", both_apply)
+        expect(not (both_ssd / f"{SERVICE}-ssd").exists(), "apply deleted the declared-path leftover")
+        expect(not (both["runtime"] / "services" / "homelab-backup" / "data" / f"{SERVICE}-old").exists(),
+               "apply deleted the legacy ./data leftover")
+
+        missing_declared = seed(Path(raw) / "missing-declared")
+        missing_ssd = Path(raw) / "missing-declared" / "ssd" / "homelab-backup" / "data"
+        write_backup_compose(missing_declared, str(missing_ssd))
+        shutil.rmtree(missing_declared["runtime"] / "services" / "homelab-backup" / "data")
+        missing_apply = run([*common(missing_declared), "--apply", "--backup-dir", str(missing_declared["backup"])])
+        expect(missing_apply.returncode == 0, "apply clears fixture leftovers before missing-path verify", missing_apply)
+        clear_verify_leftovers(missing_declared)
+        missing_verify = run([*common(missing_declared), "--verify"])
+        expect(missing_verify.returncode == 2, "verify exits 2 when the declared backup path is missing", missing_verify)
+        expect("verify: incomplete" in missing_verify.stdout, "missing declared path says the result is incomplete", missing_verify)
+        expect("backup-copies:" in missing_verify.stdout and str(missing_ssd) in missing_verify.stdout,
+               "incomplete stdout names the missing declared path", missing_verify)
+        expect("backup-copies:" in missing_verify.stderr and str(missing_ssd) in missing_verify.stderr,
+               "verify lists the missing declared path with the reason", missing_verify)
+        expect("zero traces" not in missing_verify.stdout, "missing declared path is not reported as a pass", missing_verify)
+
+        history = seed(Path(raw) / "history")
+        write(history["live"] / "code-search.json", json.dumps([
+            "feocco/homelab-changelog:CHANGELOG.md",
+            "feocco/homelab-changelog:audit/2026-11-29.md",
+            "feocco/deploy-gate:logs/streaming-sessions.txt",
+            "feocco/homelab-incident-worker:test/health-auth-config.test.ts",
+            "feocco/other-app:README.md",
+        ]))
+        history_plan = run([*common(history), "--plan"])
+        expect("homelab-changelog:CHANGELOG.md" in history_plan.stdout, "plan names changelog history", history_plan)
+        expect("deploy-gate:logs/streaming-sessions.txt" in history_plan.stdout, "plan names deploy-gate history", history_plan)
+        expect("health-auth-config.test.ts" in history_plan.stdout, "plan names incident-worker history", history_plan)
+        expect("other-app:README.md" in history_plan.stdout and "handoff" in history_plan.stdout,
+               "plan still hands off unexpected other-repo hits", history_plan)
+        history_verify = run([*common(history), "--verify"])
+        expect("homelab-changelog:CHANGELOG.md" in history_verify.stdout, "verify still names changelog history", history_verify)
+        expect("other-repos: feocco/homelab-changelog" not in history_verify.stderr,
+               "verify does not fail on retained changelog history", history_verify)
+        expect("other-repos: feocco/deploy-gate" not in history_verify.stderr,
+               "verify does not fail on retained deploy-gate history", history_verify)
+        expect("health-auth-config.test.ts" not in history_verify.stderr,
+               "verify does not fail on retained incident-worker history", history_verify)
+        expect("other-repos: feocco/other-app:README.md" in history_verify.stderr,
+               "verify still fails on unexpected other-repo leftovers", history_verify)
+
+        defaults = seed(Path(raw) / "defaults")
+        expanded = (
+            "global:\n  scrape_interval: 15s\n  scrape_timeout: 10s\n  evaluation_interval: 15s\n"
+            "scrape_configs:\n- job_name: blackbox-http\n  honor_timestamps: true\n  scrape_interval: 15s\n"
+            "  scrape_timeout: 10s\n  metrics_path: /metrics\n  scheme: http\n  static_configs:\n"
+            "  - targets:\n    - http://host.docker.internal:8110/health\n    labels:\n      service: demo-svc\n"
+        )
+        write(defaults["live"] / "prometheus-loaded.yml", expanded)
+        defaults_plan = run([*common(defaults), "--plan"])
+        expect(defaults_plan.returncode == 0, "defaults-expanded prometheus plan exits 0", defaults_plan)
+        expect(re.search(r"^prometheus-loaded\s+loaded config still names", defaults_plan.stdout, re.M),
+               "defaults-expanded loaded config still names the service from labels", defaults_plan)
+        expect(re.search(r"^prometheus-loaded\s+loaded config differs", defaults_plan.stdout, re.M) is None,
+               "defaults-expanded loaded config matches disk jobs and targets", defaults_plan)
+        cleaned_disk = "scrape_configs:\n  - job_name: blackbox-http\n    static_configs:\n      - targets:\n          - http://host.docker.internal:8110/health\n"
+        write(defaults["repo"] / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml", cleaned_disk)
+        write(defaults["runtime"] / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml", cleaned_disk)
+        write(
+            defaults["live"] / "prometheus-loaded.yml",
+            "global:\n  scrape_interval: 15s\n  scrape_timeout: 10s\n  evaluation_interval: 15s\n"
+            "scrape_configs:\n- job_name: blackbox-http\n  honor_timestamps: true\n  scheme: http\n"
+            "  static_configs:\n  - targets:\n    - http://host.docker.internal:8110/health\n",
+        )
+        cleaned_plan = run([*common(defaults), "--plan"])
+        expect(re.search(r"^prometheus-loaded\s+loaded config still names", cleaned_plan.stdout, re.M) is None,
+               "cleaned defaults-expanded loaded config is not a service leftover", cleaned_plan)
+        expect(re.search(r"^prometheus-loaded\s+loaded config differs", cleaned_plan.stdout, re.M) is None,
+               "cleaned defaults-expanded loaded config matches disk jobs and targets", cleaned_plan)
+        expect(re.search(r"^prometheus-loaded\s+loaded config matches runtime file\s+none\b", cleaned_plan.stdout, re.M),
+               "cleaned defaults-expanded prometheus-loaded is none", cleaned_plan)
+
+        missing_secrets = seed(Path(raw) / "missing-secrets")
+        missing_root = Path(raw) / "missing-secrets" / "no-such-secrets"
+        missing_plan = run([
+            SERVICE, "--repo", str(missing_secrets["repo"]), "--runtime-dir", str(missing_secrets["runtime"]),
+            "--live-dir", str(missing_secrets["live"]), "--overlay-root", str(missing_secrets["overlay"]),
+            "--secrets-root", str(missing_root), "--offline", "--host", "macmini", "--plan",
+        ])
+        expect(re.search(r"^box-secrets\s+.*\bunchecked\b", missing_plan.stdout, re.M),
+               "missing box-secrets root is unchecked", missing_plan)
+        expect("root missing" in missing_plan.stdout, "missing box-secrets root names the missing path", missing_plan)
+        expect(not re.search(r"^box-secrets\s+none\b", missing_plan.stdout, re.M),
+               "missing box-secrets root is not none", missing_plan)
+
+        no_ha = seed(Path(raw) / "no-ha")
+        (no_ha["live"] / "ha.json").unlink()
+        no_ha_plan = run([*common(no_ha), "--plan"])
+        expect(re.search(r"^ha-entities\s+.*\bunchecked\b", no_ha_plan.stdout, re.M),
+               "missing HA fixture is unchecked", no_ha_plan)
+        expect(not re.search(r"^ha-entities\s+none\b", no_ha_plan.stdout, re.M),
+               "missing HA fixture is not none", no_ha_plan)
+
+        search_root = Path(raw) / "search"
+        search_paths = seed(search_root)
+        (search_paths["live"] / "code-search.json").unlink()
+        search_bin = search_root / "bin"
+        search_bin.mkdir()
+        search_gh = search_bin / "gh"
+        page1 = [{"repository": {"full_name": "feocco/homelab-changelog"}, "path": f"notes/{index}.md"} for index in range(99)]
+        page1.append({"repository": {"full_name": "feocco/homelab-config"}, "path": "docs/decommission.md"})
+        page2 = [{"repository": {"full_name": "feocco/homelab-incident-worker"}, "path": "test/health-auth-config.test.ts"}]
+        search_gh.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:3] == ['api', '-X', 'GET'] and 'search/code' in args:\n"
+            "    page = '1'\n"
+            "    for item in args:\n"
+            "        if item.startswith('page='):\n"
+            "            page = item.split('=', 1)[1]\n"
+            f"    pages = {{'1': {json.dumps({'items': page1})}, '2': {json.dumps({'items': page2})}}}\n"
+            "    print(json.dumps(pages.get(page, {'items': []})))\n"
+            "    raise SystemExit(0)\n"
+            "if args[:1] == ['api'] and 'packages' in ' '.join(args):\n"
+            "    print('[]')\n"
+            "    raise SystemExit(0)\n"
+            "if args[:1] == ['api'] and 'repos/' in ' '.join(args):\n"
+            "    print('{\"archived\": true}')\n"
+            "    raise SystemExit(0)\n"
+            "if args[:1] == ['pr']:\n"
+            "    print('[]')\n"
+            "    raise SystemExit(0)\n"
+            "if args[:1] == ['secret']:\n"
+            "    raise SystemExit(0)\n"
+            "print('[]')\n"
+        )
+        search_gh.chmod(0o755)
+        search_plan = run(
+            [SERVICE, "--repo", str(search_paths["repo"]), "--runtime-dir", str(search_paths["runtime"]),
+             "--live-dir", str(search_paths["live"]), "--overlay-root", str(search_paths["overlay"]),
+             "--secrets-root", str(search_paths["secrets"]), "--plan"],
+            env={"PATH": f"{search_bin}:{os.environ['PATH']}"},
+        )
+        expect("health-auth-config.test.ts" in search_plan.stdout,
+               "plan pages code search until the retained incident-worker hit", search_plan)
+
+        clean = seed(Path(raw) / "unchecked-only")
+        cleaned = run([*common(clean), "--apply", "--backup-dir", str(clean["backup"])])
+        expect(cleaned.returncode == 0, "apply clears fixture leftovers", cleaned)
+        write(clean["live"] / "prometheus-loaded.yml", "scrape_configs: []\n")
+        write(clean["live"] / "grafana-rules.json", "[]\n")
+        write(clean["repo"] / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml", "scrape_configs: []\n")
+        write(clean["runtime"] / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml", "scrape_configs: []\n")
+        write(clean["repo"] / "services" / "authentik" / "blueprints" / "70-oidc-apps.yaml", "entries: []\n")
+        write(clean["repo"] / "services" / "authentik" / "oidc-apps.yaml", "apps: []\n")
+        write(clean["repo"] / "services" / "homepage" / "manual-links.yaml", "links: []\n")
+        (clean["overlay"] / "macmini" / f"{SERVICE}.env").unlink(missing_ok=True)
+        (clean["live"] / "ha.json").unlink()
+        unchecked_verify = run([*common(clean), "--verify"])
+        expect(unchecked_verify.returncode == 2, "verify exits 2 when only unchecked surfaces remain", unchecked_verify)
+        expect("unchecked:" in unchecked_verify.stderr and "ha-entities" in unchecked_verify.stderr,
+               "verify names remaining unchecked surfaces", unchecked_verify)
+        expect("ha-entities:" in unchecked_verify.stderr and "Home Assistant" in unchecked_verify.stderr,
+               "verify lists the unchecked surface with the reason", unchecked_verify)
+        expect("verify: incomplete" in unchecked_verify.stdout,
+               "unchecked-only verify says the result is incomplete", unchecked_verify)
+        expect("ha-entities:" in unchecked_verify.stdout and "Home Assistant" in unchecked_verify.stdout,
+               "incomplete stdout lists the unchecked surface with the reason", unchecked_verify)
+        expect("zero traces" not in unchecked_verify.stdout, "unchecked is not reported as a pass", unchecked_verify)
+
+        done = seed(Path(raw) / "clean-verify")
+        done_apply = run([*common(done), "--apply", "--backup-dir", str(done["backup"])])
+        expect(done_apply.returncode == 0, "apply clears fixture leftovers before clean verify", done_apply)
+        write(done["live"] / "prometheus-loaded.yml", "scrape_configs: []\n")
+        write(done["live"] / "grafana-rules.json", "[]\n")
+        write(done["repo"] / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml", "scrape_configs: []\n")
+        write(done["runtime"] / "services" / "homelab-monitor" / "prometheus" / "prometheus.yml", "scrape_configs: []\n")
+        write(done["repo"] / "services" / "authentik" / "blueprints" / "70-oidc-apps.yaml", "entries: []\n")
+        write(done["repo"] / "services" / "authentik" / "oidc-apps.yaml", "apps: []\n")
+        write(done["repo"] / "services" / "homepage" / "manual-links.yaml", "links: []\n")
+        (done["overlay"] / "macmini" / f"{SERVICE}.env").unlink(missing_ok=True)
+        clean_verify = run([*common(done), "--verify"])
+        expect(clean_verify.returncode == 0, "clean verify exits 0", clean_verify)
+        expect("verify: zero traces" in clean_verify.stdout, "clean verify reports zero traces", clean_verify)
+        expect("unchecked:" not in clean_verify.stderr, "clean verify has no unchecked surfaces", clean_verify)
+
+        def prepared(name: str) -> dict[str, Path]:
+            paths = seed(Path(raw) / name)
+            applied = run([*common(paths), "--apply", "--backup-dir", str(paths["backup"])])
+            expect(applied.returncode == 0, f"{name} apply clears fixture leftovers", applied)
+            clear_verify_leftovers(paths)
+            return paths
+
+        unread = prepared("unreadable-folders")
+        locked = [
+            unread["secrets"] / SERVICE,
+            unread["secrets"],
+            unread["runtime"] / ".homelab-deploy-state",
+        ]
+        try:
+            os.chmod(unread["secrets"] / SERVICE, 0)
+            sub_verify = run([*common(unread), "--verify"])
+            expect(sub_verify.returncode == 2, "unreadable secrets subfolder verify exits 2", sub_verify)
+            expect(re.search(r"^box-secrets\s+.*\bunchecked\b", sub_verify.stdout, re.M),
+                   "unreadable secrets subfolder is unchecked", sub_verify)
+            expect(not re.search(r"^box-secrets\s+none\b", sub_verify.stdout, re.M),
+                   "unreadable secrets subfolder is not none", sub_verify)
+            os.chmod(unread["secrets"] / SERVICE, 0o755)
+            os.chmod(unread["secrets"], 0)
+            root_verify = run([*common(unread), "--verify"])
+            expect(root_verify.returncode == 2, "unreadable secrets root verify exits 2", root_verify)
+            expect(re.search(r"^box-secrets\s+.*\bunchecked\b", root_verify.stdout, re.M),
+                   "unreadable secrets root is unchecked", root_verify)
+            expect(not re.search(r"^box-secrets\s+none\b", root_verify.stdout, re.M),
+                   "unreadable secrets root is not none", root_verify)
+            os.chmod(unread["secrets"], 0o755)
+            (unread["runtime"] / ".homelab-deploy-state" / "macmini").mkdir(parents=True)
+            write(unread["runtime"] / ".homelab-deploy-state" / "macmini" / f"{SERVICE}.json", "{}\n")
+            write(unread["runtime"] / ".homelab-deploy-state" / "macmini" / "image-history" / f"{SERVICE}.json", "{}\n")
+            os.chmod(unread["runtime"] / ".homelab-deploy-state", 0)
+            state_verify = run([*common(unread), "--verify"])
+            expect(state_verify.returncode == 2, "unreadable deploy-state verify exits 2", state_verify)
+            for surface in ("deploy-state", "image-history"):
+                expect(re.search(rf"^{surface}\s+.*\bunchecked\b", state_verify.stdout, re.M),
+                       f"unreadable deploy-state marks {surface} unchecked", state_verify)
+                expect(not re.search(rf"^{surface}\s+none\b", state_verify.stdout, re.M),
+                       f"unreadable deploy-state does not mark {surface} none", state_verify)
+        finally:
+            for path in locked:
+                if path.exists():
+                    os.chmod(path, 0o755)
+
+        leftover_unread = seed(Path(raw) / "leftover-unreadable")
+        os.chmod(leftover_unread["secrets"], 0)
+        try:
+            leftover_verify = run([*common(leftover_unread), "--verify"])
+            expect(leftover_verify.returncode == 1,
+                   "leftovers still exit 1 when a declared path is unreadable", leftover_verify)
+            expect("unchecked:" in leftover_verify.stderr and "box-secrets" in leftover_verify.stderr,
+                   "leftover verify still lists the unreadable surface", leftover_verify)
+        finally:
+            os.chmod(leftover_unread["secrets"], 0o755)
+
+        offline_missing = prepared("offline-no-fixture")
+        for name in ("dns.json", "actions-secrets.txt", "code-search.json"):
+            (offline_missing["live"] / name).unlink()
+        offline_verify = run([*common(offline_missing), "--verify"])
+        expect(offline_verify.returncode == 2, "offline verify with no fixture exits 2", offline_verify)
+        for surface, banned in (
+            ("dns", "no A record"),
+            ("actions-secrets", "no matching secret names"),
+            ("other-repos", "offline"),
+        ):
+            expect(re.search(rf"^{surface}\s+.*\bunchecked\b", offline_verify.stdout, re.M),
+                   f"offline missing fixture marks {surface} unchecked", offline_verify)
+            expect(not re.search(rf"^{surface}\s+{re.escape(banned)}\s+none\b", offline_verify.stdout, re.M),
+                   f"offline missing fixture does not treat {surface} as none", offline_verify)
+
+        for label, body, mode in (
+            ("corrupt", "{not json\n", 0o644),
+            ("list", "[]\n", 0o644),
+            ("unreadable", "{}\n", 0),
+        ):
+            bad_state = prepared(f"state-{label}")
+            state_path = bad_state["runtime"] / "services" / "homelab-backup" / "data" / "state.json"
+            write(state_path, body)
+            os.chmod(state_path, mode)
+            try:
+                state_json_verify = run([*common(bad_state), "--verify"])
+                expect(state_json_verify.returncode == 2, f"{label} state.json verify exits 2", state_json_verify)
+                expect(re.search(r"^backup-copies\s+.*\bunchecked\b", state_json_verify.stdout, re.M),
+                       f"{label} state.json marks backup-copies unchecked", state_json_verify)
+                expect(not re.search(r"^backup-copies\s+none\b", state_json_verify.stdout, re.M),
+                       f"{label} state.json is not none", state_json_verify)
+            finally:
+                if state_path.exists():
+                    os.chmod(state_path, 0o644)
+
+        other_bind = prepared("other-app-data-bind")
+        other_data = other_bind["runtime"] / "services" / "other-svc" / "data"
+        other_data.mkdir(parents=True)
+        write(other_data / f"{SERVICE}-db" / "dump", "other\n")
+        write(
+            other_bind["runtime"] / "services" / "homelab-backup" / "docker-compose.yml",
+            "services:\n  other-svc:\n    volumes:\n      - ../other-svc/data:/app/data\n",
+        )
+        other_verify = run([*common(other_bind), "--verify"])
+        expect(other_verify.returncode == 2, "missing homelab-backup service verify exits 2", other_verify)
+        expect(re.search(r"^backup-copies\s+.*\bunchecked\b", other_verify.stdout, re.M),
+               "missing homelab-backup service marks backup-copies unchecked", other_verify)
+        expect(f"{SERVICE}-db" not in other_verify.stdout,
+               "another service /app/data bind is not counted as backup copies", other_verify)
+        expect(not re.search(r"^backup-copies\s+none\b", other_verify.stdout, re.M),
+               "missing homelab-backup service is not none", other_verify)
+
+        scoped = prepared("scoped-app-data-bind")
+        decoy = Path(raw) / "scoped-app-data-bind" / "decoy-data"
+        decoy.mkdir(parents=True)
+        write(
+            scoped["runtime"] / "services" / "homelab-backup" / "docker-compose.yml",
+            "services:\n"
+            f"  other-svc:\n    volumes:\n      - {decoy}:/app/data\n"
+            "  homelab-backup:\n    volumes:\n      - ./data:/app/data\n",
+        )
+        write(scoped["runtime"] / "services" / "homelab-backup" / "data" / f"{SERVICE}-db" / "dump", "real\n")
+        scoped_verify = run([*common(scoped), "--verify"])
+        expect(scoped_verify.returncode == 1, "homelab-backup bind leftover still exits 1", scoped_verify)
+        expect(str(scoped["runtime"] / "services" / "homelab-backup" / "data" / f"{SERVICE}-db") in scoped_verify.stdout,
+               "backup-copies reads the homelab-backup /app/data bind", scoped_verify)
+        expect(str(decoy) not in scoped_verify.stdout,
+               "another service /app/data bind is ignored when homelab-backup is present", scoped_verify)
+
+        boom = prepared("unexpected-exception")
+        write(boom["live"] / "dns.json", "{not json\n")
+        boom_verify = run([*common(boom), "--verify"])
+        expect(boom_verify.returncode == 2, "unexpected exception verify exits 2", boom_verify)
+
+        creds = seed(Path(raw) / "creds")
+        (creds["live"] / "authentik.json").unlink()
+        (creds["live"] / "grafana-rules.json").unlink()
+        (creds["live"] / "ha.json").unlink()
+        secret = "overlay-secret-value-do-not-print"
+        seen: list[str] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                seen.append(self.headers.get("Authorization", ""))
+                if self.path.startswith("/api/v3/"):
+                    body = b'{"results":[]}'
+                elif self.path.startswith("/api/v1/provisioning/alert-rules"):
+                    body = b"[]"
+                elif self.path.startswith("/api/states"):
+                    body = b"[]"
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        write(creds["overlay"] / "macmini" / "shared.env",
+              f"AUTHENTIK_TOKEN={secret}\nAUTHENTIK_URL={base}\nGRAFANA_URL={base}\n"
+              f"GRAFANA_ADMIN_PASSWORD={secret}\nHA_URL={base}\nHA_LONG_LIVED_TOKEN={secret}\n")
+        try:
+            creds_plan = run(
+                [SERVICE, "--repo", str(creds["repo"]), "--runtime-dir", str(creds["runtime"]),
+                 "--live-dir", str(creds["live"]), "--overlay-root", str(creds["overlay"]),
+                 "--secrets-root", str(creds["secrets"]), "--host", "macmini", "--plan"],
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        expect(secret not in creds_plan.stdout and secret not in creds_plan.stderr,
+               "plan never prints overlay secret values", creds_plan)
+        expect(re.search(r"^authentik-live\s+none\b", creds_plan.stdout, re.M),
+               "overlay Authentik token is used for the live lookup", creds_plan)
+        expect(re.search(r"^grafana-db\s+none\b", creds_plan.stdout, re.M),
+               "overlay Grafana password is used for the live lookup", creds_plan)
+        expect(re.search(r"^ha-entities\s+none\b", creds_plan.stdout, re.M),
+               "overlay Home Assistant token is used for the live lookup", creds_plan)
+        def sent(header: str) -> bool:
+            if secret in header:
+                return True
+            if header.startswith("Basic "):
+                try:
+                    return secret in base64.b64decode(header.split(" ", 1)[1]).decode("utf-8")
+                except (ValueError, UnicodeDecodeError):
+                    return False
+            return False
+
+        expect(any(sent(header) for header in seen),
+               "live lookups send the overlay credentials", creds_plan)
+
+    rules = (REPO / "services" / "homelab-monitor" / "grafana" / "provisioning" / "alerting" / "rules.yml").read_text()
+    expect("deleteRules:" in rules and "uid: homelab_kafka_gc_pressure" in rules,
+           "tracked Grafana provisioning deletes homelab_kafka_gc_pressure")
+    print("PASS: homelab-decommission fixtures cover plan, backup gate, leftovers, and keep-data")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
