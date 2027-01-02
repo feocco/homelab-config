@@ -32,7 +32,7 @@ Enabled app repos, plus this repo:
 
 `feocco/homelab-config`, `feocco/homelab-functions`, `feocco/pirate-radio`,
 `feocco/hass-janitor`, `feocco/homelab-sre-agent`,
-`feocco/homelab-log-watcher`, `feocco/mealie-planner`, `feocco/bedtime`,
+`feocco/homelab-log-watcher`, `feocco/bedtime`,
 `feocco/plant-monitor`, `feocco/laundry-monitor`,
 `feocco/instacart-history-service`,
 `feocco/home-ops`, `feocco/homelab-smoke-signal`.
@@ -51,7 +51,6 @@ Enabled app repos, plus this repo:
 | hass-janitor | `tests/test_hass_janitor.py` is on `main`. `.github/workflows/container.yml` only builds and pushes the image, on push to `main`. Blackbox probes port `8092/health`. | CI tests, typecheck, Playwright, a `/verify` skill. | Behavior-bearing refactors are blocked. Comment-only deletions are not. Do not open another pytest/ruff/pyright pull request; [#10](https://github.com/feocco/hass-janitor/pull/10) is open. |
 | homelab-sre-agent | `tests/` is on `main` (`test_sre_agent.py`, `test_dashboard.py`, `test_routing_metadata.py`). `container.yml` only builds and pushes the image. `.cursor/skills/verify-homelab-sre-agent` drives local HTTP with mocked GitHub, Docker logs, and diagnostics. Blackbox probes port `8094/health`. | CI tests, ruff, and pyright on `main`. Playwright. | Behavior-bearing refactors are not blocked: use the verify skill. Comment-only deletions are not. Do not open another tests/ruff/pyright pull request; [#26](https://github.com/feocco/homelab-sre-agent/pull/26) is open. |
 | homelab-log-watcher | `tests/test_log_watcher.py` and a pytest extra are on `main`. `container.yml` only builds and pushes the image, on push to `main`. Runs on macmini and nasfeo. Blackbox probes the macmini port `8093/health` only. | CI tests, typecheck, Playwright, a `/verify` skill, a nasfeo health probe. | Behavior-bearing refactors are blocked. Comment-only deletions are not. |
-| mealie-planner | `tests/` is on `main`. `container.yml` runs `python -m pytest` and then publishes the image, on push to `main` only. Blackbox probes port `8097/health`. | A pull-request test job, typecheck, Playwright, a `/verify` skill. | Behavior-bearing refactors are blocked. Comment-only deletions are not. |
 | bedtime | `tests/` is on `main`. `container.yml` only builds and pushes the image, on push to `main`. `.cursor/skills/verify-bedtime` drives the local process, `/health`, `/docs`, and `/openapi.json`. Blackbox probes port `8104/health`. | CI tests, ruff, and pyright on `main`. A Playwright CI suite. | Behavior-bearing refactors are not blocked: use the verify skill. Comment-only deletions are not. Do not open another pytest/ruff/pyright pull request; [#3](https://github.com/feocco/bedtime/pull/3) is open. |
 | plant-monitor | `tests/` is on `main`. `container.yml` only builds and pushes the image, on push to `main`. Blackbox probes port `8088/health`. | CI tests, typecheck, Playwright, a `/verify` skill. | Behavior-bearing refactors are blocked. Comment-only deletions are not. |
 | laundry-monitor | `tests/` is on `main`. `container.yml` only builds and pushes the image, on push to `main`. Blackbox probes port `8102/health`. | CI tests, typecheck, Playwright, a `/verify` skill. | Behavior-bearing refactors are blocked. Comment-only deletions are not. |
@@ -90,6 +89,7 @@ service list.
 | Dartsnut repos | Skipped by instruction. `stockfish-evaluator` is enabled on macmini from `feocco/dartsnut-widget-tools`. `feocco/dartsnut-board` is not a homelab service in this catalog. |
 | feocco/waiting | Retired. Listed in `hosts/macmini/retired-services.yaml`. Not an enabled service. |
 | feocco/streaming-sessions | Retired. Listed in `hosts/macmini/retired-services.yaml`. Not an enabled service. |
+| feocco/mealie-planner | Retired. Listed in `hosts/macmini/retired-services.yaml`. Not an enabled service. |
 | feocco/dog-bowl-monitor | Removed. No `services/dog-bowl-monitor` directory and no host-manifest entry. |
 | feocco/deploy-gate | Not running. Private repo of scrubbed Actions logs for evals. No Compose service and no host-manifest entry. |
 | feocco/streamdeck-cursor | Checked only. Not deployed. Open verification pull request is listed above. |

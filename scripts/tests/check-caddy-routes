@@ -51,7 +51,7 @@ assert "Authorization" not in bypass_handle and "X-Homelab-Proxy-Auth" not in by
 fa_body = re.search(r"forward_auth .*?\{(.*?)\n\t\t\}", auth_handle, re.S).group(1)
 assert "header_up X-Forwarded-Host {host}" in fa_body, "forward_auth must pin X-Forwarded-Host to {host} (NV-1)"
 assert auth_handle.index("forward_auth") < auth_handle.index("request_header -Authorization") < auth_handle.index("request_header X-Homelab-Proxy-Auth {env.HOMELAB_FUNCTIONS_PROXY_SECRET}") < auth_handle.index("reverse_proxy"), "authenticated handle: forward_auth, drop Authorization, add proxy secret, then proxy"
-for retired in ("waiting.home.feocco.com", "catchup.home.feocco.com", "streaming-sessions.home.feocco.com"):
+for retired in ("waiting.home.feocco.com", "catchup.home.feocco.com", "streaming-sessions.home.feocco.com", "mealie-planner.home.feocco.com"):
     assert retired not in text, f"{retired} was decommissioned and must have no Caddy site or redirect"
 sites = text.split("\n}\n", 1)[1]
 assert not re.search(r"^\s+log(\s|$)", sites, re.M), "a site-level log directive would bypass the global redaction filter"

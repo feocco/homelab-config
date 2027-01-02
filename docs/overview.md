@@ -54,7 +54,6 @@ High-level map for understanding the deployed homelab quickly.
 - Bedtime handles nightly Home Assistant nudges.
 - hass-janitor audits Home Assistant cleanup needs.
 - Mealie manages recipes behind Cloudflare Access.
-- Mealie Planner supports recipe planning workflows.
 - Instacart history supports grocery/order analysis.
 
 ## Storage And Secrets

@@ -8,9 +8,8 @@ Internal Instacart order-history and ingredient recommendation service.
 - Tailnet route: `http://maclabs-mac-mini.taildf3445.ts.net:8100/`
 - Persistent data: `./data/instacart_history.sqlite3`
 
-The service stores imported Instacart order-history exports, maps Mealie
-ingredients to historically purchased Instacart products, and can call
-`mealie-planner` through `MEALIE_PLANNER_BASE_URL`.
+The service stores imported Instacart order-history exports and maps Mealie
+ingredients to historically purchased Instacart products.
 
 Required secrets are tracked in `service-secrets.yaml`: `OPENAI_API_KEY` and
 `INSTACART_HISTORY_API_TOKEN`. Optional secret: `INSTACART_HISTORY_READ_TOKEN`.
