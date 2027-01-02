@@ -1,0 +1,19 @@
+services:
+  # public-content: allow
+  auburn-citizen-alerts:
+    # public-content: allow
+    image: ghcr.io/feocco/auburn-citizen-alerts:6faced6759ae5f531336dd0a08a6f5aaa03c8a45
+    platform: ${SERVICE_PLATFORM:-linux/amd64}
+    # public-content: allow
+    container_name: auburn-citizen-alerts
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/data
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "1"
+        compress: "false"

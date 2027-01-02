@@ -30,3 +30,5 @@ CADDY__CLOUDFLARE_API_TOKEN: ${{ secrets.CADDY__CLOUDFLARE_API_TOKEN }}
 
 The manifest still helps because `scripts/generate-service-secret-workflow-env` writes those explicit references deterministically.
 
+Default mapping is `<SERVICE_PREFIX>__<ENV_KEY>` on both the job env var and the Actions secret. `secret_from` keeps the job env var and points the value at an existing Actions secret, so a shared token does not consume another secret slot.
+

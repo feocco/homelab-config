@@ -85,6 +85,19 @@ Examples:
 
 The app/container still receives the plain env key (`API_KEY`), because `render-service-env` maps the prefixed GitHub secret back into `<service>/.env`.
 
+When a service must reuse an Actions secret that already exists, add `secret_from` under that service. The job env var stays `<SERVICE_PREFIX>__<ENV_KEY>`. The generator fills it from the named Actions secret:
+
+```yaml
+services:
+  my-service:
+    env:
+      - HOMELAB_FUNCTIONS_TOKEN
+    secret_from:
+      HOMELAB_FUNCTIONS_TOKEN: HOMELAB_FUNCTIONS__HOMELAB_FUNCTIONS_TOKEN
+```
+
+`secret_from` must name a key declared for that service. The target must already be a declared Actions secret name or a `secrets.*` reference in a workflow. A typo fails `check-service-secrets` and the generator. Do not create a second copy of a shared token just to satisfy the prefix convention.
+
 ## Scripts
 
 Prefer the repo scripts over hand-editing.
