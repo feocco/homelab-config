@@ -34,7 +34,7 @@ PACKAGES = (
     "PHP7.4",
     "SynologyApplicationService",
     "PhotoStation",
-    "Moments",
+    "SynologyMoments",
 )
 CONTAINERS = (
     "portainer",
@@ -186,16 +186,39 @@ def out(text: str, code: int = 0) -> None:
     raise SystemExit(code)
 
 if command.strip() == "printf ok":
+    if scenario.get("ssh_fail"):
+        sys.stderr.write(str(scenario.get("ssh_stderr") or "Permission denied (publickey).\\n"))
+        raise SystemExit(255)
     out("ok")
+DOCKER_PREFIX = "sudo -n /usr/local/bin/docker "
+if command.startswith("docker "):
+    sys.stderr.write("bare docker is not allowed\\n")
+    raise SystemExit(1)
+if command.startswith(DOCKER_PREFIX):
+    command = "docker " + command[len(DOCKER_PREFIX):]
 if scenario.get("docker_down") and command.startswith("docker "):
     sys.stderr.write("Cannot connect to the Docker daemon\\n")
     raise SystemExit(1)
 if "watchdog-maintenance" in command or "maintenance" in command and "echo present" in command:
     out("absent\\n")
-if ".nasfeo-drift-write" in command:
-    out("writable\\n")
-if "test -d /volume1" in command and "writable" in command:
-    out("writable\\n")
+if ".nasfeo-drift-write" in command or ("test -w /volume1" in command):
+    sys.stderr.write("write probe is not the volume check\\n")
+    raise SystemExit(1)
+if command.strip() == "cat /proc/mounts":
+    overlay = scenario.get("volume_overlay")
+    if overlay == "last-ro":
+        out(
+            "/dev/md2 /volume1 ext4 rw,relatime,data=ordered 0 0\\n"
+            "/dev/md2 /volume1 ext4 ro,relatime,data=ordered 0 0\\n"
+        )
+    if overlay == "last-rw":
+        out(
+            "/dev/md2 /volume1 ext4 ro,relatime,data=ordered 0 0\\n"
+            "/dev/md2 /volume1 ext4 rw,relatime,data=ordered 0 0\\n"
+        )
+    if scenario.get("volume_ro"):
+        out("/dev/md2 /volume1 ext4 ro,relatime,data=ordered 0 0\\n")
+    out("/dev/md2 /volume1 ext4 rw,relatime,data=ordered 0 0\\n")
 if command.strip() == "cat /proc/mdstat":
     out("md2 : active raid1 sda3[0] sdb3[1]\\n      123 blocks [2/2] [UU]\\n")
 if "synopkg list" in command:
@@ -211,8 +234,11 @@ if "synopkg status" in command:
         )
         raise SystemExit(4)
     out("started\\n")
-if "pkg_source" in command:
-    out("syno\\n")
+if "pkg_source_trust_level" in command:
+    out(str(scenario.get("trust_level", "0")) + "\\n")
+if "pkg_source" in command and "pkg_source_trust_level" not in command:
+    sys.stderr.write("checker read pkg_source instead of pkg_source_trust_level\\n")
+    raise SystemExit(1)
 if command.startswith("docker inspect -f") and "State.Status" in command and "Health" in command:
     name = command.strip().split()[-1]
     missing = set(scenario.get("missing_containers") or [])
@@ -298,6 +324,10 @@ state=enabled
         "inspect_error": {},
         "docker_top_fail": False,
         "docker_down": False,
+        "volume_ro": False,
+        "volume_overlay": "",
+        "trust_level": "0",
+        "ssh_fail": False,
         "scheduled_tasks": tasks,
     }
 
@@ -315,10 +345,12 @@ for required in (
     "PHP7.4",
     "SynologyApplicationService",
     "PhotoStation",
-    "Moments",
+    "SynologyMoments",
 ):
     if required not in package_ids:
         fail(f"desired-state.yaml missing package {required}")
+if spec.get("ssh_access") != "drift key present and SSH works":
+    fail("desired-state.yaml must declare drift key present and SSH works")
 
 workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
 on = workflow.get("on", workflow.get(True))
@@ -373,6 +405,73 @@ if drift.parse_package_status(4, "package status is stopped but unit is active\n
     fail("exit 4 with only unit is active must not count as running")
 if drift.parse_package_status(0, "not started\n") != "stopped":
     fail("not started must still count as stopped")
+if drift.parse_trust("0") != "synology-only":
+    fail("pkg_source_trust_level 0 must map to synology-only")
+if drift.parse_trust("pkg_source_trust_level=0\n") != "synology-only":
+    fail("pkg_source_trust_level=0 must map to synology-only")
+if drift.parse_trust("syno") != "synology-only":
+    fail("syno must still map to synology-only")
+if drift.parse_trust("1") == "synology-only":
+    fail("trust level 1 must not count as synology-only")
+if drift.parse_trust("") != "":
+    fail("empty trust output must stay unknown")
+rw_ok, rw_detail = drift.parse_volume_mount(
+    "/dev/md2 /volume1 ext4 rw,relatime,data=ordered 0 0\n",
+    "/volume1",
+)
+if not rw_ok or "rw" not in rw_detail:
+    fail(f"/volume1 rw mount must pass: {rw_detail}")
+ro_ok, ro_detail = drift.parse_volume_mount(
+    "/dev/md2 /volume1 ext4 ro,relatime,data=ordered 0 0\n",
+    "/volume1",
+)
+if ro_ok:
+    fail(f"/volume1 ro mount must fail: {ro_detail}")
+missing_ok, missing_detail = drift.parse_volume_mount(
+    "/dev/md0 / ext4 rw,relatime 0 0\n",
+    "/volume1",
+)
+if missing_ok:
+    fail(f"missing /volume1 mount must fail: {missing_detail}")
+last_ro_ok, last_ro_detail = drift.parse_volume_mount(
+    "/dev/md2 /volume1 ext4 rw,relatime,data=ordered 0 0\n"
+    "/dev/md2 /volume1 ext4 ro,relatime,data=ordered 0 0\n",
+    "/volume1",
+)
+if last_ro_ok:
+    fail(f"last /volume1 mount must win when it is ro: {last_ro_detail}")
+last_rw_ok, last_rw_detail = drift.parse_volume_mount(
+    "/dev/md2 /volume1 ext4 ro,relatime,data=ordered 0 0\n"
+    "/dev/md2 /volume1 ext4 rw,relatime,data=ordered 0 0\n",
+    "/volume1",
+)
+if not last_rw_ok:
+    fail(f"last /volume1 mount must win when it is rw: {last_rw_detail}")
+if drift.classify_ssh_failure(255, "", "Permission denied (publickey).\n") != "auth refused":
+    fail("Permission denied must classify as auth refused")
+if (
+    drift.classify_ssh_failure(255, "", "Host key verification failed.\n")
+    != "host key mismatch"
+):
+    fail("Host key verification failed must classify as host key mismatch")
+if (
+    drift.classify_ssh_failure(
+        255,
+        "",
+        "Warning: Identity file /tmp/missing not accessible: No such file or directory.\n",
+    )
+    != "key missing"
+):
+    fail("missing identity file must classify as key missing")
+if (
+    drift.classify_ssh_failure(
+        255,
+        "",
+        "kex_exchange_identification: Connection closed by remote host\n",
+    )
+    != "SSH failed"
+):
+    fail("unrecognized SSH errors must use a generic message")
 
 stdlib = subprocess.run(
     [
@@ -486,8 +585,103 @@ try:
             fail(f"DSM 6.2.4 synopkg status 310 must pass live package checks:\n{dsm_run.stdout}{dsm_run.stderr}")
         if "FAIL package:" in dsm_run.stdout:
             fail(f"DSM 6.2.4 running packages were treated as failed:\n{dsm_run.stdout}")
+        if "PASS package:SynologyMoments:" not in dsm_run.stdout:
+            fail(f"Moments must match package id SynologyMoments:\n{dsm_run.stdout}")
+        if "PASS package-trust: package trust is synology-only" not in dsm_run.stdout:
+            fail(f"trust level 0 must pass as synology-only:\n{dsm_run.stdout}")
+        if "PASS volume-writable: /volume1 mounted rw" not in dsm_run.stdout:
+            fail(f"/volume1 rw mount must pass:\n{dsm_run.stdout}")
+        if "PASS drift-ssh-access: drift key present and SSH works" not in dsm_run.stdout:
+            fail(f"healthy SSH must pass drift-ssh-access:\n{dsm_run.stdout}")
+        ssh_log = Path(str(ssh) + ".log").read_text(encoding="utf-8")
+        if "sudo -n /usr/local/bin/docker inspect" not in ssh_log:
+            fail(f"docker inspect must run through sudo -n /usr/local/bin/docker:\n{ssh_log}")
+        if any(line.startswith("docker ") for line in ssh_log.splitlines()):
+            fail(f"bare docker command reached the NAS:\n{ssh_log}")
         print("--- DSM 6.2.4 synopkg status 310 ---")
         print(dsm_run.stdout)
+
+        moments_alias = healthy_scenario()
+        moments_alias["packages"] = [
+            "Moments" if name == "SynologyMoments" else name for name in PACKAGES
+        ]
+        write_fake_ssh(ssh, log_path, moments_alias)
+        moments_state = home / "moments-state"
+        moments_state.mkdir()
+        moments_run = run(["--state-dir", str(moments_state)], env=live_env(base, ssh, home))
+        if moments_run.returncode == 0 or "FAIL package:SynologyMoments:" not in moments_run.stdout:
+            fail(f"package id Moments must not satisfy SynologyMoments:\n{moments_run.stdout}")
+
+        trust_other = healthy_scenario()
+        trust_other["trust_level"] = "1"
+        write_fake_ssh(ssh, log_path, trust_other)
+        trust_state = home / "trust-state"
+        trust_state.mkdir()
+        trust_run = run(["--state-dir", str(trust_state)], env=live_env(base, ssh, home))
+        if trust_run.returncode == 0 or "FAIL package-trust:" not in trust_run.stdout:
+            fail(f"trust level 1 must fail synology-only:\n{trust_run.stdout}")
+
+        volume_ro = healthy_scenario()
+        volume_ro["volume_ro"] = True
+        write_fake_ssh(ssh, log_path, volume_ro)
+        volume_state = home / "volume-state"
+        volume_state.mkdir()
+        volume_run = run(["--state-dir", str(volume_state)], env=live_env(base, ssh, home))
+        if volume_run.returncode == 0 or "FAIL volume-writable:" not in volume_run.stdout:
+            fail(f"read-only /volume1 must fail volume-writable:\n{volume_run.stdout}")
+
+        last_ro = healthy_scenario()
+        last_ro["volume_overlay"] = "last-ro"
+        write_fake_ssh(ssh, log_path, last_ro)
+        last_ro_state = home / "last-ro-state"
+        last_ro_state.mkdir()
+        last_ro_run = run(["--state-dir", str(last_ro_state)], env=live_env(base, ssh, home))
+        if last_ro_run.returncode == 0 or "FAIL volume-writable:" not in last_ro_run.stdout:
+            fail(f"last /volume1 mount ro must fail even if an earlier entry is rw:\n{last_ro_run.stdout}")
+
+        last_rw = healthy_scenario()
+        last_rw["volume_overlay"] = "last-rw"
+        write_fake_ssh(ssh, log_path, last_rw)
+        last_rw_state = home / "last-rw-state"
+        last_rw_state.mkdir()
+        last_rw_run = run(["--state-dir", str(last_rw_state)], env=live_env(base, ssh, home))
+        if last_rw_run.returncode != 0 or "PASS volume-writable: /volume1 mounted rw" not in last_rw_run.stdout:
+            fail(f"last /volume1 mount rw must pass even if an earlier entry is ro:\n{last_rw_run.stdout}")
+
+        def run_ssh_fail(label: str, stderr: str, expect: str) -> None:
+            case = healthy_scenario()
+            case["ssh_fail"] = True
+            case["ssh_stderr"] = stderr
+            write_fake_ssh(ssh, log_path, case)
+            state_dir = home / f"ssh-{label}-state"
+            state_dir.mkdir()
+            result = run(["--state-dir", str(state_dir)], env=live_env(base, ssh, home))
+            if result.returncode == 0:
+                fail(f"{label} SSH failure must fail the run:\n{result.stdout}")
+            if f"FAIL drift-ssh-access: {expect}" not in result.stdout:
+                fail(f"{label} must report {expect}:\n{result.stdout}")
+            if "skipped because SSH failed" in result.stdout:
+                fail(f"{label} cascaded SSH failures:\n{result.stdout}")
+            if "FAIL volume-writable:" in result.stdout or "FAIL package:" in result.stdout:
+                fail(f"{label} marked SSH-dependent checks failed:\n{result.stdout}")
+            raw = stderr.strip()
+            if expect == "SSH failed" and raw and (raw in result.stdout or raw in result.stderr):
+                fail(f"{label} leaked the raw SSH error:\n{result.stdout}{result.stderr}")
+            print(f"--- ssh {label} ---")
+            print(result.stdout)
+
+        run_ssh_fail("auth", "Permission denied (publickey).\n", "auth refused")
+        run_ssh_fail("hostkey", "Host key verification failed.\n", "host key mismatch")
+        run_ssh_fail(
+            "key",
+            "Warning: Identity file /tmp/missing not accessible: No such file or directory.\n",
+            "key missing",
+        )
+        run_ssh_fail(
+            "generic",
+            "kex_exchange_identification: Connection closed by remote host\n",
+            "SSH failed",
+        )
 
         short_name = healthy_scenario()
         short_name["scheduled_tasks"] = """
@@ -710,6 +904,69 @@ state=enabled
         print(deploy_unknown.stdout)
         print(f"notify_calls={mock_state.notify_calls}")
 
+        # An SSH blip must not reset an exhausted container or send a second notice.
+        mock_state.dsm_status = 200
+        mock_state.runners_status = 200
+        mock_state.runner_online = True
+        mock_state.deploy_status = 200
+        mock_state.deploy_in_progress = False
+        mock_state.notify_calls = 0
+        mock_state.notify_status = 200
+        scenario = healthy_scenario()
+        scenario["stopped_containers"] = ["portainer"]
+        write_fake_ssh(ssh, log_path, scenario)
+        blip_state = home / "ssh-blip-state"
+        blip_state.mkdir()
+        blip_env = live_env(base, ssh, home)
+        for _ in range(5):
+            run(["--state-dir", str(blip_state)], env=blip_env)
+        saved = json.loads((blip_state / "state.json").read_text(encoding="utf-8"))
+        portainer = (saved.get("checks") or {}).get("container:portainer") or {}
+        if portainer.get("attempts") != 3 or not portainer.get("notified"):
+            fail(f"portainer must be exhausted and notified before the SSH blip: {saved}")
+        if mock_state.notify_calls != 1:
+            fail(f"exhausted container must notify once before the SSH blip, got {mock_state.notify_calls}")
+        starts_before = Path(str(ssh) + ".log").read_text(encoding="utf-8").count(
+            "docker start portainer"
+        )
+        scenario["ssh_fail"] = True
+        scenario["ssh_stderr"] = "Permission denied (publickey).\n"
+        write_fake_ssh(ssh, log_path, scenario)
+        blip = run(["--state-dir", str(blip_state)], env=blip_env)
+        saved = json.loads((blip_state / "state.json").read_text(encoding="utf-8"))
+        portainer = (saved.get("checks") or {}).get("container:portainer") or {}
+        if portainer.get("attempts") != 3 or portainer.get("consecutive") != 5 or not portainer.get("notified"):
+            fail(f"SSH blip reset skipped container state:\n{blip.stdout}{saved}")
+        if "FAIL drift-ssh-access: auth refused" not in blip.stdout:
+            fail(f"SSH blip must fail drift-ssh-access:\n{blip.stdout}")
+        scenario["ssh_fail"] = False
+        write_fake_ssh(ssh, log_path, scenario)
+        recovered = None
+        for _ in range(5):
+            recovered = run(["--state-dir", str(blip_state)], env=blip_env)
+        saved = json.loads((blip_state / "state.json").read_text(encoding="utf-8"))
+        portainer = (saved.get("checks") or {}).get("container:portainer") or {}
+        starts_after = Path(str(ssh) + ".log").read_text(encoding="utf-8").count(
+            "docker start portainer"
+        )
+        if portainer.get("attempts") != 3:
+            fail(f"SSH blip granted extra start attempts:\n{recovered.stdout if recovered else ''}{saved}")
+        if starts_before < 1:
+            fail(f"exhausted container never attempted start before the SSH blip: {starts_before}")
+        if starts_after:
+            fail(
+                "SSH blip retried start-container after attempts were exhausted: "
+                f"recovery starts={starts_after}"
+            )
+        if mock_state.notify_calls != 1:
+            fail(
+                "SSH blip sent a second notice for an already notified container, "
+                f"got {mock_state.notify_calls}:\n{'' if recovered is None else recovered.stdout}"
+            )
+        print("--- SSH blip keeps exhausted container state ---")
+        print(blip.stdout)
+        print(f"notify_calls={mock_state.notify_calls} starts={starts_after}")
+
         # NAS unreachable: skip remediation, send exactly one notice, no mutating SSH.
         mock_state.dsm_status = 503
         mock_state.deploy_status = 200
@@ -733,6 +990,10 @@ state=enabled
                 fail(f"NAS-down notified before 5 consecutive failures:\n{last_down.stdout}")
         if last_down is None or "maintenance state could not be read" not in last_down.stdout:
             fail(f"NAS-down run must skip remediation:\n{'' if last_down is None else last_down.stdout}")
+        if "FAIL drift-ssh-access:" not in last_down.stdout:
+            fail(f"unreachable NAS must fail drift-ssh-access:\n{last_down.stdout}")
+        if "skipped because SSH failed" in last_down.stdout:
+            fail(f"unreachable NAS cascaded SSH failures:\n{last_down.stdout}")
         if mock_state.notify_calls != 1:
             fail(
                 "unreachable NAS must send exactly one notice, "

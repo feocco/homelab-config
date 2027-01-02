@@ -12,10 +12,18 @@ SSH uses the Mac mini runner's existing host config for `nasfeo` and
 requires a known host key. Set `NASFEO_SSH_USER` on that runner only when
 the config does not already choose the user.
 
+The drift key must be present and SSH must work. That is the
+`drift-ssh-access` check. If SSH fails on every address, the checker
+reports one loud failure with the reason (`auth refused`, `host key
+mismatch`, or `key missing`) and does not mark every SSH-dependent check
+as failed.
+
 ## Host
 
 - DSM web UI on port 5000 returns HTTP 200.
-- `/volume1` is writable.
+- `/volume1` is mounted read-write. The checker reads `/proc/mounts`.
+  `/volume1` is owned by root, so a write test as the SSH user is not
+  the signal.
 - RAID reports healthy (`[UU]` in `/proc/mdstat`, no failed disks).
 
 ## Packages
@@ -30,9 +38,10 @@ These Package Center packages are installed and running:
 - PHP 7.4
 - Synology Application Service
 - Photo Station
-- Moments
+- Moments (package id `SynologyMoments`)
 
-Package Center trust level is Synology-only.
+Package Center trust level is Synology-only. The checker reads
+`pkg_source_trust_level` from `synoinfo.conf`. Value `0` is Synology-only.
 
 The checker starts a package only after `synopkg status` confirms it is
 stopped. A status string such as `not started` is stopped. On DSM 6.2.4,
@@ -63,6 +72,9 @@ environment.
 Every enabled service in `hosts/nasfeo/services.yaml` is running. If a
 container has a health check, that check is healthy. The runner container
 `github-runner-homelab` is included.
+
+Docker commands on the NAS run as `sudo -n /usr/local/bin/docker`, because
+`docker` is not on the SSH PATH and the socket is root-only.
 
 A managed container is redeployed through the Deploy workflow only when
 `docker inspect` reports that the container does not exist. Any other

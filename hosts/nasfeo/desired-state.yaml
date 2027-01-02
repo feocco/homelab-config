@@ -18,6 +18,8 @@ max_remediation_attempts: 3
 # supplies it. Set NASFEO_SSH_USER on that runner only if needed.
 ssh_user_env: NASFEO_SSH_USER
 ssh_user_default: ""
+# Loud-failing: a missing drift key or failed SSH is one check, not a cascade.
+ssh_access: drift key present and SSH works
 
 packages:
   - id: Tailscale
@@ -37,7 +39,7 @@ packages:
     name: Synology Application Service
   - id: PhotoStation
     name: Photo Station
-  - id: Moments
+  - id: SynologyMoments
     name: Moments
 
 tailnet:
