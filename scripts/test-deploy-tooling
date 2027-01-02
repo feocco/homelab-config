@@ -182,6 +182,7 @@ if [[ "${SCOPE}" != "live" ]]; then
   run_check check-consumer-drift offline
   run_check check-identity-fingerprints offline
   run_check check-no-home-paths offline
+  run_check check-model-config offline
 fi
 
 if [[ "${SCOPE}" != "offline" ]]; then

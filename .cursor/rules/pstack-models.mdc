@@ -1,0 +1,24 @@
+---
+description: pstack per-role model choices (overrides skill defaults)
+alwaysApply: true
+---
+# pstack model configuration. One line per role. Delete a line to fall back to the skill default.
+# `inherit-parent` or `auto` as a value: the role runs on the parent chat model (omit Task `model` and spawn `generalPurpose`). Alias entries in a panel list still count toward its fan-out.
+# defaults: 3
+# budget: small (medium)
+# parent: grok-5-beta reasoning_effort=medium context=256k
+# The parent must run on the model, effort and context on the `# parent` line. That line copies config/model-config.json in homelab-config.
+# This rule overrides every pstack default, fallback and cross-vendor rule, and any ~/.cursor/rules/pstack-models.mdc.
+# Use only that model for every role. Never use Claude, OpenAI, Google or an older Grok model, even as a fallback.
+# If the parent runs on another model or the required model is unavailable, stop and report it.
+# When a launch would not inherit the parent model, such as a Project worker, pass the parent model, effort and context explicitly.
+# Use one implementer and one reviewer per task. Do not start extra runners, judges or swarm workers.
+feature, refactoring: inherit-parent
+bug-fix: inherit-parent
+perf-issue: inherit-parent
+hillclimb: inherit-parent
+judgment and prose: inherit-parent
+arena runners: inherit-parent
+arena cross-judge pool: inherit-parent
+swarm workers: inherit-parent
+interrogate reviewers: inherit-parent

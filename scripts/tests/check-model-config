@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Agent instructions and the scaffold follow config/model-config.json."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+CONFIG = "config/model-config.json"
+RULE = ".cursor/rules/pstack-models.mdc"
+SCAFFOLD = REPO / ".agents/skills/homelab-service-scaffold/scripts/scaffold_homelab_service.py"
+ROLES = {
+    "feature, refactoring",
+    "bug-fix",
+    "perf-issue",
+    "hillclimb",
+    "judgment and prose",
+    "arena runners",
+    "arena cross-judge pool",
+    "swarm workers",
+    "interrogate reviewers",
+}
+MODEL_ID = re.compile(r"\bgrok[- ]\d+(?:\.\d+)?(?:-[a-z0-9]+)*|\b(?:gpt|claude|gemini)-\d[\w.-]*", re.I)
+
+
+
+# Imports <package>.config as if it lived at the container path. CI cannot
+# always write to /app, so the loader serves the generated source from there.
+IMPORT_AT = """
+import importlib.abc, importlib.machinery, importlib.util, sys, types
+from pathlib import Path
+
+source, target, package = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+
+class Loader(importlib.machinery.SourceFileLoader):
+    def get_data(self, path):
+        return (source / Path(path).relative_to(target)).read_bytes()
+
+class Finder(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target_module=None):
+        if name.split(".")[0] != package:
+            return None
+        base = target.joinpath(*name.split("."))
+        if (source / base.relative_to(target)).is_dir():
+            file = str(base / "__init__.py")
+            return importlib.util.spec_from_file_location(name, file, loader=Loader(name, file), submodule_search_locations=[str(base)])
+        file = str(base) + ".py"
+        return importlib.util.spec_from_file_location(name, file, loader=Loader(name, file))
+
+sys.dont_write_bytecode = True
+sys.modules["dotenv"] = types.SimpleNamespace(load_dotenv=lambda: None)
+sys.meta_path.insert(0, Finder())
+config = importlib.import_module(package + ".config")
+assert config.__file__ == str(target / package / "config.py"), config.__file__
+print(config.load_settings().service_name)
+"""
+
+
+def run(*args: str | Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([sys.executable, *map(str, args)], capture_output=True, text=True)
+
+
+def check_rule(config: dict[str, str], errors: list[str]) -> None:
+    text = (REPO / RULE).read_text(encoding="utf-8")
+    _, front, body = text.split("---\n", 2)
+    if "alwaysApply: true" not in front.splitlines():
+        errors.append(f"{RULE} must set alwaysApply: true")
+    parent = f"# parent: {config['model']} reasoning_effort={config['reasoning_effort']} context={config['context']}"
+    if parent not in body.splitlines():
+        errors.append(f"{RULE} must contain '{parent}' to match config/model-config.json")
+    roles = {}
+    for line in body.splitlines():
+        if line.strip() and not line.startswith("#"):
+            role, _, value = line.partition(":")
+            roles[role.strip()] = value.strip()
+    for role in sorted(ROLES - roles.keys()):
+        errors.append(f"{RULE} is missing '{role}: inherit-parent'")
+    for role, value in roles.items():
+        if value != "inherit-parent":
+            errors.append(f"{RULE}: set '{role}' to a single inherit-parent")
+
+
+def check_no_stray_ids(errors: list[str]) -> None:
+    paths = [REPO / "AGENTS.md"]
+    for folder in (".agents", ".cursor/rules", ".cursor/skills"):
+        paths += [p for p in (REPO / folder).rglob("*") if p.is_file() and "__pycache__" not in p.parts]
+    for path in paths:
+        rel = path.relative_to(REPO).as_posix()
+        for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if rel == RULE and line.startswith("# parent:"):
+                continue
+            for match in MODEL_ID.findall(line):
+                errors.append(f"{rel}:{number} hardcodes {match}. Read it from config/model-config.json.")
+
+
+def check_container_import(out: Path, errors: list[str]) -> None:
+    workdir = re.search(r"^WORKDIR (\S+)$", (out / "Dockerfile").read_text(encoding="utf-8"), re.M).group(1)
+    proc = run("-c", IMPORT_AT, out, workdir, out.name)
+    if proc.returncode or proc.stdout.strip() != out.name:
+        errors.append(f"{workdir}/{out.name}/config.py does not import in the container:\n{proc.stderr}")
+
+
+def check_scaffold(config: dict[str, str], tmp: Path, errors: list[str]) -> None:
+    out = tmp / "svc"
+    proc = run(SCAFFOLD, "--name", "svc", "--output-dir", out, "--with-xai")
+    if proc.returncode:
+        errors.append(f"scaffold failed: {proc.stderr}")
+        return
+    check_container_import(out, errors)
+    env = (out / ".env.example").read_text(encoding="utf-8").splitlines()
+    for line in (f"XAI_MODEL={config['model']}", f"XAI_REASONING_EFFORT={config['reasoning_effort']}"):
+        if line not in env:
+            errors.append(f"scaffold .env.example is missing {line}")
+    if (out / RULE).read_text(encoding="utf-8") != (REPO / RULE).read_text(encoding="utf-8"):
+        errors.append(f"scaffold must copy {RULE}")
+    plain = tmp / "plain"
+    proc = run(SCAFFOLD, "--name", "plain", "--output-dir", plain)
+    if proc.returncode or "XAI_" in (plain / ".env.example").read_text(encoding="utf-8"):
+        errors.append("scaffold without --with-xai must succeed and add no XAI_ settings")
+        return
+    check_container_import(plain, errors)
+
+
+def main() -> int:
+    config = json.loads((REPO / CONFIG).read_text(encoding="utf-8"))
+    if not re.fullmatch(r"grok-\d+(\.\d+)?(-[a-z0-9]+)*", config["model"]):
+        print(f"{CONFIG}: model {config['model']!r} is not a versioned Grok id")
+        return 1
+    errors: list[str] = []
+    check_rule(config, errors)
+    check_no_stray_ids(errors)
+    with tempfile.TemporaryDirectory() as name:
+        check_scaffold(config, Path(name), errors)
+    if errors:
+        print("\n".join(errors))
+        return 1
+    print(f"model config: ok ({config['model']}, {config['reasoning_effort']}, {config['context']})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
