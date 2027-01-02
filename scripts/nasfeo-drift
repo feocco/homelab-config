@@ -37,6 +37,7 @@ REPO_SLUG = "feocco/homelab-config"
 LAST_SEEN_MAX_AGE = timedelta(minutes=15)
 DISPATCH_COOLDOWN = timedelta(minutes=30)
 MISSING_CONTAINER = re.compile(r"no such (object|container)", re.I)
+DOCKER = "sudo -n /usr/local/bin/docker"
 
 
 @dataclass
@@ -317,19 +318,70 @@ def ssh_run(host: str, user: str, command: str, timeout: int = 20) -> subprocess
     )
 
 
-def ssh_ok(host: str, user: str) -> bool:
+def classify_ssh_failure(returncode: int, stdout: str, stderr: str) -> str:
+    text = f"{stdout}\n{stderr}".lower()
+    if (
+        "remote host identification has changed" in text
+        or "host key verification failed" in text
+        or "host key for" in text and "has changed" in text
+    ):
+        return "host key mismatch"
+    if (
+        "identity file" in text
+        and ("not accessible" in text or "no such file" in text)
+    ) or "no such identity" in text:
+        return "key missing"
+    if "permission denied" in text:
+        return "auth refused"
+    if "connection timed out" in text or "operation timed out" in text:
+        return "timed out"
+    lines = [line.strip() for line in (stderr or stdout).splitlines() if line.strip()]
+    if lines:
+        return lines[-1][:160]
+    return f"exit {returncode}"
+
+
+def ssh_probe(host: str, user: str) -> tuple[bool, str]:
     try:
         result = ssh_run(host, user, "printf ok", timeout=12)
-    except (subprocess.TimeoutExpired, OSError):
-        return False
-    return result.returncode == 0 and "ok" in result.stdout
+    except subprocess.TimeoutExpired:
+        return False, "timed out"
+    except OSError as exc:
+        message = str(exc).lower()
+        if "no such file" in message:
+            return False, "key missing"
+        return False, str(exc)
+    if result.returncode == 0 and "ok" in (result.stdout or ""):
+        return True, "ok"
+    return False, classify_ssh_failure(
+        result.returncode, result.stdout or "", result.stderr or ""
+    )
 
 
-def pick_ssh(short: str, tailnet_name: str, lan: str, user: str) -> tuple[str, str]:
+def ssh_ok(host: str, user: str) -> bool:
+    ok, _reason = ssh_probe(host, user)
+    return ok
+
+
+def pick_ssh(short: str, tailnet_name: str, lan: str, user: str) -> tuple[str, str, str]:
+    failures: list[str] = []
     for label, host in (("tailnet-name", short), ("tailnet-fqdn", tailnet_name), ("lan", lan)):
-        if host and ssh_ok(host, user):
-            return label, host
-    return "", ""
+        if not host:
+            continue
+        ok, reason = ssh_probe(host, user)
+        if ok:
+            return label, host, ""
+        failures.append(f"{label}: {reason}")
+    if not failures:
+        return "", "", "no SSH address configured"
+    reasons = [item.split(": ", 1)[1] for item in failures]
+    unique: list[str] = []
+    for reason in reasons:
+        if reason not in unique:
+            unique.append(reason)
+    if len(unique) == 1:
+        return "", "", unique[0]
+    return "", "", "; ".join(failures)
 
 
 def remote(host: str, user: str, command: str) -> tuple[int, str]:
@@ -411,16 +463,33 @@ def parse_trust(trust_text: str) -> str:
             continue
         if "=" in line:
             key, value = line.split("=", 1)
-            if key.strip() not in {"pkg_source", "trust_level", "package_trust"}:
+            if key.strip() not in {
+                "pkg_source",
+                "pkg_source_trust_level",
+                "trust_level",
+                "package_trust",
+            }:
                 continue
             line = value.strip().strip('"').strip("'")
         values.append(line.lower())
     if not values:
         return ""
     value = values[0]
-    if value in {"syno", "synology", "synology-only"}:
+    if value in {"0", "syno", "synology", "synology-only"}:
         return "synology-only"
     return value
+
+
+def parse_volume_mount(mounts_text: str, volume: str) -> tuple[bool, str]:
+    for raw in mounts_text.splitlines():
+        parts = raw.split()
+        if len(parts) < 4 or parts[1] != volume:
+            continue
+        options = parts[3].split(",")
+        if "rw" in options:
+            return True, f"{volume} mounted rw"
+        return False, f"{volume} mounted {parts[3]}"
+    return False, f"{volume} is not mounted"
 
 
 def parse_scheduled_tasks(text: str) -> dict[str, str]:
@@ -496,6 +565,16 @@ def check_from_fixture(spec: dict[str, Any], host_doc: dict[str, Any], fixture: 
             "dsm-ui",
             dsm_status == expect_status,
             f"DSM HTTP status {dsm_status}, expected {expect_status}",
+        )
+    )
+    ssh_ok_fixture = fixture.get("ssh_access", True)
+    report.checks.append(
+        Check(
+            "drift-ssh-access",
+            bool(ssh_ok_fixture),
+            "drift key present and SSH works"
+            if ssh_ok_fixture
+            else str(fixture.get("ssh_access_reason") or "SSH failed"),
         )
     )
     report.checks.append(
@@ -647,52 +726,25 @@ def live_checks(
         )
     )
 
-    ssh_label, ssh_host = pick_ssh(short, tailnet_name, lan, ssh_user)
+    ssh_label, ssh_host, ssh_reason = pick_ssh(short, tailnet_name, lan, ssh_user)
     report.path_used = ssh_label or http_label or "unreachable"
-    if not ssh_host:
-        report.checks.append(Check("ssh", False, "SSH to nasfeo failed on tailnet and LAN"))
-        for name in (
-            "volume-writable",
-            "raid-healthy",
-            "package-trust",
-            "photo-share",
-        ):
-            report.checks.append(Check(name, False, "skipped because SSH failed"))
-        for package in spec.get("packages") or []:
-            report.checks.append(
-                Check(f"package:{package['id']}", False, "skipped because SSH failed")
-            )
-        extra = [str(item) for item in spec.get("extra_containers") or []]
-        for name in enabled_containers(host_doc, extra):
-            report.checks.append(
-                Check(f"container:{name}", False, "skipped because SSH failed")
-            )
-        for item in spec.get("schedules") or []:
-            report.checks.append(
-                Check(f"schedule:{item['name']}", False, "skipped because SSH failed")
-            )
-    else:
-        volume = str(spec.get("volume_path") or "/volume1")
-        if dry_run:
-            code, text = remote(
-                ssh_host,
-                ssh_user,
-                f"test -d {volume} && test -w {volume} && echo writable",
-            )
-        else:
-            probe = (
-                f"{volume}/.nasfeo-drift-write."
-                f"{os.getpid()}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')}"
-            )
-            code, text = remote(
-                ssh_host,
-                ssh_user,
-                f"test -d {volume} && test -w {volume} && probe={probe} && "
-                f"touch \"$probe\" && rm -f \"$probe\" && echo writable",
-            )
+    if ssh_host:
         report.checks.append(
-            Check("volume-writable", code == 0 and "writable" in text, text or "volume write probe failed")
+            Check("drift-ssh-access", True, "drift key present and SSH works")
         )
+    else:
+        report.checks.append(
+            Check(
+                "drift-ssh-access",
+                False,
+                ssh_reason or "SSH to nasfeo failed on every address",
+            )
+        )
+    if ssh_host:
+        volume = str(spec.get("volume_path") or "/volume1")
+        code, text = remote(ssh_host, ssh_user, "cat /proc/mounts")
+        writable, detail = parse_volume_mount(text, volume) if code == 0 else (False, text or "mounts unreadable")
+        report.checks.append(Check("volume-writable", writable, detail))
         code, text = remote(ssh_host, ssh_user, "cat /proc/mdstat")
         status_marks = [
             line for line in text.splitlines() if "[" in line and "]" in line
@@ -748,8 +800,8 @@ def live_checks(
         code, trust_text = remote(
             ssh_host,
             ssh_user,
-            "synogetkeyvalue /etc/synoinfo.conf pkg_source 2>/dev/null || "
-            "synogetkeyvalue /etc.defaults/synoinfo.conf pkg_source 2>/dev/null",
+            "synogetkeyvalue /etc/synoinfo.conf pkg_source_trust_level 2>/dev/null || "
+            "synogetkeyvalue /etc.defaults/synoinfo.conf pkg_source_trust_level 2>/dev/null",
         )
         trust = parse_trust(trust_text) if code == 0 else ""
         report.checks.append(
@@ -764,7 +816,7 @@ def live_checks(
             code, text = remote(
                 ssh_host,
                 ssh_user,
-                "docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "
+                f"{DOCKER} inspect -f '{{{{.State.Status}}}} {{{{if .State.Health}}}}{{{{.State.Health.Status}}}}{{{{else}}}}none{{{{end}}}}' "
                 + name,
             )
             action = None
@@ -887,7 +939,7 @@ def report_runner(spec: dict[str, Any], report: Report, ssh_host: str, ssh_user:
         state_code, state_text = remote(
             ssh_host,
             ssh_user,
-            f"docker inspect -f '{{{{.State.Status}}}}' {container}",
+            f"{DOCKER} inspect -f '{{{{.State.Status}}}}' {container}",
         )
         running = state_code == 0 and state_text.strip() == "running"
         env_labels: list[str] = []
@@ -895,7 +947,7 @@ def report_runner(spec: dict[str, Any], report: Report, ssh_host: str, ssh_user:
             labels_code, labels_text = remote(
                 ssh_host,
                 ssh_user,
-                f"docker exec {container} printenv LABELS",
+                f"{DOCKER} exec {container} printenv LABELS",
             )
             if labels_code == 0:
                 env_labels = [part.strip() for part in labels_text.split(",") if part.strip()]
@@ -1058,7 +1110,7 @@ def remediate_live(
 ) -> list[str]:
     actions: list[str] = []
     short, tailnet_name, lan = host_addrs(host_doc)
-    _label, ssh_host = pick_ssh(short, tailnet_name, lan, ssh_user)
+    _label, ssh_host, _reason = pick_ssh(short, tailnet_name, lan, ssh_user)
     token_ts = os.environ.get("TAILSCALE_API_KEY", "").strip()
     gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
     now = datetime.now(timezone.utc)
@@ -1094,19 +1146,19 @@ def remediate_live(
             actions.append(f"start-package {package_id}")
         elif action == "start-container" and ssh_host:
             name = check.name.split(":", 1)[1]
-            remote(ssh_host, ssh_user, f"docker start {name}")
+            remote(ssh_host, ssh_user, f"{DOCKER} start {name}")
             entry["attempts"] = int(entry.get("attempts") or 0) + 1
             actions.append(f"start-container {name}")
         elif action == "restart-runner" and ssh_host:
             container = str((spec.get("runner") or {}).get("container") or "github-runner-homelab")
-            code, text = remote(ssh_host, ssh_user, f"docker top {container}")
+            code, text = remote(ssh_host, ssh_user, f"{DOCKER} top {container}")
             if code != 0:
                 actions.append("restart-runner skipped: process listing failed")
                 continue
             if "Runner.Worker" in text:
                 actions.append("restart-runner skipped: job running")
                 continue
-            remote(ssh_host, ssh_user, f"docker restart {container}")
+            remote(ssh_host, ssh_user, f"{DOCKER} restart {container}")
             entry["attempts"] = int(entry.get("attempts") or 0) + 1
             actions.append("restart-runner")
         elif action == "redeploy-container":
@@ -1348,7 +1400,7 @@ def main() -> int:
     ssh_host = ""
     if args.fixture is None:
         short, tailnet_name, lan = host_addrs(host_doc)
-        _label, ssh_host = pick_ssh(short, tailnet_name, lan, ssh_user)
+        _label, ssh_host, _reason = pick_ssh(short, tailnet_name, lan, ssh_user)
         maint = maintenance_state(spec, ssh_host, ssh_user)
     else:
         maint = "on" if maintenance_state(spec) == "on" else "off"

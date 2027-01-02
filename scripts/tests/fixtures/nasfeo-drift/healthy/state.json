@@ -12,7 +12,7 @@
     "PHP7.4": true,
     "SynologyApplicationService": true,
     "PhotoStation": true,
-    "Moments": true
+    "SynologyMoments": true
   },
   "package_trust": "synology-only",
   "tailnet": {
