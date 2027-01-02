@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""Prove stale-prs labels, closes, exempts, and dry-runs without writing."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPT = REPO / "scripts" / "stale-prs"
+WORKFLOW = REPO / ".github" / "workflows" / "stale-prs.yml"
+SLUG = "feocco/homelab-config"
+TOKEN = "stale-prs-test-token"
+NOW = datetime(2027, 1, 2, 16, 0, tzinfo=timezone.utc)
+
+
+def iso(delta: timedelta) -> str:
+    return (NOW - delta).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class FakeGitHub:
+    def __init__(self) -> None:
+        self.labels = {
+            "stale": {"name": "stale"},
+            "keep-open": {"name": "keep-open"},
+        }
+        self.pulls: dict[int, dict] = {}
+        self.writes: list[tuple[str, str, dict | None]] = []
+        self.reads: list[str] = []
+
+    def add_pull(
+        self,
+        number: int,
+        *,
+        days_idle: int,
+        draft: bool = False,
+        labels: list[str] | None = None,
+        stale_days: int | None = None,
+        extra_comment_days: int | None = None,
+        prior_warning_days: int | None = None,
+        prior_close_days: int | None = None,
+        reopened_days: int | None = None,
+    ) -> None:
+        label_objs = [{"name": name} for name in (labels or [])]
+        created = iso(timedelta(days=days_idle + 1))
+        idle = iso(timedelta(days=days_idle))
+        comments = []
+        events = []
+        if prior_warning_days is not None:
+            comments.append(
+                {
+                    "body": "<!-- stale-pr-bot -->\nwill close in 7 days",
+                    "created_at": iso(timedelta(days=prior_warning_days)),
+                }
+            )
+        if prior_close_days is not None:
+            comments.append(
+                {
+                    "body": (
+                        "<!-- stale-pr-bot -->\n"
+                        "Closing this pull request after 7 more days with no activity."
+                    ),
+                    "created_at": iso(timedelta(days=prior_close_days)),
+                }
+            )
+        if stale_days is not None:
+            comments.append(
+                {
+                    "body": "<!-- stale-pr-bot -->\nwill close in 7 days",
+                    "created_at": iso(timedelta(days=stale_days)),
+                }
+            )
+            events.append(
+                {
+                    "event": "labeled",
+                    "label": {"name": "stale"},
+                    "created_at": iso(timedelta(days=stale_days)),
+                }
+            )
+        if extra_comment_days is not None:
+            comments.append(
+                {
+                    "body": "still working on this",
+                    "created_at": iso(timedelta(days=extra_comment_days)),
+                }
+            )
+        if reopened_days is not None:
+            events.append(
+                {
+                    "event": "reopened",
+                    "created_at": iso(timedelta(days=reopened_days)),
+                }
+            )
+        self.pulls[number] = {
+            "pull": {
+                "number": number,
+                "draft": draft,
+                "created_at": created,
+                "updated_at": iso(timedelta(days=0)),
+                "labels": label_objs,
+                "state": "open",
+            },
+            "commits": [
+                {
+                    "commit": {
+                        "author": {"date": idle},
+                        "committer": {"date": idle},
+                    }
+                }
+            ],
+            "comments": comments,
+            "reviews": [],
+            "review_comments": [],
+            "events": events,
+        }
+
+
+class Handler(BaseHTTPRequestHandler):
+    store: FakeGitHub
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+    def _auth_ok(self) -> bool:
+        return self.headers.get("Authorization") == f"Bearer {TOKEN}"
+
+    def _read_json(self) -> dict | None:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length == 0:
+            return None
+        return json.loads(self.rfile.read(length).decode("utf-8"))
+
+    def _send(self, status: int, payload: object) -> None:
+        raw = b"" if payload is None else json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        if raw:
+            self.wfile.write(raw)
+
+    def do_GET(self) -> None:  # noqa: N802
+        if not self._auth_ok():
+            self._send(401, {"message": "bad token"})
+            return
+        parsed = urlsplit(self.path)
+        path = unquote(parsed.path)
+        self.store.reads.append(path)
+        query = parse_qs(parsed.query)
+        page = int((query.get("page") or ["1"])[0])
+        if page > 1:
+            self._send(200, [])
+            return
+        prefix = f"/repos/{SLUG}"
+        if path == f"{prefix}/pulls":
+            state = (query.get("state") or ["open"])[0]
+            pulls = [item["pull"] for item in self.store.pulls.values()]
+            if state != "all":
+                pulls = [pull for pull in pulls if pull.get("state") == state]
+            self._send(200, pulls)
+            return
+        if path == f"{prefix}/issues":
+            self._send(500, {"message": "issues must not be listed"})
+            return
+        if path.startswith(f"{prefix}/labels/"):
+            name = path.rsplit("/", 1)[-1]
+            if name in self.store.labels:
+                self._send(200, self.store.labels[name])
+            else:
+                self._send(404, {"message": "not found"})
+            return
+        parts = path.split("/")
+        if len(parts) >= 6 and parts[1] == "repos":
+            number = int(parts[5]) if parts[4] in {"pulls", "issues"} else None
+            item = self.store.pulls.get(number or -1)
+            if item is None:
+                self._send(404, {"message": "missing"})
+                return
+            if path == f"{prefix}/pulls/{number}/commits":
+                self._send(200, item["commits"])
+                return
+            if path == f"{prefix}/pulls/{number}/reviews":
+                self._send(200, item["reviews"])
+                return
+            if path == f"{prefix}/pulls/{number}/comments":
+                self._send(200, item["review_comments"])
+                return
+            if path == f"{prefix}/issues/{number}/comments":
+                self._send(200, item["comments"])
+                return
+            if path == f"{prefix}/issues/{number}/events":
+                self._send(200, item["events"])
+                return
+        self._send(404, {"message": path})
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._write("POST")
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        self._write("PATCH")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._write("DELETE")
+
+    def _write(self, method: str) -> None:
+        if not self._auth_ok():
+            self._send(401, {"message": "bad token"})
+            return
+        parsed = urlsplit(self.path)
+        path = unquote(parsed.path)
+        payload = self._read_json()
+        self.store.writes.append((method, path, payload))
+        prefix = f"/repos/{SLUG}"
+        if method == "POST" and path == f"{prefix}/labels":
+            name = str((payload or {}).get("name"))
+            self.store.labels[name] = {"name": name}
+            self._send(201, {"name": name})
+            return
+        parts = path.split("/")
+        if len(parts) >= 6 and parts[4] in {"issues", "pulls"}:
+            number = int(parts[5])
+            item = self.store.pulls[number]
+            if method == "POST" and path == f"{prefix}/issues/{number}/labels":
+                for name in (payload or {}).get("labels") or []:
+                    if not any(label["name"] == name for label in item["pull"]["labels"]):
+                        item["pull"]["labels"].append({"name": name})
+                self._send(200, item["pull"]["labels"])
+                return
+            if method == "POST" and path == f"{prefix}/issues/{number}/comments":
+                item["comments"].append(
+                    {
+                        "body": (payload or {}).get("body"),
+                        "created_at": NOW.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    }
+                )
+                self._send(201, {"id": 1})
+                return
+            if method == "PATCH" and path == f"{prefix}/pulls/{number}":
+                if (payload or {}).get("state") == "closed":
+                    item["pull"]["state"] = "closed"
+                if "merged" in (payload or {}):
+                    self._send(500, {"message": "must not merge"})
+                    return
+                self._send(200, item["pull"])
+                return
+            if method == "DELETE" and path.startswith(f"{prefix}/issues/{number}/labels/"):
+                name = path.rsplit("/", 1)[-1]
+                item["pull"]["labels"] = [
+                    label for label in item["pull"]["labels"] if label["name"] != name
+                ]
+                self._send(200, item["pull"]["labels"])
+                return
+        if "/git/refs/" in path or path.endswith("/merge"):
+            self._send(500, {"message": "must not delete branches or merge"})
+            return
+        self._send(404, {"message": path})
+
+
+def run_script(api: str, *extra: str) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["GITHUB_TOKEN"] = TOKEN
+    env["GITHUB_REPOSITORY"] = SLUG
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "--api", api, "--now", NOW.strftime("%Y-%m-%dT%H:%M:%SZ"), *extra],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
+def fail(message: str) -> None:
+    print(message, file=sys.stderr)
+    raise SystemExit(1)
+
+
+def main() -> int:
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    for needle in (
+        "ubuntu-latest",
+        "pull-requests: write",
+        "contents: read",
+        "cron:",
+        "keep-open",
+        "scripts/stale-prs",
+        "d23441a48e516b6c34aea4fa41551a30e30af803",
+    ):
+        if needle not in workflow:
+            fail(f"workflow missing {needle}")
+    if "self-hosted" in workflow:
+        fail("workflow must use a GitHub-hosted runner")
+    if "issues: write" not in workflow:
+        fail("workflow needs issues: write for pull request labels and comments")
+
+    store = FakeGitHub()
+    store.add_pull(1, days_idle=8)
+    store.add_pull(2, days_idle=8, draft=True)
+    store.add_pull(3, days_idle=2)
+    store.add_pull(4, days_idle=20, labels=["keep-open"])
+    store.add_pull(5, days_idle=20, labels=["stale", "keep-open"], stale_days=8)
+    store.add_pull(6, days_idle=20, labels=["stale"], stale_days=8)
+    store.add_pull(7, days_idle=20, labels=["stale"], stale_days=3)
+    store.add_pull(8, days_idle=20, labels=["stale"], stale_days=8, extra_comment_days=1)
+    store.add_pull(9, days_idle=8, prior_warning_days=20)
+    store.add_pull(10, days_idle=20, reopened_days=1)
+    store.add_pull(11, days_idle=20, labels=["stale"], stale_days=8, reopened_days=1)
+    store.add_pull(
+        12,
+        days_idle=20,
+        labels=["stale"],
+        stale_days=8,
+        prior_close_days=16,
+    )
+
+    Handler.store = store
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    api = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        dry = run_script(api, "--dry-run")
+        if dry.returncode != 0:
+            fail(f"dry-run failed:\n{dry.stdout}\n{dry.stderr}")
+        if store.writes:
+            fail(f"dry-run wrote to GitHub: {store.writes}")
+        if any(path.endswith("/issues") for path in store.reads):
+            fail("dry-run listed issues")
+        for needle in (
+            "#1 ready action=mark-stale",
+            "#2 draft action=mark-stale",
+            "#3 ready action=skip",
+            "#4 ready action=skip",
+            "#5 ready action=unstale",
+            "#6 ready action=close",
+            "#7 ready action=wait",
+            "#8 ready action=unstale",
+            "#9 ready action=mark-stale",
+            "#10 ready action=skip",
+            "#11 ready action=unstale",
+            "#12 ready action=close",
+            "dry-run: would add label stale to #1",
+            "dry-run: would comment on #9",
+            "dry-run: would close #6 and keep the branch",
+            "dry-run: would remove label stale from #6",
+        ):
+            if needle not in dry.stdout:
+                fail(f"dry-run output missing {needle!r}:\n{dry.stdout}")
+
+        live = run_script(api)
+        if live.returncode != 0:
+            fail(f"apply failed:\n{live.stdout}\n{live.stderr}")
+        if store.pulls[1]["pull"]["labels"] != [{"name": "stale"}]:
+            fail(f"#1 labels {store.pulls[1]['pull']['labels']}")
+        if store.pulls[2]["pull"]["labels"] != [{"name": "stale"}]:
+            fail("draft #2 was not labeled stale")
+        if store.pulls[3]["pull"]["labels"]:
+            fail("active #3 was labeled")
+        if store.pulls[4]["pull"]["labels"] != [{"name": "keep-open"}]:
+            fail("keep-open #4 was changed")
+        if store.pulls[5]["pull"]["labels"] != [{"name": "keep-open"}]:
+            fail(f"keep-open stale #5 labels {store.pulls[5]['pull']['labels']}")
+        if store.pulls[6]["pull"]["state"] != "closed":
+            fail("#6 was not closed")
+        if any(label["name"] == "stale" for label in store.pulls[6]["pull"]["labels"]):
+            fail("close left the stale label on #6")
+        if store.pulls[7]["pull"]["state"] != "open":
+            fail("#7 closed inside the wait window")
+        if any(label["name"] == "stale" for label in store.pulls[8]["pull"]["labels"]):
+            fail("activity did not remove stale from #8")
+        warning_bodies = [
+            comment["body"]
+            for comment in store.pulls[9]["comments"]
+            if "will close in 7 days" in str(comment.get("body") or "")
+        ]
+        if len(warning_bodies) != 2:
+            fail(f"second stale cycle on #9 posted {len(warning_bodies)} warnings")
+        if store.pulls[10]["pull"]["labels"]:
+            fail("reopened #10 was treated as inactive")
+        if store.pulls[11]["pull"]["state"] != "open":
+            fail("reopened #11 was closed")
+        if any(label["name"] == "stale" for label in store.pulls[11]["pull"]["labels"]):
+            fail("reopen did not start a fresh cycle on #11")
+        if store.pulls[12]["pull"]["state"] != "closed":
+            fail("#12 was not closed")
+        close_bodies = [
+            comment["body"]
+            for comment in store.pulls[12]["comments"]
+            if "Closing this pull request after 7 more days" in str(comment.get("body") or "")
+        ]
+        if len(close_bodies) != 2:
+            fail(f"second close cycle on #12 posted {len(close_bodies)} close comments")
+        if any(label["name"] == "stale" for label in store.pulls[12]["pull"]["labels"]):
+            fail("close left the stale label on #12")
+        if any(method == "PATCH" and path.endswith("/merge") for method, path, _ in store.writes):
+            fail("script merged a pull request")
+        if any("/git/refs/" in path for _, path, _ in store.writes):
+            fail("script deleted a branch")
+
+        writes_after_first = list(store.writes)
+        second = run_script(api)
+        if second.returncode != 0:
+            fail(f"second apply failed:\n{second.stdout}\n{second.stderr}")
+        new_writes = store.writes[len(writes_after_first) :]
+        mutating = [
+            write
+            for write in new_writes
+            if write[0] in {"POST", "PATCH", "DELETE"}
+        ]
+        if mutating:
+            fail(f"second apply was not idempotent: {mutating}")
+        warning_bodies = [
+            comment["body"]
+            for comment in store.pulls[9]["comments"]
+            if "will close in 7 days" in str(comment.get("body") or "")
+        ]
+        if len(warning_bodies) != 2:
+            fail("second apply duplicated the #9 warning inside the same cycle")
+    finally:
+        server.shutdown()
+        server.server_close()
+    print("stale-prs checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
