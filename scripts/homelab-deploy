@@ -976,6 +976,10 @@ prepare_service() {
   if [[ "${service}" == "homelab-functions" ]]; then
     if [[ "${DRY_RUN}" == "true" ]]; then
       echo "Would generate Homelab Functions catalog config in ${service_dir}/config"
+      "${DEPLOY_BASE_DIR}/scripts/install-homelab-functions-feedback-routes" \
+        --deploy-base-dir "${DEPLOY_BASE_DIR}" \
+        --host "${HOST}" \
+        --dry-run
       return 0
     fi
 
@@ -987,6 +991,9 @@ prepare_service() {
     "${DEPLOY_BASE_DIR}/scripts/generate-smoke-signal-config" \
       --base-dir "${DEPLOY_BASE_DIR}" \
       --output "${service_dir}/config"
+    "${DEPLOY_BASE_DIR}/scripts/install-homelab-functions-feedback-routes" \
+      --deploy-base-dir "${DEPLOY_BASE_DIR}" \
+      --host "${HOST}"
     return 0
   fi
 
