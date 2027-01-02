@@ -335,10 +335,7 @@ def classify_ssh_failure(returncode: int, stdout: str, stderr: str) -> str:
         return "auth refused"
     if "connection timed out" in text or "operation timed out" in text:
         return "timed out"
-    lines = [line.strip() for line in (stderr or stdout).splitlines() if line.strip()]
-    if lines:
-        return lines[-1][:160]
-    return f"exit {returncode}"
+    return "SSH failed"
 
 
 def ssh_probe(host: str, user: str) -> tuple[bool, str]:
@@ -350,7 +347,7 @@ def ssh_probe(host: str, user: str) -> tuple[bool, str]:
         message = str(exc).lower()
         if "no such file" in message:
             return False, "key missing"
-        return False, str(exc)
+        return False, "SSH failed"
     if result.returncode == 0 and "ok" in (result.stdout or ""):
         return True, "ok"
     return False, classify_ssh_failure(
@@ -481,15 +478,19 @@ def parse_trust(trust_text: str) -> str:
 
 
 def parse_volume_mount(mounts_text: str, volume: str) -> tuple[bool, str]:
+    matched: tuple[bool, str] | None = None
     for raw in mounts_text.splitlines():
         parts = raw.split()
         if len(parts) < 4 or parts[1] != volume:
             continue
         options = parts[3].split(",")
         if "rw" in options:
-            return True, f"{volume} mounted rw"
-        return False, f"{volume} mounted {parts[3]}"
-    return False, f"{volume} is not mounted"
+            matched = (True, f"{volume} mounted rw")
+        else:
+            matched = (False, f"{volume} mounted {parts[3]}")
+    if matched is None:
+        return False, f"{volume} is not mounted"
+    return matched
 
 
 def parse_scheduled_tasks(text: str) -> dict[str, str]:
@@ -1247,23 +1248,31 @@ def check_entry(state: dict[str, Any], name: str) -> dict[str, Any]:
     return entry
 
 
+def reported_check_names(report: Report) -> set[str]:
+    return {check.name for check in report.checks}
+
+
+def reset_passed_check(entry: dict[str, Any]) -> None:
+    entry["consecutive"] = 0
+    entry["attempts"] = 0
+    entry["notified"] = False
+
+
 def reset_recovered_checks(report: Report, state: dict[str, Any]) -> None:
     failed_names = {check.name for check in report.failed}
+    reported = reported_check_names(report)
     for name, entry in (state.get("checks") or {}).items():
-        if name not in failed_names:
-            entry["consecutive"] = 0
-            entry["attempts"] = 0
-            entry["notified"] = False
+        if name in reported and name not in failed_names:
+            reset_passed_check(entry)
 
 
 def update_check_streaks(report: Report, state: dict[str, Any]) -> None:
     failed_names = {check.name for check in report.failed}
+    reported = reported_check_names(report)
     checks_state = state.setdefault("checks", {})
     for name, entry in list(checks_state.items()):
-        if name not in failed_names:
-            entry["consecutive"] = 0
-            entry["attempts"] = 0
-            entry["notified"] = False
+        if name in reported and name not in failed_names:
+            reset_passed_check(entry)
     for check in report.failed:
         entry = check_entry(state, check.name)
         entry["consecutive"] = int(entry.get("consecutive") or 0) + 1
